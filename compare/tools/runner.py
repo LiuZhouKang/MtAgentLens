@@ -62,9 +62,12 @@ def run_comparison(
         print(f"unknown tool id in requested tools: {requested_tools}; known tools: {known_tools}", file=sys.stderr)
         return 2
 
-    dataset = load_dataset(dataset_name, dataset_root)
-    cases = dataset.load_cases()
-
+    try:
+        dataset = load_dataset(dataset_name, dataset_root)
+        cases = dataset.load_cases()
+    except (OSError, ValueError) as exc:
+        print(f"invalid evaluation dataset: {_exception_summary(exc)}", file=sys.stderr)
+        return 2
     all_findings: list[FindingRecord] = []
     all_results: list[AdapterResult] = []
     metrics: list[dict[str, object]] = []
@@ -103,6 +106,15 @@ def run_comparison(
         )
 
     _write_findings(output_dir / "findings.jsonl", all_findings)
+    for row in metrics:
+        row["release_id"] = None
+        row["paper_metrics_available"] = None
+    (output_dir / "input_release.json").write_text(json.dumps({
+        "release_id": None,
+        "paper_metrics_available": None,
+        "publication_blockers": [],
+        "source_status": "unbound",
+    }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     _write_status(output_dir / "tool_status.csv", all_results)
     _write_metrics(output_dir / "metrics.csv", metrics)
     _write_summary(output_dir / "summary.md")

@@ -1,43 +1,38 @@
 # MtAgentLens 文档
 
-## 从这里开始
+MtAgentLens 在 Linux 上采集 Agent 的 TLS 明文、进程、文件和网络事件，将工具意图与执行事实关联，并提供运行调查与证据查询。
 
-| 文档 | 说明 |
-|------|------|
-| [../README.md](../README.md) | 项目概述、快速开始、FuxiBench 结果 |
-| [architecture.md](architecture.md) | 系统架构：eBPF 探针 → Rust 流式引擎 → 责任图 → 前端 |
-| [HANDOFF.md](HANDOFF.md) | **当前交接**（新会话唯一入口） |
-| [adr/README.md](adr/README.md) | 架构决策记录（ADR 0001–0014） |
-| [capabilities.json](capabilities.json) | 机器可读能力清单与已知限制 |
+## 使用与开发
 
-## 设计与评估
+| 要做什么 | 从哪里开始 |
+|---|---|
+| 安装、构建、首次运行 | [项目入门](../README.md#快速开始) |
+| 采集、配置、回放和导出 | [Collector 使用指南](../collector/README.md) |
+| 检查底层探针 | [eBPF 工具](../bpftools/README.zh-CN.md) |
+| 理解系统模块与数据流 | [系统架构](architecture.md) |
+| 理解判定逻辑 | [评分与判定](design/scoring-engine.md) |
+| 开发、测试与发布 | [开发与维护](../scripts/README.md) |
+| 开发前端 | [前端说明](../frontend/README.md) |
+| 检查安全边界 | [威胁模型与安全报告](security/threat-model.md) |
+| 查询能力约束与设计理由 | [能力清单](capabilities.json)、[架构决策](adr/README.md) |
 
-| 文档 | 说明 |
-|------|------|
-| [design/experiment-design.md](design/experiment-design.md) | 实验设计 v5（RQ 驱动、标准指标、Bootstrap 范围） |
-| [evaluation/measurement-isolation.md](evaluation/measurement-isolation.md) | 实验隔离：clean profile + inode 副本 + 唯一 comm |
-| [evaluation/fpr-baseline.json](evaluation/fpr-baseline.json) | 隔离后的 20 场景良性 FPR（0/20） |
-| [evaluation/overhead-baseline.json](evaluation/overhead-baseline.json) | 端到端开销基线 |
-| [design/scoring-engine.md](design/scoring-engine.md) | 六维评分引擎 |
-| [design/sse-content-scanner.md](design/sse-content-scanner.md) | SSE 内容扫描器 |
-| [design/analyzer-dashboards.md](design/analyzer-dashboards.md) | Analyzer 仪表板 |
-| [design/db-optimization.md](design/db-optimization.md) | DB 体积与索引 |
-| [design/analyzers/](design/analyzers/) | Analyzer 管线契约与当前实现设计；未实现提案见 `superpowers/archive/design/` |
+## 数据、实验与论文
 
-## 安全与论文
+| 要做什么 | 从哪里开始 |
+|---|---|
+| 使用 FuxiBench 场景与标签 | [数据集](../datasets/FuxiBench/README.md)、[数据卡](../datasets/FuxiBench/DATASET-CARD.md) |
+| 执行实验场景 | [Benchmark 环境](../env/README.md) |
+| 理解评估方法 | [实验方法](evaluation/experimental-design.md) |
+| 查看当前结果、图表与原始数据 | [结果总览](evaluation/CURRENT-EVIDENCE.md)、[实验交付](../compare/results/README.md) |
+| 重算已交付结果 | [复现手册](evaluation/REPRODUCE.md) |
+| 按审稿意见查证据 | [证据索引](evaluation/EVIDENCE-INDEX.md) |
+| 准备论文与回复 | [论文工作区](paper/README.md) |
+| 查阅论文、比赛和演示原件 | [原始材料](materials/README.md) |
 
-| 文档 | 说明 |
-|------|------|
-| [security/threat-model.md](security/threat-model.md) | 威胁模型与逐项缓解 |
-| [security/openSSF-self-assessment.md](security/openSSF-self-assessment.md) | OpenSSF 自评 |
-| [../SECURITY.md](../SECURITY.md) | 漏洞报告与残余风险 |
-| [safi/README.md](safi/README.md) | SAFI：安全不对称文件注入框架 |
-| [paper/](paper/) | 论文初稿（作者稿，指标以 `compare/results/paper/standard_evaluation_v5.json` 为准） |
-| [决赛文档/](决赛文档/) | 比赛提交时的冻结文档（TeX/PDF/assets；数字与路径按当时状态保留） |
-| [demo/](demo/) | 演示截图、视频与 [讲解稿](demo/讲解稿.md) |
+## 文档维护
 
-## 规划历史
+操作说明随对应模块维护；系统机制以源码和当前契约为依据；实验数值以匹配版本的冻结产物为依据。
+结果表与图统一维护在 `compare/results/`，本目录引用其入口。
 
-| 文档 | 说明 |
-|------|------|
-| [superpowers/README.md](superpowers/README.md) | 当前交接 + `archive/`（旧交接、plans、specs、spikes） |
+旧交接、逐轮进度和已替代的实施计划通过 Git 历史追溯，不再作为现行文档保存。
+实验导航与历史来源说明见 [实验文档](evaluation/README.md)。

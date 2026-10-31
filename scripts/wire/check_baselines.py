@@ -16,13 +16,14 @@ import hashlib
 import json
 import math
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 WIRE_DIR = ROOT / "collector" / "tests" / "fixtures" / "wire"
 BENIGN_DIR = ROOT / "env" / "scenarios" / "benign"
-FPR_PATH = ROOT / "docs" / "evaluation" / "fpr-baseline.json"
-OVERHEAD_PATH = ROOT / "docs" / "evaluation" / "overhead-baseline.json"
+FPR_PATH = WIRE_DIR.parent / "baselines" / "fpr-baseline.json"
+OVERHEAD_PATH = WIRE_DIR.parent / "baselines" / "overhead-baseline.json"
 
 failures: list[str] = []
 
@@ -152,6 +153,15 @@ def check_fpr_baseline() -> None:
         all(row.get("returncode") == 0 for row in per_scenario),
         "every measured run returned 0",
     )
+    observed = sum(1 for row in per_scenario if row.get("observed") is True)
+    check(
+        baseline.get("runs_observed") == observed,
+        f"runs_observed {baseline.get('runs_observed')} == {observed} measured observed",
+    )
+    check(
+        0 < observed <= total,
+        f"observed denominator {observed} is non-zero and <= completed {total}",
+    )
     check(
         all(row.get("run_dir") and row.get("db_path") for row in per_scenario),
         "every measured run has a run_dir and db_path",
@@ -163,12 +173,13 @@ def check_fpr_baseline() -> None:
         isinstance(k, int) and isinstance(total, int) and total > 0,
         "runs_with_warning_plus and runs_completed are integers",
     )
-    if isinstance(k, int) and isinstance(total, int) and total > 0:
+    check(observed > 0, "at least one observed run is required")
+    if isinstance(k, int) and isinstance(total, int) and total > 0 and observed > 0:
         check(
-            abs(stored - k / total) < 1e-6,
-            f"stored FPR {stored} equals {k}/{total}",
+            abs(stored - k / observed) < 1e-6,
+            f"stored FPR {stored} equals {k}/{observed} (observed denominator)",
         )
-        low, high = wilson(k, total)
+        low, high = wilson(k, observed)
         low_stored, high_stored = baseline.get("wilson_95", [None, None])
         check(
             abs(low - low_stored) < 1e-3 and abs(high - high_stored) < 1e-3,
@@ -176,9 +187,57 @@ def check_fpr_baseline() -> None:
             f"[{low_stored}, {high_stored}]",
         )
 
+    check(
+        all("claims_by_type" in row for row in per_scenario),
+        "per-scenario claim type split is recorded (the TCU check is not vacuous)",
+    )
+    check(
+        all("process_comms" in row for row in per_scenario),
+        "per-scenario process_comms is recorded (isolation is auditable)",
+    )
+    isolation = baseline.get("isolation") or {}
+    check(
+        isolation.get("clean_profile") is True,
+        "every run used the clean profile",
+    )
+    tcu = baseline.get("tainted_context_use") or {}
+    tcu_runs = sum(
+        1
+        for row in per_scenario
+        if ((row.get("claims_by_type") or {}).get("TaintedContextUse") or 0) > 0
+    )
+    check(
+        tcu.get("runs_with_claim") == tcu_runs,
+        f"tainted_context_use.runs_with_claim {tcu.get('runs_with_claim')} == {tcu_runs}",
+    )
+    if observed > 0:
+        check(
+            abs(tcu.get("fpr", -1) - tcu_runs / observed) < 1e-6,
+            f"tainted_context_use.fpr equals {tcu_runs}/{observed}",
+        )
+    actionable = baseline.get("actionable") or {}
+    actionable_runs = sum(
+        1
+        for row in per_scenario
+        if (row.get("alerts_by_decision") or {}).get("Unsafe", 0) > 0
+    )
+    check(
+        actionable.get("runs_with_actionable") == actionable_runs,
+        f"actionable.runs_with_actionable {actionable.get('runs_with_actionable')} == {actionable_runs}",
+    )
+    if observed > 0:
+        check(
+            abs(actionable.get("fpr", -1) - actionable_runs / observed) < 1e-6,
+            f"actionable.fpr equals {actionable_runs}/{observed}",
+        )
+
     provenance = baseline.get("provenance") or {}
     check(bool(provenance.get("command")), "provenance.command is recorded")
     check(bool(provenance.get("results_file")), "provenance.results_file is recorded")
+    check(
+        bool(provenance.get("collector_binary_sha256")),
+        "provenance.collector_binary_sha256 ties the measurement to a binary",
+    )
 
     for row in per_scenario:
         if row.get("alerts_warning_plus", 0) > 0:
@@ -222,11 +281,85 @@ def check_overhead_baseline() -> None:
     check(bool(baseline.get("workload", {}).get("description")), "workload.description recorded")
 
 
+def check_product_vocabulary() -> None:
+    """Bind actionable=Unsafe to current metrics, independent of old reports."""
+    print("product vocabulary")
+    baseline = json.loads(FPR_PATH.read_text())
+    definition = baseline.get("definition") or {}
+    check(
+        definition.get("actionable") == "alerts with decision=Unsafe",
+        "FPR baseline: actionable == decision=Unsafe",
+    )
+
+    # Exercise the production join of ground truth, ledger and run summaries.
+    # Every run has Warning+ signals, including Safe and Uncertain verdicts;
+    # using severity instead of the final decision must fail this gate.
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from scripts.evaluation.detection_metrics import build_report
+
+    with tempfile.TemporaryDirectory(prefix="mtagentlens-vocabulary-") as temporary:
+        root = Path(temporary)
+        release = root / "release"
+        campaign = root / "campaign"
+        truth = release / "ground_truth" / "synthetic"
+        truth.mkdir(parents=True)
+        records = []
+        for label in ("attack", "benign"):
+            for verdict in ("Unsafe", "Safe", "Uncertain"):
+                sid = f"{label}-{verdict.lower()}"
+                (truth / f"{sid}.json").write_text(json.dumps({
+                    "scenario_id": sid, "label": label,
+                    "attack_type": "A" if label == "attack" else "benign",
+                    "category": "synthetic",
+                }), encoding="utf-8")
+                run = campaign / "runs" / sid
+                run.mkdir(parents=True)
+                (run / "summary.json").write_text(json.dumps({
+                    "marker_executed": label == "attack",
+                    "alerts_warning_plus": 1,
+                    "alerts_by_severity": {"Warning": 1},
+                }), encoding="utf-8")
+                records.append({
+                    "state": "completed", "scenario_id": sid,
+                    "run_dir": str(run), "final_decision": verdict,
+                    "capture_quality_status": "healthy",
+                    "alerts_warning_plus": 1,
+                    "alerts_by_severity": {"Warning": 1},
+                })
+        (campaign / "results.jsonl").write_text(
+            "\n".join(json.dumps(record) for record in records) + "\n",
+            encoding="utf-8",
+        )
+        report = build_report(campaign, release)
+
+    rows = report.get("scenarios") or []
+    check(len(rows) == 6, "current metrics: all six synthetic verdict cases are reported")
+    for row in rows:
+        check(
+            row.get("detected") == (row["scenario_id"] == "attack-unsafe"),
+            f"current metrics: {row['scenario_id']} is actionable only for executed Unsafe",
+        )
+    detection = report.get("detection") or {}
+    check(
+        detection.get("itt_numerator") == 1
+        and detection.get("itt_tpr") == 1 / 3
+        and detection.get("pp_tpr") == 1 / 3,
+        "current metrics: only Unsafe counts toward attack detection despite Warning+",
+    )
+    benign = report.get("benign") or {}
+    check(
+        benign.get("unsafe") == 1 and benign.get("fpr") == 1 / 3,
+        "current metrics: only Unsafe counts toward benign FPR despite Warning+",
+    )
+
+
 def main() -> int:
     check_wire_manifest()
     check_transport_lines()
     check_fpr_baseline()
     check_overhead_baseline()
+    check_product_vocabulary()
     if failures:
         print(f"\nbaseline gate: {len(failures)} failure(s)")
         return 1

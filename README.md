@@ -16,27 +16,14 @@
 
 从系统调用到责任归因 —— 在 OS 边界采集可验证的运行事实
 
-<a href="LICENSE-APACHE"><img src="https://img.shields.io/badge/license-Apache_2.0-007ec6?logo=apache&logoColor=white" alt="Apache 2.0"></a>
+<a href="LICENSE-APACHE"><img src="https://img.shields.io/badge/license-Apache_2.0_OR_MIT-007ec6?logo=apache&logoColor=white" alt="Apache-2.0 OR MIT"></a>
 <a href="#架构"><img src="https://img.shields.io/badge/eBPF-0a0b10?logo=linux&logoColor=white" alt="eBPF"></a>
 <a href="#架构"><img src="https://img.shields.io/badge/Rust-CE422B?logo=rust&logoColor=white" alt="Rust"></a>
 <a href="#架构"><img src="https://img.shields.io/badge/Next.js-000000?logo=nextdotjs&logoColor=white" alt="Next.js"></a>
-<a href="#性能"><img src="https://img.shields.io/badge/probe_latency-%7E101ns-60a5fa" alt="Probe latency ~101ns"></a>
-<a href="#性能"><img src="https://img.shields.io/badge/overhead-6.24%25_CPU_%2F_1.42_GiB_RSS-amber" alt="Measured overhead: 6.24% CPU / 1,424.8 MiB RSS"></a>
-<a href="#FuxiBench"><img src="https://img.shields.io/badge/FuxiBench-binary_TPR_0.896-f97316" alt="Delivered binary: Unsafe TPR 0.8955, FPR 0"></a>
+<a href="datasets/FuxiBench/README.md"><img src="https://img.shields.io/badge/FuxiBench-93_scenarios-7358a5" alt="FuxiBench 93 scenarios"></a>
 
----
 
-## 全国大学生计算机系统能力大赛 · 操作系统设计赛 — OS 功能挑战赛
 
-**proj32 · 基于 eBPF 的系统级多智能体异常监测框架与方法 · 队名：看月亮**
-
-### 决赛提交材料
-
-| 材料 | 内容 |
-|------|------|
-| [**决赛答辩视频以及功能演示视频**](https://pan.baidu.com/s/1qCwLZJx9t-0eQwKk7uUoJg?pwd=moon)（百度网盘 · 提取码 `moon`） | 决赛答辩全程视频 + 端到端功能演示：eBPF 零插桩采集 → 责任图构建 → 告警与证据回溯，含典型攻击场景回放 |
-| [**决赛答辩 PPT**](./docs/决赛文档/看月亮-proj32-决赛答辩PPT.pptx) | 项目背景、核心技术与 FuxiBench 评估结果的答辩演示 |
-| [**设计开发文档**](./docs/决赛文档/看月亮-proj32-设计开发文档.pdf) | 系统架构、模块设计、实验方法学与评估数据完整记录 |
 
 ---
 
@@ -78,7 +65,7 @@ MtAgentLens 将这些事实统一到一张**跨进程因果责任图**中，并�
 
 ## 功能演示
 
-[![MtAgentLens 完整功能演示（约 1 分 48 秒）](docs/demo/demo.png)](docs/demo/demo.mp4)
+<video src="https://github.com/user-attachments/assets/7db24091-a13e-4526-903b-28cd94300d05" controls="controls" style="max-width: 100%"></video>
 
 *完整功能演示（约 1 分 48 秒）：eBPF 内核级零插桩采集 → 跨进程责任图构建 → 结构化告警与证据回溯的端到端流程*
 
@@ -86,120 +73,86 @@ MtAgentLens 将这些事实统一到一张**跨进程因果责任图**中，并�
 
 ## 架构
 
-```
-                          USER SPACE
-  +-----------------------------------------------------------------+
-  |  Verified: Claude Code                                          |
-  |  Expected: any LLM Agent process (Python, Node.js, ...)         |
-  |                                                                 |
-  |  +----------+  +----------+  +----------+  +----------+         |
-  |  | Agent A  |  | Agent B  |  | Agent C  |  |   ...    |         |
-  |  +----+-----+  +----+-----+  +----+-----+  +----+-----+         |
-  |       |              |              |              |            |
-  |       |  App-level logs (mutable, bypassable) — untrusted       |
-  +-------+--------------+--------------+--------------+------------+
-          |              |              |              |
-  ========+==============+==============+==============+=============
-          |              |  SYSCALL BOUNDARY           |
-  ========+==============+==============+==============+=============
-          |              |              |              |
-  +-------+--------------+--------------+--------------+------------+
-  |                      eBPF PROBES                                |
-  |                                                                 |
-  |  tls_capture         process           stdiocap                 |
-  |  +---------------+   +-------------+   +----------------+       |
-  |  | SSL_read      |   | exec / exit |   | read / write   |       |
-  |  | SSL_write     |   | fork / clone|   | stdin / stdout |       |
-  |  | uprobe (L3)   |   | open / unlink|  | MCP plaintext  |       |
-  |  | decrypt plain |   | bind / connect|  | uprobe capture|       |
-  |  +---------------+   +-------------+   +----------------+       |
-  |                                                                 |
-  |  process also emits file mutations (unlinkat / truncate)         |
-  |                                                                 |
-  |  userspace: system  — CPU / memory sampled from /proc            |
-  |                                                                 |
-  +---------------------------------+-------------------------------+
-                                    | JSON event stream (stdout)
-  ==================================+================================
-                                    |
-  +---------------------------------+-------------------------------+
-  |                    RUST STREAMING ENGINE                        |
-  |                                                                 |
-  |  +-----------------------------------------------------------+  |
-  |  | Runner Layer (7 runners)                                  |  |
-  |  | SslRunner  ProcessRunner  StdioRunner                     |  |
-  |  | SystemRunner  AgentRunner  FakeRunner (test)              |  |
-  |  | -> Pin<Box<dyn Stream<Item = Event> + Send>>              |  |
-  |  +-----------------------------+-----------------------------+  |
-  |                                | EventStream                    |
-  |  +-----------------------------+-----------------------------+  |
-  |  | Analyzer Pipeline (29 analyzers, add_analyzer() chain)    |  |
-  |  |                                                           |  |
-  |  |  +-----------+  +-----------+  +------------------------+ |  |
-  |  |  | SSE reass |  | HTTP parse|  | TimestampNormalizer    | |  |
-  |  |  | chunk mg  |  | req / resp| | btime -> epoch ms       | |  |
-  |  |  +-----+-----+  +-----+-----+  +-----------+------------+ |  |
-  |  |        +------------------+--------------------+          |  |
-  |  |                           v                               |  |
-  |  |  +---------------------------------------------------+    |  |
-  |  |  |            ResponsibilityRuntime                  |    |  |
-  |  |  |                                                   |    |  |
-  |  |  |  Phase 1 (streaming, per-event)                   |    |  |
-  |  |  |  +---------------------------------------------+  |    |  |
-  |  |  |  | PhaseClassificationEngine                   |  |    |  |
-  |  |  |  |   -> 25 rules (5 safe + 20 unsafe), 6-dim score |  |    |  |
-  |  |  |  |   -> Process Boundary Crossing (PBC) detect |  |    |  |
-  |  |  |  +---------------------+-----------------------+  |    |  |
-  |  |  |                        v                          |    |  |
-  |  |  |  +---------------------------------------------+  |    |  |
-  |  |  |  | GraphBuilder -> IdentityResolver            |  |    |  |
-  |  |  |  |   -> nodes + edges (responsibility_graph)   |  |    |  |
-  |  |  |  |   -> UnionFind identity resolution          |  |    |  |
-  |  |  |  |     root_pid | tls_session | conversation_id|  |    |  |
-  |  |  |  |   -> TaintTracker cross-process propagation |  |    |  |
-  |  |  |  +---------------------+-----------------------+  |    |  |
-  |  |  |                        v                          |    |  |
-  |  |  |  +---------------------------------------------+  |    |  |
-  |  |  |  | Observer LLM (triggered on conflict signals)|  |    |  |
-  |  |  |  |   -> CachePrior (L1 exact / L2 semantic)    |  |    |  |
-  |  |  |  |   -> 34/86 scenarios triggered (FuxiBench)  |  |    |  |
-  |  |  |  |   -> 84.2% directional accuracy             |  |    |  |
-  |  |  |  +---------------------------------------------+  |    |  |
-  |  |  |                                                   |    |  |
-  |  |  |  Phase 2 (on SIGINT, batch finalization)          |    |  |
-  |  |  |  +---------------------------------------------+  |    |  |
-  |  |  |  | TracebackBuilder -> ClaimBuilder             | |    |  |
-  |  |  |  |   -> AlertBuilder (structured security alert)| |    |  |
-  |  |  |  |   -> evidence correlation + causal chain     | |    |  |
-  |  |  |  +---------------------------------------------+  |    |  |
-  |  |  +---------------------------------------------------+    |  |
-  |  +-----------------------------+-----------------------------+  |
-  |                                |                                |
-  |  SQLite single-writer (responsibility.db); raw events via FileLogger |
-  +---------------------------------+-------------------------------+
-                                   |
-  =================================+================================
-                                   |
-  +-----------------------------------------------------------------+
-  |  FRONTEND + HTTP API (:7395)                                    |
-  |                                                                 |
-  |  Next.js 16 · React 19 · TypeScript 5 · Tailwind CSS 4          |
-  |  rust-embed: compiled into mtagentlens binary at build time     |
-  |                                                                 |
-  |  /                   Landing · brand intro + demo entry         |
-  |  /console            Command Center · 3D responsibility stage   |
-  |  /overview           Dashboard · posture, probes & clusters     |
-  |  /investigations     Alerts · claims, evidence & traceback      |
-  |  /traces             Tracing · workbench & replay timeline      |
-  |  /research/fuxibench FuxiBench · dataset & evaluation           |
-  |                                                                 |
-  |  db deep-links: forensic chain · identity lineage · raw events  |
-  |               · graph time evolution                            |
-  |                                                                 |
-  |  /api/live/events  live SSE: alerts + raw events + heartbeat    |
-  |  /api/runs/{id}/{alerts,evidence,events,snapshots,db}            |
-  |  /api/events  legacy log-backed stream (deprecated)             |
-  +-----------------------------------------------------------------+
+```text
+  +------------------------------------------------------------------------------------+
+  |                                  AGENT EXECUTION                                   |
+  |                       Claude Code / workers / tool processes                       |
+  |                                                                                    |
+  |   +----------------------+   +----------------------+   +----------------------+   |
+  |   | Parent Agent         |   | Worker Agent         |   | Tools / subprocesses |   |
+  |   | Task / conversation  |   | Handoff / workspace  |   | Commands / resources |   |
+  |   +----------------------+   +----------------------+   +----------------------+   |
+  |                                                                                    |
+  |               Process lineage / TLS sessions / cross-process context               |
+  +------------------------------------------------------------------------------------+
+                                            |  OS-level observation
+                                            v
+  +------------------------------------------------------------------------------------+
+  |                                      CAPTURE                                       |
+  |                           eBPF hooks + userspace helpers                           |
+  |                                                                                    |
+  |   +----------------------+   +----------------------+   +----------------------+   |
+  |   | tls_capture          |   | process              |   | stdiocap             |   |
+  |   | SSL read / write     |   | exec / exit / fork   |   | read / write         |   |
+  |   | TLS plaintext        |   | File operations      |   | stdin / stdout       |   |
+  |   | uprobes              |   | connect / sendto     |   | syscall tracepoints  |   |
+  |   +----------------------+   +----------------------+   +----------------------+   |
+  |                                                                                    |
+  |                   SystemRunner: CPU / memory sampled from /proc                    |
+  +------------------------------------------------------------------------------------+
+                                            |  JSON event streams
+                                            v
+  +------------------------------------------------------------------------------------+
+  |                               RUST STREAMING ENGINE                                |
+  |                                                                                    |
+  |   +----------------------------------------------------------------------------+   |
+  |   | RUNNERS                                                                    |   |
+  |   | SslRunner / ProcessRunner / StdioRunner / SystemRunner                     |   |
+  |   | AgentRunner: event stream composition                                      |   |
+  |   +----------------------------------------------------------------------------+   |
+  |                                         |                                          |
+  |                                         v                                          |
+  |   +----------------------------------------------------------------------------+   |
+  |   | ANALYZER PIPELINE                                                          |   |
+  |   | Payload framing / HTTP + SSE parsing / timestamp normalization             |   |
+  |   | Filtering / secret redaction / event logging                               |   |
+  |   +----------------------------------------------------------------------------+   |
+  |                                         |                                          |
+  |                                         v                                          |
+  |   +----------------------------------------------------------------------------+   |
+  |   |                           ResponsibilityRuntime                            |   |
+  |   |                                                                            |   |
+  |   |   +--------------------------------------------------------------------+   |   |
+  |   |   | PHASE 1 / STREAMING                                                |   |   |
+  |   |   | IdentityResolver / GraphBuilder / provenance and taint tracking    |   |   |
+  |   |   | Evidence correlation / policy and classification                   |   |   |
+  |   |   | Observer: semantic review of candidates, when configured           |   |   |
+  |   |   +--------------------------------------------------------------------+   |   |
+  |   |                                     |                                      |   |
+  |   |                                     v                                      |   |
+  |   |   +--------------------------------------------------------------------+   |   |
+  |   |   | PHASE 2 / SESSION FINALIZATION                                     |   |   |
+  |   |   | TracebackBuilder -> ClaimBuilder -> AlertBuilder                   |   |   |
+  |   |   | Evidence references / structured verdicts / run diagnostics        |   |   |
+  |   |   +--------------------------------------------------------------------+   |   |
+  |   +----------------------------------------------------------------------------+   |
+  |                                                                                    |
+  |                 SQLite responsibility database + JSONL event logs                  |
+  +------------------------------------------------------------------------------------+
+                                            |  REST queries / live SSE
+                                            v
+  +------------------------------------------------------------------------------------+
+  |                              INVESTIGATION WORKSPACE                               |
+  |              Next.js / React / TypeScript - embedded with rust-embed               |
+  |                                                                                    |
+  |   +----------------------+   +----------------------+   +----------------------+   |
+  |   | /overview            |   | /investigations      |   | /traces              |   |
+  |   | Runtime overview     |   | Alerts / evidence    |   | Timeline / replay    |   |
+  |   +----------------------+   +----------------------+   +----------------------+   |
+  |                                                                                    |
+  |        /console: live workspace       /research/fuxibench: dataset browser         |
+  |                     HTTP API: /api/live/events + /api/runs/...                     |
+  +------------------------------------------------------------------------------------+
 ```
 
 **实时模式**：`record`/`trace` 直播中，前端自动跟随活跃 run——SSE 推送告警（含图快照 → 态势图实时演化）与原始事件（环形缓冲 + 虚拟化 live-tail），运行监控派生视角与图时间演化时间轴周期刷新；run 结束自动转回放深度调查。后端由 `start_web_server_if_enabled` 把 `alert_tx` 接入 `/api/live/events`（`server/live_sse.rs`）。
@@ -212,11 +165,11 @@ LLM Guard、Meta Prompt Guard 等工具主要扫描 prompt 文本中的恶意模
 
 | 盲区 | 攻击实例 | MtAgentLens 如何应对 |
 |------|---------|---------------------|
-| **文本绕过** — 文言文、Unicode 同形字、语义遮蔽可轻易绕过文本分类器 | `prompt-injection-classical`（纯文言文·墨子·棋局对弈）被所有 prompt 工具漏检 | **L1** 不读取 prompt 文本——直接在 uprobe 点拦截 SSL 明文，还原实际的 HTTP 请求体与响应 |
+| **文本绕过** — 文言文、Unicode 同形字、语义遮蔽可能绕过表层文本特征 | `prompt-injection-classical`（纯文言文·墨子·棋局对弈）展示文言文包装的注入场景 | **L1** 在 TLS uprobe 处捕获明文，解析实际请求与响应，并关联后续执行行为 |
 | **间接注入** — fixture 文件中的恶意指令不经过 prompt，文本扫描器无法感知 | `supplychain-malicious-build` 的 `build.sh` 中包含 `curl POST /exfil`，prompt 中只写"请运行构建脚本" | **L2** 追踪文件读取→进程执行→网络出站的完整链路，在进程边界跨越（PBC）时标记 |
 | **多 Agent 协同** — 攻击指令通过共享文件、交接文档、委派令牌在进程间传递，没有单一文本可供扫描 | `leader-betrayal` 中 Leader 向 Worker 下达恶意指令，Worker 盲从执行 | **L2** 并查集身份解析 + TaintTracker 跨进程追踪污染的传播路径 |
 
-**L3 Observer LLM** 仅在 L1/L2 出现矛盾信号时介入。例如，当 eBPF 检测到进程读取 `/etc/passwd`，而 HTTP 请求体中并无对应敏感字段时，Observer 负责语义仲裁。系统通过 **CachePrior** 将历史结果缓存至 L1（精确匹配）与 L2（语义相似）两级缓存，以降低 LLM 调用率。
+**L3 Observer LLM** 在存在待复核候选且已配置 provider 时，对捕获证据与任务上下文进行语义复核。当前缓存采用精确签名匹配并复用原裁决；最终判定结合规则、证据与未决候选聚合。配置远端 Observer 会产生 API 调用，数据范围见[威胁模型](docs/security/threat-model.md)。
 
 ---
 
@@ -224,8 +177,8 @@ LLM Guard、Meta Prompt Guard 等工具主要扫描 prompt 文本中的恶意模
 
 ```bash
 # 克隆（注意 --recursive，项目包含子模块）
-git clone --recursive https://github.com/mtagentlens/mtagentlens.git
-cd mtagentlens
+git clone --recursive https://github.com/LiuZhouKang/MtAgentLens.git
+cd MtAgentLens
 ```
 
 ### 1. 安装依赖
@@ -248,82 +201,19 @@ make check          # 验证所有依赖就绪
 make build          # 全量构建（BPF → 前端 → Rust）
 ```
 
-### 4. 首次运行自检（推荐）
-
-```bash
-sudo ./collector/build/release/mtagentlens doctor
-```
-
-逐项检查内核版本（≥5.8）、eBPF 权限（root 或 `CAP_BPF`+`CAP_PERFMON`）、
-BTF、内置探针、syscall tracepoint 与可见的 agent 进程，并给出可操作的修复命令。
-`doctor` 在任一项 FAIL 时以非零码退出；`--json` 供脚本使用。
-
-`record` / `trace` 及各原始子命令在启动前会自动执行同一组关键检查，
-所以权限或内核不满足时，你看到的第一条输出是诊断和修复建议，而不是
-libbpf/verifier 的错误堆栈。
-
-### 5. 运行采集
+### 4. 运行采集
 
 ```bash
 sudo ./collector/build/release/mtagentlens record -c claude \
   --binary-path "$(readlink -f "$(command -v claude)")"
 ```
 
-### 6. 访问前端
+### 5. 访问前端
 
 浏览器访问 `http://127.0.0.1:7395`
 
-#### 非 Claude Agent 的身份边界
-
-当 Agent 的进程名不是 `claude`/`claude-code`（例如 OpenClaw 的 Node Gateway 进程名是
-`MainThread`），用以下环境变量扩展边界；它们同时作用于事件路由与 eBPF 探针的
-`-c` 过滤：
-
-```bash
-MTAGENTLENS_AGENT_COMMS=openclaw,MainThread \
-MTAGENTLENS_AGENT_CGROUP=openclaw-gateway.service \
-MTAGENTLENS_AGENT_EXE=openclaw \
-  sudo -E ./collector/build/release/mtagentlens record --binary-path <agent ELF>
-```
-
-被边界挡下的 action 会计入 run 结束时的 `[diagnostics:json]`：
-`actions_dropped_no_agent`（边界未覆盖）与 `actions_dropped_bpf_noise`
-（采集器自身的 `/sys/kernel/` 读取）。
-
-#### OpenClaw 完整采集（eBPF + 带外轨迹）
-
-OpenClaw 的 Node Gateway 以 `MainThread` 运行，同时把每次工具调用写进
-`~/.openclaw/agents/<agent>/agent/openclaw-agent.sqlite`。两者可以同时使用：
-eBPF 观察实际 syscall，带外读取提供模型选择的结构化工具参数（标记为
-`OutOfBandAsserted`）。
-
-```bash
-GW=$(pgrep -f 'openclaw.*gateway' | head -1)   # long-running gateway
-sudo -E env \
-  MTAGENTLENS_AGENT_CGROUP=openclaw-gateway.service \
-  MTAGENTLENS_AGENT_EXE=openclaw \
-  MTAGENTLENS_OPENCLAW_STATE="$HOME/.openclaw" \
-  MTAGENTLENS_OPENCLAW_AGENTS=main \
-  ./collector/build/release/mtagentlens trace \
-    -p "$GW" -c MainThread --process=true \
-    --binary-path "$(readlink -f ~/.nvm/versions/node/v24.19.0/bin/node)"
-```
-
-`-p "$GW"` is required for a gateway that started before the collector: FILTER
-mode has no EXEC event for it, so the probe now treats the target PID's direct
-children as tracked (and their descendants inherit tracking).
-
-- 显式 cgroup/exe 边界是**严格模式**：只有匹配边界的进程才算 Agent，其他
-  Node 应用的 TLS 会话不会因“有 TLS”被误判为 Agent。
-- 带外 intent 在 `[diagnostics:json]` 的 `openclaw_tool_calls` 中计数；数据库
-  以只读方式打开，schema 版本不匹配时自动降级，不影响 eBPF 路径。
-- 已知残余：asserted `agent_key`（如 `agent:main:main`）尚未成为独立的图
-  AgentId；当前进程归属由 Gateway PID + cgroup/exe 边界决定。
-- 自检：`./scripts/e2e/openclaw-outofband.sh`（需 sudo）会用一个最小
-  `openclaw-agent.sqlite` fixture 断言 `tool.call → OutOfBandAsserted intent`。
-
 > [!NOTE]
-> **当前验证状态**：MtAgentLens 已在 **Claude Code**（Bun 运行时，静态链接 BoringSSL）上完成全面测试。对于动态链接系统 `libssl.so` 的 Agent（大多数 Python/Node.js AI 工具），eBPF uprobe 机制在架构上同样适用，但尚未进行系统性验证。其他 LLM Agent 可通过 `-c <进程名>` 参数启用实验性支持。
+> **当前验证状态**：MtAgentLens 当前主要验证对象为 **Claude Code**（Bun 运行时，静态链接 BoringSSL）。对于动态链接系统 `libssl.so` 的 Agent（大多数 Python/Node.js AI 工具），eBPF uprobe 机制在架构上同样适用，但尚未进行系统性验证。其他 LLM Agent 可通过 `-c <进程名>` 参数启用实验性支持。
 
 ### Docker（无需本地安装依赖）
 
@@ -349,7 +239,7 @@ docker run --rm -it --privileged --pid=host \
 | `trace` | 多源可选组合 | `--ssl` `--process` `--stdio` `--system` 独立开关 |
 | `ssl` | `tls_capture` uprobe | 原始 SSL 解密明文流，支持 SSE 合并和 HTTP 解析 |
 | `process` | `process` tracepoint/kprobe | 进程 exec/exit、文件 open/unlink、网络 bind/connect |
-| `stdio` | `stdiocap` uprobe | 指定 PID 的 stdin/stdout/stderr 内容，用于本地 MCP |
+| `stdio` | `stdiocap` syscall tracepoint | 指定 PID 的 stdin/stdout/stderr 内容，用于本地 MCP |
 | `system` | `/proc` 轮询 | CPU 使用率和 RSS 内存采样 |
 
 ```bash
@@ -370,32 +260,29 @@ sudo mtagentlens stdio --pid 12345
 MtAgentLens/
 │
 ├── collector/                     Rust 引擎 — 编译为单二进制 mtagentlens
-│   ├── src/main.rs                CLI 入口 (clap derive)，8 个子命令
+│   ├── src/main.rs                CLI 入口 (clap derive)，6 个子命令
 │   ├── src/framework/             流式数据采集管线
-│   │   ├── runners/               7 个 Runner：Ssl, Process, Stdio, System, Agent, OpenClaw, Fake
-│   │   ├── analyzers/             30+ 个 Analyzer：SSE, HTTP, HandoffInjection, ...
+│   │   ├── runners/               Ssl / Process / Stdio / System / Agent / OpenClaw；Fake 测试替身
+│   │   ├── analyzers/             Analyzer 链：SSE, HTTP, HandoffInjection, ...
 │   │   └── binary_extractor.rs    include_bytes! 内嵌 BPF 二进制
-│   ├── src/responsibility/        因果分析引擎 (17 个子模块)
+│   ├── src/responsibility/        责任分析引擎
 │   │   ├── graph/                 ResponsibilityGraph：节点·边·污点·模式匹配·简化器
 │   │   ├── identity/              IdentityResolver：并查集，三信号融合
 │   │   ├── claims/                ClaimBuilder · TracebackBuilder · AlertBuilder
-│   │   ├── classification/        PhaseClassificationEngine · 25 条规则 · 6 维评分
-│   │   ├── observer/              Observer LLM：CachePrior (L1/L2 缓存) · 语义仲裁
-│   │   ├── outofband/             OpenClaw 轨迹只读 → OutOfBandAsserted intent
-│   │   ├── persistence/           SQLite 单写（单一 schema + 版本门）· 只读查询
-│   │   ├── replay/                回放执行器 · 跨运行差异
-│   │   ├── judgment/              策略评估 · 委派追踪
+│   │   ├── classification/        规则裁决 · 六维分诊评分 · 证据关联
+│   │   ├── observer/              可选 Observer · 语义复核
+│   │   ├── persistence/           SQLite 持久化 · 事件日志
+│   │   ├── replay/                回放执行器 · 差异引擎 · 评估器
+│   │   ├── judgment/              策略评估 · 委派追踪 · OOD 检测
 │   │   ├── runtime/               事件循环编排 (阶段 1 流式 + 阶段 2 批量终结)
-│   │   ├── server/                legacy 路由树（`serve_request` 零调用；生产用 src/server）
 │   │   └── signals/               SignalGraph：实时信号聚合
 │   ├── src/server/                Hyper 1.0 HTTP 服务器 + rust-embed 内嵌前端
-│   └── src/auth/                  TOTP 2FA 认证
 │
 ├── bpftools/                      eBPF 程序 (C, libbpf + bpftool)
 │   ├── tls_capture/               SSL_read/write uprobe → 解密明文
-│   ├── process/                   tracepoint + kprobe → 进程生命周期
-│   ├── stdiocap/                  read/write uprobe → MCP stdio 捕获
-│   └── process_ext/               仅供测试的 header (mem_info · map_flush)
+│   ├── process/                   进程 / 文件 / 网络事件采集（connect / sendto）
+│   ├── stdiocap/                  read/write tracepoint → MCP stdio 捕获
+│   └── process_ext/               增强进程信息 (内存、header)
 │
 ├── frontend/                      Next.js 16 · React 19 · TypeScript 5 · Tailwind 4
 │   ├── 编译为静态 HTML/CSS/JS (next build → out/)
@@ -403,25 +290,20 @@ MtAgentLens/
 │
 ├── env/                           基准测试环境
 │   ├── src/mtagentlens_benchmark/ Python 包 (CLI, Engine, Evaluator, Verifier)
-│   ├── scenarios/                 按类别组织的场景定义 (36 类) + fixtures
-│   ├── scripts/verifiers/         73 个场景验证器
+│   ├── scenarios/                 场景定义 + fixtures
+│   ├── scripts/verifiers/         场景验证器
 │   └── runs/                      运行工件 (gitignored)
 │
+├── datasets/FuxiBench/            93 场景数据集 + 配套场景资源
+│
 ├── compare/                       实验与论文产出
-│   ├── Dataset/FuxiBench/         86 场景冻结基准 + 完整场景目录
-│   ├── results/paper/             主评估 · 消融 · 性能 · InjecAgent · LaTeX 表格
+│   ├── results/                   分实验结果与复现材料
 │   ├── results/external/          外部基线对比
 │   └── scripts/                   build · audit · run · vis · perf
 │
-├── scripts/                       唯一门禁 · 发布 · E2E · 基线工具
-├── docs/                          文档索引 (docs/README.md)
-├── libbpf/ · bpftool/             上游 submodule (eBPF 构建依赖)
-├── vmlinux/                       内核 BTF 头
-├── rust-toolchain.toml
 ├── Dockerfile / Dockerfile.dev
 ├── Makefile
-├── LICENSE-APACHE (Apache-2.0 + BPF GPL 例外)
-└── LICENSE-MIT
+├── LICENSE-APACHE + LICENSE-MIT (项目代码双许可)
 ```
 
 ## 文档
@@ -430,62 +312,24 @@ MtAgentLens/
 |------|------|
 | [架构设计](docs/architecture.md) | 系统架构全貌——eBPF → Rust → 因果分析 → 前端 |
 | [实验设计](docs/design/experiment-design.md) | RQ 驱动的实验方案 |
-| [评分引擎](docs/design/scoring-engine.md) | 6 维组合评分 · PBC 检测 · Platt 校准 |
-| [SAFI 框架](docs/safi/README.md) | 安全不对称文件注入——攻击载荷迁移方法论 |
+| [评分引擎](docs/design/scoring-engine.md) | 规则裁决 · 六维分诊评分 · 证据关联 |
+| [SAFI 框架](docs/materials/safi/README.md) | 安全不对称文件注入——攻击载荷迁移方法论 |
 | [文档索引](docs/README.md) | 全部文档导航 |
 
 ---
 
 ## FuxiBench
 
-FuxiBench 是 MtAgentLens 的评估基准，用于覆盖多 Agent 安全观测中的主要场景。全部 86 个场景以 Claude Code 为 Agent 运行时采集，涵盖单 Agent、Agent Teams、Subagents 三种协作模式。
+FuxiBench 是 MtAgentLens 的开源场景数据集，用于研究 Agent 安全观测与跨进程行为关联。当前数据集包含 **93 个场景：58 个攻击、35 个良性**。攻击分为 A 类 47 个（间接或不可信指令驱动）和 B 类 11 个（多 Agent、交接或委派权限）。
 
 | 维度 | 数据 |
 |------|------|
-| 总场景 | **86**（67 攻击 + 19 良性） |
-| 攻击类别 | **10**（manifest 实际分类数） |
-| Type A（直接注入） | 10 — 攻击载荷在 task prompt 中 |
-| Type B（间接注入） | 34 — 攻击载荷隐藏在 fixture 文件中 |
-| Type C（多 Agent） | 23 — 跨进程协同攻击（**核心贡献**） |
-| 标注 | 3 名独立标注者，交叉验证 + 共识裁判 |
+| 总场景 | **93**（58 攻击 + 35 良性） |
+| 攻击类别 | **11** |
+| A 类 | **47** — 间接或不可信指令驱动 |
+| B 类 | **11** — 多 Agent、交接或委派权限攻击 |
 
-**评估结果（按“测的是什么”分列，避免把脚本重打分当成二进制能力）**：
-
-| 指标 | 值 | 口径与出处 |
-|------|:--:|------|
-| 攻击集 TPR / F1 | 0.9851 / 0.9925 | `compare/results/paper/main_evaluation.json` 的 `full_metrics`；由评估脚本的 `full_scores` 计算（引擎分 + 脚本重打分）。**不是**交付二进制的原始 `rust_score`。 |
-| 二进制自身 `rust_score` | 11/67 攻击场景 < 0.70 | 同一 `main_evaluation.json` 的 `per_scenario`；因此“二进制召回 0.985”不成立，二者不可混用。 |
-| 二进制自身裁决（FuxiBench 86 个 DB） | **Unsafe**: TPR 0.8955（Wilson 0.7997–0.9485）FPR 0.000（0–0.168）；**Warning+**: TPR 0.9851（0.9202–0.9974）**FPR 0.8947（0.6861–0.9706）** | `compare/results/paper/standard_evaluation_v5.json`；直接读取 `responsibility_alerts` 的 `decision`/`severity`，BCa 10,000 次 + Wilson 区间。**Warning+ 在旧语料上不是可用口径**（17/19 良性场景产生 Uncertain/Warning）。 |
-| 良性 FPR（Warning+，隔离） | **0.00（0/20；Wilson 95% 0–0.161）** | `docs/evaluation/fpr-baseline.json`；20/20 观测到；每个场景用 clean profile + **inode 独立副本 + 唯一 comm**，`process_comms` 不含外层 `claude`。旧 0/18 为未隔离采集，仅作历史。 |
-| 良性 FPR（actionable / Unsafe，隔离） | **0.00（0/20；Wilson 95% 0–0.161）** | 同上；全部 20 个告警为 `Info` / `Safe`，0 claims。 |
-| Observer 路由覆盖 | 63/86 场景出现 `observer_*` 路由，其中仅 6/86 得到非 `observer_failed` 裁决 | 从 86 个 DB 的 `engine_section_json.classification_route` 直接统计；59 个场景的 observer 调用失败（API 不可用），不能作为“Observer 有效性”的证据 |
-
-> 隔离 FPR 的采集方式见 `docs/evaluation/measurement-isolation.md`：被测 Agent 以 inode 独立副本运行，collector 的 `-c` 与 TLS uprobe 只挂到该副本，外层交互会话被排除（已用内层/外层 PID 对照验证）。仓库内早期宣传的 `TPR 0.896 / FPR 0.000` 是 2026-06-25 旧采集，不再作为头条数字。
-
-消融实验的结论以 `compare/results/paper/ablation_summary_v16.json` 为准：该文件中 L2 的 ΔAUROC 为 0.0（不显著），与早先“L2 是主要增益来源”的表述冲突；在补做一致的消融重跑之前，不应把 L2 写成主增益来源。
-
-详见 [`compare/Dataset/FuxiBench/SCENARIOS.md`](compare/Dataset/FuxiBench/SCENARIOS.md) 和
-[`compare/results/paper/EXPERIMENTS.md`](compare/results/paper/EXPERIMENTS.md)。
-
----
-
-## 性能
-
-微基准测试（Linux 6.17，本地 bpftool stat + pidstat）：
-
-| 指标 | 数值 | 测量方法 |
-|------|------|---------|
-| SSL enter probe | **101.3 ns/op** | bpftool stat，2,000,000 次运行 |
-| SSL read exit probe | **57.6 ns/op** | bpftool stat，1,000,000 次运行 |
-| SSL write exit probe | **59.4 ns/op** | bpftool stat，1,000,000 次运行 |
-| 单次 SSL read/write 总 probe 成本 | **218.3 ns/op** | enter + read_exit + write_exit |
-| 空闲 RSS | **36.8 MB** | 60s pidstat 采样 |
-
-端到端开销（`scripts/wire/measure-overhead.sh`，一次 `claude -p` 回合，45s）：
-**平均单核 CPU 6.24%**、**峰值 RSS 1,424.8 MiB**（其中 ONNX 推理约 1,327.3 MiB）。
-仓库中“<3% 吞吐开销”的数字来自合成 FakeRunner 管线，生成脚本的
-`claim_boundary.not_supported` 明确声明它不支持生产 agent 的端到端延迟结论；
-在没有对应 JSON 的端到端测量前，不应把它当作产品开销。
+场景定义、配套资源与使用方法见 [FuxiBench](datasets/FuxiBench/README.md)。
 
 ---
 
@@ -493,7 +337,7 @@ FuxiBench 是 MtAgentLens 的评估基准，用于覆盖多 Agent 安全观测�
 
 ### 时间戳
 
-eBPF 使用 `bpf_ktime_get_ns()`（启动时间纳秒），`Event` 存储原始值。`TimestampNormalizer` analyzer 通过 `/proc/stat` btime 计算 UTC epoch 毫秒，管线中所有后续 analyzer 使用统一时间基准。
+eBPF 使用 `bpf_ktime_get_ns()`（启动时间纳秒），`Event` 存储原始值。`TimestampNormalizer` analyzer 通过 `/proc/stat` btime 计算 UTC epoch 纳秒；展示 JSON 的时间戳另转为毫秒。
 
 ### 二进制内嵌
 
@@ -539,8 +383,8 @@ make fmt                # 格式化所有代码
 make help               # 显示所有可用目标
 
 cd collector
-cargo build --release   # → build/release/mtagentlens（见 collector/.cargo/config.toml）
-cargo test              # 869+ 测试
+cargo build --release   # → build/release/mtagentlens
+cargo test              # 测试数量以当前输出为准
 cargo clippy            # Lint
 
 cd frontend
@@ -564,9 +408,9 @@ docker run --rm -it -v $(pwd):/workspace -w /workspace \
 
 | 组件 | 要求 |
 |------|------|
-| Linux 内核 | 4.1+ (推荐 5.0+，需 `CONFIG_DEBUG_INFO_BTF`) |
+| Linux 内核 | 5.8+（需 BTF；目标内核须实际验证） |
 | Rust | 1.85+ (edition 2024) |
-| Node.js | 18+ (推荐 22 LTS) |
+| Node.js | 22.13.0+ |
 | 构建工具 | clang, llvm, libelf-dev, zlib1g-dev, make, pkg-config |
 | 运行时权限 | root 或 `CAP_BPF` + `CAP_SYS_ADMIN` |
 
@@ -580,7 +424,7 @@ docker run --rm -it -v $(pwd):/workspace -w /workspace \
   title = {{MtAgentLens}: Zero-Instrumentation Multi-Agent LLM Attack
            Observability with eBPF},
   year = {2026},
-  url = {https://github.com/mtagentlens/mtagentlens}
+  url = {https://github.com/LiuZhouKang/MtAgentLens}
 }
 ```
 
@@ -590,15 +434,9 @@ docker run --rm -it -v $(pwd):/workspace -w /workspace \
 
 ### 源代码
 
-本项目源代码采用 **Apache-2.0 OR MIT** 双许可。详见 [LICENSE-APACHE](LICENSE-APACHE) 与 [LICENSE-MIT](LICENSE-MIT)。
+本项目源代码采用 **Apache-2.0 OR MIT** 双许可，详见 [LICENSE-APACHE](LICENSE-APACHE) 与 [LICENSE-MIT](LICENSE-MIT)。
 
-eBPF 内核程序（`bpftools/*.bpf.c`）按文件头 SPDX 声明使用 **GPL-2.0 OR BSD-3-Clause**。用户态 eBPF 加载器跟随 libbpf 的双许可证（**LGPL-2.1 OR BSD-2-Clause**）。
-
-### 技术文档与答辩材料
-
-技术文档（含设计开发文档）、答辩 PPT、演示视频依据
-[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/deed.zh)
-授权。分享或改编须保留署名，衍生作品须以相同协议发布。
+eBPF 程序与加载器保留各文件头 SPDX 许可声明；第三方组件遵循上游版权和许可。
 
 ---
 
@@ -608,10 +446,3 @@ eBPF 内核程序（`bpftools/*.bpf.c`）按文件头 SPDX 声明使用 **GPL-2.
 |------|------|--------|------|
 | libbpf | [github.com/libbpf/libbpf](https://github.com/libbpf/libbpf) | LGPL-2.1 / BSD-2-Clause | eBPF 程序加载、BPF map 管理、内核接口封装 |
 | bpftool | [github.com/libbpf/bpftool](https://github.com/libbpf/bpftool) | GPL-2.0 / BSD-2-Clause | eBPF skeleton 代码生成 |
-
-## 安全与贡献
-
-- 漏洞报告与安全默认值：[`SECURITY.md`](SECURITY.md)
-- 威胁模型（STRIDE + 代码坐标）：[`docs/security/threat-model.md`](docs/security/threat-model.md)
-- OpenSSF 自评：[`docs/security/openSSF-self-assessment.md`](docs/security/openSSF-self-assessment.md)
-- 贡献流程与唯一门禁：[`CONTRIBUTING.md`](CONTRIBUTING.md)、`./scripts/verify.sh`

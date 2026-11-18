@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll } from 'vitest';
 import '@testing-library/jest-dom/vitest';
-import { cleanup } from '@testing-library/react';
+import { cleanup, configure } from '@testing-library/react';
 import initSqlJs from 'sql.js';
 import { ScrollTrigger } from 'gsap/ScrollTrigger';
 import { server } from '@/mocks/server';
@@ -11,6 +11,12 @@ import { server } from '@/mocks/server';
 // injected here. This file only ever runs under vitest — never part of the
 // Next.js browser bundle — so the CJS glue's Node-only requires are safe.
 (globalThis as unknown as { initSqlJs?: typeof initSqlJs }).initSqlJs = initSqlJs;
+
+// verify.sh runs this suite beside cargo clippy and the Rust tests. The default
+// 1s async deadline is enough on an idle machine but can expire while the CPU is
+// compiling; a passing wait resolves immediately, so this only widens the
+// deadline for genuinely slow reactions.
+configure({ asyncUtilTimeout: 5000 });
 
 // Mock ResizeObserver for ReactFlow (@xyflow/react)
 globalThis.ResizeObserver = class ResizeObserver {

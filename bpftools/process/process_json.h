@@ -145,9 +145,24 @@ static inline const char *net_event_name(unsigned char op)
 {
 	switch (op) {
 	case NET_OP_SENDTO:
+	case NET_OP_SEND:
+	case NET_OP_SENDMSG:
+	case NET_OP_SOCKET_WRITE:
 		return "NETWORK_SEND";
 	default:
 		return "NETWORK_CONNECT";
+	}
+}
+
+static inline const char *net_peer_source_name(unsigned char source)
+{
+	switch (source) {
+	case NET_PEER_SOCKADDR:
+		return "sockaddr";
+	case NET_PEER_SOCKET:
+		return "socket_peer";
+	default:
+		return "none";
 	}
 }
 
@@ -198,6 +213,27 @@ static inline void print_network_event(const struct event *e, uint64_t timestamp
 	print_syscall_result(e);
 	printf(",\"net_op\":{");
 	printf("\"family\":\"%s\"", net_family_name(e->net_op.family));
+	/* send(2)/sendmsg(2) and connected-socket sendto(NUL) have no usable
+	 * sockaddr argument; report the fd, requested byte count and the peer
+	 * provenance so the consumer can tell a resolved tuple from an unknown
+	 * one. Explicit-address sendto/connect keep the legacy shape. */
+	{
+		bool send_family = e->net_op.op == NET_OP_SEND ||
+				   e->net_op.op == NET_OP_SENDMSG ||
+				   e->net_op.op == NET_OP_SOCKET_WRITE ||
+				   (e->net_op.op == NET_OP_SENDTO &&
+				    e->net_op.peer_source != NET_PEER_NONE);
+
+		if (send_family) {
+			/* write(2)/writev(2) has no sockfd argument; transmit -1 as
+			 * "not observable" rather than inventing a descriptor. */
+			if (e->net_op.sockfd >= 0)
+				printf(",\"sockfd\":%d", e->net_op.sockfd);
+			printf(",\"bytes\":%u,\"peer_source\":\"%s\"",
+			       e->net_op.len,
+			       net_peer_source_name(e->net_op.peer_source));
+		}
+	}
 	if (e->net_op.supported) {
 		/* INET6_ADDRSTRLEN covers the longest IPv6 form. */
 		char host[INET6_ADDRSTRLEN];

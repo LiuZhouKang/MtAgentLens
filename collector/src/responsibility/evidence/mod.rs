@@ -14,6 +14,7 @@ pub mod argument_matcher;
 pub mod buffer;
 pub mod confidence;
 pub mod correlator;
+mod correlator_index;
 pub mod intent_extractor;
 pub mod non_link_diagnostic;
 pub mod quality;

@@ -26,7 +26,10 @@ enum drop_reason {
 	DROP_RINGBUF_FULL = 0,       /* bpf_ringbuf_reserve returned NULL */
 	DROP_PENDING_TABLE_FULL = 1, /* pending_syscalls update failed */
 	DROP_USER_READ_FAILED = 2,   /* user pointer could not be read */
-	DROP_REASON_MAX = 3,
+	/* A successful send-family syscall whose socket metadata (family/peer)
+	 * was not available at sys_exit. Never silently report it as an event. */
+	DROP_SEND_META_MISSING = 3,
+	DROP_REASON_MAX = 4,
 };
 
 enum event_type {
@@ -44,6 +47,19 @@ enum event_type {
 enum net_op_kind {
 	NET_OP_CONNECT = 0,
 	NET_OP_SENDTO = 1,
+	NET_OP_SEND = 2,    /* send(2) on a connected socket */
+	NET_OP_SENDMSG = 3, /* sendmsg(2); peer resolved from msg_name or socket */
+	/* write(2)/writev(2) on a connected socket. libuv/Node and OpenSSL's
+	 * socket BIO use this path, so send-family coverage alone misses them. */
+	NET_OP_SOCKET_WRITE = 4,
+};
+
+/* Where a NETWORK_SEND peer came from. 0 means no peer was recoverable and the
+ * JSON says so (`unsupported_family`) instead of fabricating host:port. */
+enum net_peer_source {
+	NET_PEER_NONE = 0,
+	NET_PEER_SOCKADDR = 1, /* explicit dest_addr / msg_name from userspace */
+	NET_PEER_SOCKET = 2,   /* connected-socket 4-tuple read from struct sock */
 };
 
 /* Address families this probe reports. Both AF_INET and AF_INET6 are decoded;
@@ -61,6 +77,12 @@ struct net_op_data {
 	unsigned int addr;      /* IPv4 address, network byte order as read */
 	unsigned short port;    /* port, host byte order (bpf_ntohs applied) */
 	unsigned char addr6[16]; /* IPv6 address, network byte order as read */
+	/* send(2)/sendmsg(2) carry no sockaddr argument on a connected socket.
+	 * The fd and requested byte count come from the syscall; the peer comes
+	 * from the socket itself (kernel side) when it can be determined. */
+	int sockfd;              /* -1 when the syscall did not carry an fd */
+	unsigned int len;        /* requested payload bytes (0 when unknown) */
+	unsigned char peer_source; /* enum net_peer_source */
 };
 
 /* What a FILE_OPERATION event describes.
@@ -132,6 +154,15 @@ struct event {
 	};
 	bool exit_event;
 	struct pid_namespace_context pid_namespace;
+};
+
+/* Diagnostic sample for a successful send-family syscall whose socket
+ * metadata was missing at exit (see PROCESS_SEND_META_STATS). */
+struct send_miss_sample {
+	unsigned long long count;
+	unsigned int pid;
+	unsigned short op;
+	char comm[TASK_COMM_LEN];
 };
 
 struct command_filter {

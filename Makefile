@@ -2,7 +2,7 @@
 # 用法:
 #   make check          检查构建环境是否就绪（推荐第一步）
 #   make build          全量构建 (BPF → 前端 → Rust)
-#   make test           快速测试 (eBPF + Rust + 前端构建；完整门禁: scripts/verify.sh)
+#   make test           快速测试 (eBPF + Rust + 前端单测；完整门禁: scripts/verify.sh)
 #   make docker         构建 Docker 镜像
 #   make help           显示所有目标
 
@@ -113,7 +113,7 @@ dev-frontend: ## 启动前端开发服务器 (:7395)
 # ═══════════════════════════════════════════════════════════════════════════
 
 .PHONY: verify
-verify: ## 运行唯一门禁（本地/任何自动化都逐字调用）
+verify: ## 运行默认门禁（源码/契约/构建/eBPF/前端单测）
 	@./scripts/verify.sh
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -130,7 +130,8 @@ annotate-legacy: ## 启动历史标注工作台（旧 DB 只读核查；新试�
 	@python3 tools/annotator/server.py --dbs "$(DBS)"
 
 .PHONY: test
-test: test-bpf test-rust test-frontend-build ## 快速测试（完整门禁见 scripts/verify.sh）
+test: ## 快速测试（不构建前端；完整门禁见 scripts/verify.sh）
+	@$(MAKE) -j3 --no-print-directory test-bpf test-rust test-frontend
 	@printf "\n  $(CHECK) 所有测试通过\n\n"
 
 .PHONY: test-bpf
@@ -141,7 +142,7 @@ test-bpf: ## 运行 eBPF 测试
 .PHONY: test-rust
 test-rust: ## 运行 Rust 单元/集成测试
 	@printf "  $(CYAN)[test]$(NC) Rust collector...\n"
-	@cd $(COLLECTOR_DIR) && cargo test
+	@./scripts/run-rust-tests.sh
 
 .PHONY: test-rust-all
 test-rust-all: ## 运行 Rust 仅 ignored 测试（需运行环境）
@@ -244,7 +245,8 @@ help: ## 显示此帮助信息
 	@printf "    make dev-frontend      启动前端开发服务器\n"
 	@printf "\n"
 	@printf "  ${CYAN}测试与质量:${NC}\n"
-	@printf "    make test              快速测试（完整门禁: scripts/verify.sh）\n"
+	@printf "    make verify            默认门禁（源码/契约/构建/eBPF/前端）\n"
+	@printf "    make test              快速测试（eBPF + Rust + vitest）\n"
 	@printf "    make test-bpf          eBPF 测试\n"
 	@printf "    make test-rust         Rust 测试\n"
 	@printf "    make test-rust-all     Rust 仅 ignored 测试（需运行环境）\n"

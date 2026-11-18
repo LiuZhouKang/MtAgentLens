@@ -22,10 +22,17 @@ eBPF 单程序构建使用 `make .output/bin/<name>`。
 ## 修改与验证
 
 1. 按现有设计做最小完整修改；功能修复先复现问题并补聚焦回归测试。
-2. 先运行受影响模块的检查；提交前运行完整离线门禁：
+2. 先运行受影响模块的检查；提交前运行默认离线门禁：
 
    ```bash
    ./scripts/verify.sh
+   ```
+
+   改动 `compare/`、`env/`、`tools/annotator/`、`scripts/evaluation/` 或
+   `datasets/FuxiBench/` 时，再按需运行研究测试：
+
+   ```bash
+   env/.venv/bin/python -m pytest -q compare/tests tools/annotator/tests scripts/tests env/tests
    ```
 
 3. 修复失败根因，不通过忽略测试、放宽 lint 或提高预算换取通过。
@@ -33,9 +40,10 @@ eBPF 单程序构建使用 `make .output/bin/<name>`。
    数据库改动先读[单一 schema 决策](../docs/adr/0005-single-schema.md)，
    对外来数据库先只读分类，不能直接执行 DDL。
 
-完整门禁需要本地实验资料；仅源码检出不包含所有大体积数据库。
-缺少数据时按失败项与[复现手册](../docs/evaluation/REPRODUCE.md)补齐相应输入，
-不要伪造记录或重新生成历史证据。普通 FuxiBench 目录无需发布标识或全包校验清单。
+研究测试需要本地实验资料；仅源码检出不包含所有大体积数据库。缺少数据时按
+失败项与[复现手册](../docs/evaluation/REPRODUCE.md)补齐相应输入，不要伪造记录
+或重新生成历史证据。GT 与 FuxiBench 打包检查按需单独运行；普通 FuxiBench
+目录无需发布标识或全包校验清单。
 
 发布前另运行网络依赖审计：
 
@@ -74,12 +82,22 @@ python3 scripts/audit_deps.py all
 
 | 路径 | 用途 | 何时运行 |
 |------|------|----------|
-| `verify.sh` | **唯一离线门禁**，预算只降；具体检查以脚本为准 | 每次改动；提交前 |
+| `verify.sh` | **默认离线门禁**：Rust/前端/eBPF 并行；契约与构建检查，预算只降 | 每次改动；提交前 |
+| `run-rust-tests.sh` | Rust 测试二进制并发执行；`make test-rust` 与 `verify.sh` 共用 | 由门禁调用；也可单独运行 |
+| `bench-telemetry.sh` | 遥测投影压测：冷启动、热读延迟、RSS（12.5MB/200MB/1GB）；产物在 `$MTL_BENCH_DIR` | 改投影/缓存后 |
+| `bench-responsibility.sh` | 归因运行时 M0 压测：route 吞吐、trigger p50/p95、finalize、RSS、DB 大小 | 改 runtime/trigger 后 |
+| `bench-realtime-slo.sh` | 实时 SLO/soak：10k–1M、10 并发、HTTP 读延迟；预算/超时显式记录，不隐藏 timeout | 改采集/归因后；M2 验收 |
+| `check-telemetry-contract.py` | 属性注册表、forbidden 字段、OTLP/JSON 形状契约；`otlp_contract.rs` 也调用它 | 改 telemetry 属性/导出后 |
 | `audit_deps.py` + `audit-budget.json` | 依赖审计（cargo/npm，需网络） | 发布前；预算只降 |
 | `check_fresh_clone.sh` | 隔离检出候选工作树，或 `--commit REF` 固定提交及其子模块；重新安装依赖并跑门禁 | 改构建/嵌入/子模块后 |
 | `repro.sh` | 按锁文件安装前端依赖，构建并验证候选产物；失败即停止，输出版本与哈希清单 | 本地复现；严格发布隔离检查仍需单独完成 |
 | `release.sh` | 二进制 + 文档 tarball + SHA-256（可选 GPG） | 发布 |
 | `decrypt_trace.sh` | 用 `tshark` + `run_dir/tls.keys` 解密 `collector/trace.pcap`，输出每个 TLS 流的明文 | 调试 SSL 明文；需 `tshark` |
+| `demo-observability.sh` | 合成 fixture 的本地演示：写有界 events artifact、启动只读 HTTP 服务（默认 7395） | 看 Web/TUI 工作台；无需 root |
+| `g0_collector_replay.sh` | 把 G0 batch 的 `collector_input/` 重放进 collector 库 WAM/CERS 投影；不产生 G1–G4 声明 | 改 G0 投影后 |
+| `g2-wam-smoke.sh` | 真实 root 采集的 G2+WAM smoke：断言 intent→FileOpen→L1Exact→WAM 4 stages→CERS abstain | 改采集/归因后；需 root/CAP_BPF |
+| `ci-real-capture-smoke.sh` | 固定 release 依次跑 passive/forbidden/allowed/unknown 并重复，输出 `summary.json` | 真实捕获 RC；需 root |
+| `capture-rc-manifest.sh` | 把 CI summary 与 binary/kernel/git 状态绑定成 RC manifest | 证据冻结；需已有 summary |
 | `e2e/` | 真实 E2E：`record-smoke`、`snapshots-contract`、`openclaw-outofband` | 需要 sudo |
 | `wire/` | 原始 wire 语料、FPR/开销基线、OpenClaw 交叉校验 | 采集/复测基线 |
 | `spikes/` | 有复测用途的探针实验（网络 E2E、噪声、P3b 覆盖） | 按需；先检查适用版本 |
@@ -87,7 +105,7 @@ python3 scripts/audit_deps.py all
 | `evaluation/` | 二进制裁决 BCa/Wilson 复现、独立标注一致性 | 生成评估产物 |
 | `evaluation/freeze_rc.py` | 冻结 release candidate 身份：binary/eBPF helper/dataset/工具链 hash + git 脏状态 + 门禁日志 hash；输入缺失即报错，记录只写一次 | 跑正式实验前 |
 | `evaluation/enrich_campaign_results.py` | 为已测量的 campaign 行补上权威 `capture_quality_status`/`evaluation_status`（只写派生账本，读不到则 unknown） | 汇总前 |
-| `tests/` | 审计门的契约测试 | 由 `verify.sh` 第 14 门运行 |
+| `tests/` | 审计门与实验产物的契约测试 | `test_audit_deps.py` 由 `verify.sh` 运行；其余随研究 pytest 运行 |
 
 所有命令从仓库根运行。真实内核采集需要权限；浏览器检查需要浏览器依赖；联网依赖审计在发布前独立运行，当前没有 CI audit stage。
 

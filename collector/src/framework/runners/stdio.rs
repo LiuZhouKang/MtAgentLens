@@ -89,6 +89,28 @@ impl StdioRunner {
     }
 
     fn parse_stdio_event(json_value: serde_json::Value) -> Option<Event> {
+        // CAPTURE_HEALTH is a runner-level sentinel emitted by stdiocap, not a
+        // payload event: it has no timestamp_ns/pid. Dropping it hid capture
+        // health from every stdio trace even when the helper reported healthy.
+        if json_value.get("event").and_then(|v| v.as_str()) == Some("CAPTURE_HEALTH") {
+            let timestamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos() as u64;
+            let pid = json_value.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let comm = json_value
+                .get("comm")
+                .and_then(|v| v.as_str())
+                .unwrap_or("stdiocap")
+                .to_string();
+            return Some(Event::new_with_timestamp(
+                timestamp,
+                "stdio".to_string(),
+                pid,
+                comm,
+                json_value,
+            ));
+        }
         let timestamp = match json_value.get("timestamp_ns").and_then(|v| v.as_u64()) {
             Some(value) => value,
             None => {
@@ -218,6 +240,19 @@ mod tests {
                 "--verbose".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn health_sentinel_without_timestamp_is_preserved() {
+        let health = serde_json::json!({
+            "event": "CAPTURE_HEALTH",
+            "health": {"status": "healthy", "sources": {}}
+        });
+        let event = StdioRunner::parse_stdio_event(health).expect("health must not be dropped");
+        assert_eq!(event.source, "stdio");
+        assert_eq!(event.pid, 0);
+        assert!(event.timestamp > 0);
+        assert_eq!(event.data["health"]["status"], "healthy");
     }
 
     #[test]

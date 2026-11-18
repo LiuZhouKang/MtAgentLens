@@ -20,6 +20,7 @@ import {
 import { buildWhyFacets, filterAlertsByFacet, EMPTY_WHY } from '@/lib/why-facets';
 import { useRunEvidence } from '@/lib/use-run-evidence';
 import EvidenceNotice from '@/components/investigation/evidence-notice';
+import { ResearchPlane } from '@/components/investigation/research-plane';
 import { useHashRouteState } from '@/lib/use-hash-route-state';
 
 export default function InvestigationsPageClient() {
@@ -125,12 +126,41 @@ export default function InvestigationsPageClient() {
     <div
       className="ln-page__inner"
       ref={pageRef}
+      tabIndex={0}
+      aria-label="调查页面（可滚动）"
       style={{ maxWidth: 1300, margin: '0 auto', padding: '12px 14px', position: 'relative' }}
     >
       <div style={{ position: 'absolute', top: 10, right: 12, zIndex: 5 }}>
         <LiveRunningBadge />
       </div>
       <EvidenceNotice loading={evidenceLoading} error={evidenceError} />
+      <div
+        data-testid="research-preview-unavailable"
+        style={{
+          marginBottom: 6,
+          padding: '8px 10px',
+          border: '1px solid rgba(148,163,184,0.22)',
+          borderRadius: 8,
+          background: 'rgba(148,163,184,0.05)',
+          color: 'var(--ln-text-secondary, #b9b9be)',
+          fontSize: 11,
+          lineHeight: 1.55,
+        }}
+      >
+        <strong style={{ color: 'var(--ln-text-secondary, #b9b9be)' }}>Legacy plane</strong>{' '}
+        · 上方的 alerts / evidence / claims 是 legacy 管线，不是 WAM/CERS。研究平面（WAM 六阶段 +
+        CERS 有界竞争解释）在下方独立展示，并保持 <code>review-only</code> /{' '}
+        <code>G1–G4 NOT_RUN</code> 的诚实边界。
+      </div>
+      <ResearchPlane run={activeRunId ?? 'live'} />
+      <style>{`
+        .ln-page__inner .ln-eyebrow { color: var(--ln-text-secondary, #b9b9be); }
+        /* Legacy inline muted text fails color-contrast on this page only. */
+        .ln-page__inner [aria-live="polite"][style*="--ln-text-muted"],
+        .ln-page__inner #why-attribution-body div[style*="--ln-text-muted"] {
+          color: var(--ln-text-secondary, #b9b9be) !important;
+        }
+      `}</style>
       <div style={{ marginBottom: 12 }}>
         <WhyAttribution
           why={why}

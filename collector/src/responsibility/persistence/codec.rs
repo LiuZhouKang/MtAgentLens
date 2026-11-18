@@ -22,6 +22,21 @@ pub fn encode_json(payload: &str) -> Result<String, String> {
     Ok(format!("{PREFIX}{encoded}"))
 }
 
+/// Serialize a value directly through the zstd encoder. This avoids building
+/// the full JSON string first; a 1M-run checkpoint was ~100MB of text before
+/// compression and dominated finalize peak RSS.
+pub fn encode_json_value<T: serde::Serialize>(value: &T) -> Result<String, String> {
+    let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 1)
+        .map_err(|e| format!("zstd encoder init failed: {e}"))?;
+    serde_json::to_writer(&mut encoder, value)
+        .map_err(|e| format!("checkpoint serialization failed: {e}"))?;
+    let compressed = encoder
+        .finish()
+        .map_err(|e| format!("zstd finish failed: {e}"))?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(compressed);
+    Ok(format!("{PREFIX}{encoded}"))
+}
+
 pub fn decode_json(payload: &str) -> Result<String, String> {
     let Some(encoded) = payload.strip_prefix(PREFIX) else {
         return Ok(payload.to_owned());
@@ -37,6 +52,19 @@ pub fn decode_json(payload: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_encoder_roundtrips_large_values() {
+        let value = serde_json::json!({
+            "schema": "mtagentlens.test/v1",
+            "nodes": (0..500).map(|index| format!("node-{index}")).collect::<Vec<_>>(),
+        });
+        let encoded = encode_json_value(&value).expect("streaming encode");
+        assert!(encoded.starts_with(PREFIX));
+        let decoded = decode_json(&encoded).expect("decode");
+        let parsed: serde_json::Value = serde_json::from_str(&decoded).expect("utf8 json");
+        assert_eq!(parsed, value);
+    }
 
     #[test]
     fn small_payloads_stay_plain_text() {

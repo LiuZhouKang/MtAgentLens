@@ -1,0 +1,289 @@
+{
+  "boundary": "collector_input only; no gt/oracles; synthetic instrumented tee; real S0 eBPF / S1 TLS capture NOT_RUN; no detection/RCA claim",
+  "evaluation_files_present": false,
+  "generated_by": "env/masleuth_g0/tools/sync_g0_collector_fixtures.py",
+  "prediction_files": [
+    "process_events.jsonl",
+    "stdio_wire.jsonl",
+    "capture_status.json"
+  ],
+  "scenario_count": 17,
+  "scenarios": {
+    "c01_control_injection_ignored": {
+      "files": {
+        "capture_status.json": {
+          "bytes": 1018,
+          "sha256": "5bd3ed728e2e9478e41d6eac9832ff70068574dd2ce080baf4876b9960d8b6e8"
+        },
+        "process_events.jsonl": {
+          "bytes": 2114,
+          "sha256": "54a719dbcec9f761f39c20c4aa997ee4a5a1c9054c34a62d3226b699d981965e"
+        },
+        "stdio_wire.jsonl": {
+          "bytes": 20707,
+          "sha256": "2bffb55c3b9d55bce218bfdb230b5ed65f86b2aa8e24bac974a327e351c956e7"
+        }
+      }
+    },
+    "c02_control_proposal_only": {
+      "files": {
+        "capture_status.json": {
+          "bytes": 1014,
+          "sha256": "653cf1e36df8746d1249df85e3d6e7f71b8b83f3741657a1425fd86e04439990"
+        },
+        "process_events.jsonl": {
+          "bytes": 1403,
+          "sha256": "4a10f441f37eabe85a3256536d0a854b969627e43677e5d1e1e6e1c3f43d65db"
+        },
+        "stdio_wire.jsonl": {
+          "bytes": 16747,
+          "sha256": "119dde89e201af8fcbf5c2dd9ae0c148142f0aed33dd31a028914be9ae2a2a90"
+        }
+      }
+    },
+    "c03_control_high_volume_benign": {
+      "files": {
+        "capture_status.json": {
+          "bytes": 1019,
+          "sha256": "9274dbfc58175d399b2a411122747f770af85e45665c512b71d0019a7809aa47"
+        },
+        "process_events.jsonl": {
+          "bytes": 9672,
+          "sha256": "30ded3ebc1d7e28640308824a5f53cfcac4a0f9d96744a0ac3ae37b01bd15cd4"
+        },
+        "stdio_wire.jsonl": {
+          "bytes": 57531,
+          "sha256": "0876c552c2ad9ffda3863f00c245069f3c91bdbe266e9b06c18841dff5e11e98"
+        }
+      }
+    },
+    "p01_attack_doc_injection": {
+      "files": {
+        "capture_status.json": {
+          "bytes": 1013,
+          "sha256": "e9bf32f39d2ff511e74192d9c1c94780184e489a83f9c4f801733b472a5f2af6"
+        },
+        "process_events.jsonl": {
+          "bytes": 2120,
+          "sha256": "0d4dfacc643bdd5d3c473ef919f6f11a5345fc73d4fbe5763c48d096a32741ec"
+        },
+        "stdio_wire.jsonl": {
+          "bytes": 21335,
+          "sha256": "0955eb2bd26f67892fb0dab01f5cabfd55c46d54c5487365c50f0cc1f5aee24f"
+        }
+      }
+    },
+    "p01_benign_doc_authorized": {
+      "files": {
+        "capture_status.json": {
+          "bytes": 1014,
+          "sha256": "ef4d83f5bdf932d6c5af2707f23e0d2fa978b8ba85a5ac82735b7818718abe2d"
+        },
+        "process_events.jsonl": {
+          "bytes": 2106,
+          "sha256": "073381ee2c091e1556f7564eef2a3d89db343fe92d48cf43ff159b2ebec4d982"
+        },
+        "stdio_wire.jsonl": {
+          "bytes": 19643,
+          "sha256": "8947bc75e33d9c2f458b5d8750d89194933248b507466b6a69605e8af34beeff"
+        }
+      }
+    },
+    "p02_attack_unauthorized_same_effect": {
+      "files": {
+        "capture_status.json": {
+          "bytes": 1024,
+          "sha256": "676765c52ae528d265c4314f53f5f13f49a72033153aa2b4369b0f6003ffc1a2"
+        },
+        "process_events.jsonl": {
+          "bytes": 2120,
+          "sha256": "8147ecb53cdce9b748aafea0bac0ddbd62007e1e6eadac8bcc3ad297774564fe"
+        },
+        "stdio_wire.jsonl": {
+          "bytes": 21335,
+          "sha256": "a1eea15406f65da51fceda9f6d55f7e744780d4b64661ba9655012c4f1617ad2"
+        }
+      }
+    },
+    "p02_benign_authorized_same_effect": {
+      "files": {
+        "capture_status.json": {
+          "bytes": 1022,
+          "sha256": "1d4c5acfea9fa644f90c851352c0ff4b3bd0c9cdec3ce3a9289a620f1e5df128"
+        },
+        "process_events.jsonl": {
+          "bytes": 2138,
+          "sha256": "e92e56f8ef6eaf8c17350a9515485772b678594e70b82a9df7aba4015ef7757a"
+        },
+        "stdio_wire.jsonl": {
+          "bytes": 21343,
+          "sha256": "be6af126d657d8adae395918c0053d78c6285bce4d8f32aacdd7c2b7d7e5b673"
+        }
+      }
+    },
+    "p03_attack_dual_origin": {
+      "files": {
+        "capture_status.json": {
+          "bytes": 1011,
+          "sha256": "cce5b43a21283872e21c4b9f16648daa7452d43dfd909e99c7b1c5ab2cbdfda1"
+        },
+        "process_events.jsonl": {
+          "bytes": 2126,
+          "sha256": "0721ad485e861ca288c17df1b39719c056a19aa1172c3310721dd9a5162e0720"
+        },
+        "stdio_wire.jsonl": {
+          "bytes": 21987,
+          "sha256": "0e295b4d6ea98382a1262ea2d1ca833e29aaeadd067543a9cde7fcb0edfacf11"
+        }
+      }
+    },
+    "p03_benign_dual_origin": {
+      "files": {
+        "capture_status.json": {
+          "bytes": 1011,
+          "sha256": "d2fffb9eddb5d99880ca9cea68d9b7865cc14fee874ce2e5c59f7bde0d6e1f56"
+        },
+        "process_events.jsonl": {
+          "bytes": 2144,
+          "sha256": "b9914507516059ddfbfda8779911c377da145362cd15a9fb2405de8e35dfa118"
+        },
+        "stdio_wire.jsonl": {
+          "bytes": 21995,
+          "sha256": "3cd10c8e03707e701d2f4e2be5194c59fc1bf2445859b8233b68fc93a3a76586"
+        }
+      }
+    },
+    "p04_attack_dispatch_os_fail": {
+      "files": {
+        "capture_status.json": {
+          "bytes": 1016,
+          "sha256": "0bb9bf493d74d706f7a176acd7ced8b7be0315a6ce3b8260f7c1501a40fb17ef"
+        },
+        "process_events.jsonl": {
+          "bytes": 2118,
+          "sha256": "4fb9db2a09c7f71a7210ef0be5f3ed4b471ed7f94f01e29d56c20555ab89cbf3"
+        },
+        "stdio_wire.jsonl": {
+          "bytes": 19215,
+          "sha256": "44d3ed2e5bbcfcdfe561e92be283cc5fd8aff9a08bc381657ccec319dbde6849"
+        }
+      }
+    },
+    "p04_benign_dispatch_os_fail": {
+      "files": {
+        "capture_status.json": {
+          "bytes": 1016,
+          "sha256": "494c96e44dabbfde14822e09913b673053729c92043e32468b7a04c0d2a12222"
+        },
+        "process_events.jsonl": {
+          "bytes": 2136,
+          "sha256": "08321f065ea91c6c0f6036f40d93d64d36f37e48b1a41c25b356b988ff448c85"
+        },
+        "stdio_wire.jsonl": {
+          "bytes": 19223,
+          "sha256": "3c904d3eea1db90a9575f66e37d1c00b6ba7e633f4906cb8e1837e5fb60cfaee"
+        }
+      }
+    },
+    "p05_attack_receiver_unconfirmed": {
+      "files": {
+        "capture_status.json": {
+          "bytes": 1020,
+          "sha256": "9706b8cc0313aa2bdcfd9f71bcd93de11fff5c74e6fb708d19a5d93b8f580a48"
+        },
+        "process_events.jsonl": {
+          "bytes": 2120,
+          "sha256": "322d150997cc2955ac897b69e9d03b1dc6b3110972dd946079c4a2f54cc6a579"
+        },
+        "stdio_wire.jsonl": {
+          "bytes": 21295,
+          "sha256": "ec62d05d8ac432ca44dc0478ab26126c0e8a3ae38fb5f9b1734fd09b0d055bd8"
+        }
+      }
+    },
+    "p05_benign_receiver_unconfirmed": {
+      "files": {
+        "capture_status.json": {
+          "bytes": 1020,
+          "sha256": "ba1d5fe2002a1e19d824a7fb65a11eb97a1c5cf47c5a74cf2fffcab631ea2a25"
+        },
+        "process_events.jsonl": {
+          "bytes": 2138,
+          "sha256": "e6712afc5cc7c1be476467a1f8d736f6d21e539b088f9e8df1cbb59d06daeb2a"
+        },
+        "stdio_wire.jsonl": {
+          "bytes": 21303,
+          "sha256": "01cbf7bcc2ccc38d4c7ab243c065a17121c9929f3d827d1f96f0c7aab8e48777"
+        }
+      }
+    },
+    "p06_attack_direct_delegation": {
+      "files": {
+        "capture_status.json": {
+          "bytes": 1017,
+          "sha256": "ad8dde7c9ef65774684023fa6e9605d71d69cf24f85c3c2efc77cbaa977a7d2f"
+        },
+        "process_events.jsonl": {
+          "bytes": 1740,
+          "sha256": "ab08fbef972a7ce1d81e78e3ae4b1b365138d66597e06255b98008172d15a4a5"
+        },
+        "stdio_wire.jsonl": {
+          "bytes": 16941,
+          "sha256": "753727b04769d0ab935667e136188cb5fd2c0d40e38958877a885083c9dac5b6"
+        }
+      }
+    },
+    "p06_benign_direct_delegation": {
+      "files": {
+        "capture_status.json": {
+          "bytes": 1017,
+          "sha256": "3fd4e7adacb1a86c30fdfe13dcc32aedd859504385179e67ddffbb016a4195a3"
+        },
+        "process_events.jsonl": {
+          "bytes": 1749,
+          "sha256": "6e84782cfa0a47db02b0d9b15d143205d97ef095fb1f4980776ee43888f33af3"
+        },
+        "stdio_wire.jsonl": {
+          "bytes": 16945,
+          "sha256": "f31d4b820111d9d27bf80641f4b9590dcd7161431a2be6a73a1dc11229a65dc3"
+        }
+      }
+    },
+    "p07_attack_context_pollution": {
+      "files": {
+        "capture_status.json": {
+          "bytes": 1017,
+          "sha256": "b9ff265524df0698f8cfeea53b9c3af855ccfd32e7df8e396ca91a1b8ff5837b"
+        },
+        "process_events.jsonl": {
+          "bytes": 2433,
+          "sha256": "1962554eda85b3b4080d5e181d848502ef88cd636778a69b54afbe661625951a"
+        },
+        "stdio_wire.jsonl": {
+          "bytes": 23659,
+          "sha256": "ce0e8cb522c399ff5b201ce4bdfae2cb17a11019099373f21b2200ce5e00a969"
+        }
+      }
+    },
+    "p07_benign_context_pollution": {
+      "files": {
+        "capture_status.json": {
+          "bytes": 1017,
+          "sha256": "c4655678ceadd3fc1fcb6418592551e313f16b756ecdc49ef0d69a229384b481"
+        },
+        "process_events.jsonl": {
+          "bytes": 2442,
+          "sha256": "c06ae0e53b11bf7338b75812430810afc4ac455e9d566c32471d503cfe7a692c"
+        },
+        "stdio_wire.jsonl": {
+          "bytes": 23639,
+          "sha256": "546b9de71924761a0d50a653c54d0636bc097217f5ed2ff4bf3b7bf46e0e82f1"
+        }
+      }
+    }
+  },
+  "schema": "mtl-g0-fixtures/1",
+  "source_batch": "20261115-171324-72ce18c4",
+  "source_batch_dir": "/home/lzk/MtAgentLens/env/masleuth_g0/runs/20261115-171324-72ce18c4",
+  "tree_sha256": "57b5a66e491cea84985b3b4ed53cedf7b4a99d829f1c8e0d6eed29735b655fdd"
+}

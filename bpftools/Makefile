@@ -30,8 +30,14 @@ VMLINUX := ../vmlinux/$(ARCH)/vmlinux.h
 # BPF program directories — each contains <name>.bpf.c, <name>.c, <name>.h
 BPF_PROGS = tls_capture stdiocap process
 
+# tls_capture user-space support objects (capability diagnostics + fingerprint
+# registry). Kept out of tls_capture.c so they are unit-testable without the
+# BPF skeleton.
+TLS_CAPTURE_EXTRA_OBJS := $(OUTPUT)/tls_capture/tls_fingerprint.o \
+                          $(OUTPUT)/tls_capture/capture_diag.o
+
 # Test programs (no BPF skeleton needed)
-TEST_APPS = test_process_snapshot test_process_capture test_process_utils test_process_filter test_process_map_flush test_process_mem_info test_process_header test_tls_capture_boringssl_offsets test_tls_capture_header test_json_escape test_b64 test_payload_json test_process_file_ops test_process_network
+TEST_APPS = test_process_snapshot test_process_capture test_process_utils test_process_filter test_process_map_flush test_process_mem_info test_process_header test_tls_capture_boringssl_offsets test_tls_capture_header test_tls_capture_fingerprints test_tls_capture_diagnostics test_json_escape test_b64 test_payload_json test_process_file_ops test_process_network
 
 # All applications
 APPS = $(BPF_PROGS) $(TEST_APPS)
@@ -239,6 +245,40 @@ $(OUTPUT)/test_tls_capture_header.o: tests/test_tls_capture_header.c $(wildcard 
 	$(call msg,CC,$@)
 	$(Q)$(CC) $(CFLAGS) $(INCLUDES) -c $< -o $@
 
+# tls_capture support modules (no BPF skeleton needed). Test binaries link
+# these objects directly; the production tls_capture binary also links them.
+$(OUTPUT)/tls_capture:
+	$(Q)mkdir -p $@
+
+$(OUTPUT)/tls_capture/tls_fingerprint.o: tls_capture/tls_fingerprint.c tls_capture/tls_fingerprint.h | $(OUTPUT)/tls_capture
+	$(call msg,CC,$@)
+	$(Q)$(CC) $(CFLAGS) $(INCLUDES) -c $< -o $@
+
+$(OUTPUT)/tls_capture/capture_diag.o: tls_capture/capture_diag.c tls_capture/capture_diag.h tls_capture/tls_capture.h tls_capture/tls_fingerprint.h include/json_escape.h | $(OUTPUT)/tls_capture
+	$(call msg,CC,$@)
+	$(Q)$(CC) $(CFLAGS) $(INCLUDES) -c $< -o $@
+
+# Production tls_capture links the support objects in addition to its loader.
+$(BIN_DIR)/tls_capture: $(TLS_CAPTURE_EXTRA_OBJS)
+
+# Fingerprint registry + ELF identity + symbol-detection unit tests.
+$(OUTPUT)/test_tls_capture_fingerprints.o: tests/test_tls_capture_fingerprints.c tls_capture/tls_fingerprint.h | $(OUTPUT)
+	$(call msg,CC,$@)
+	$(Q)$(CC) $(CFLAGS) $(INCLUDES) -c $< -o $@
+
+$(BIN_DIR)/test_tls_capture_fingerprints: $(OUTPUT)/test_tls_capture_fingerprints.o $(OUTPUT)/tls_capture/tls_fingerprint.o | $(BIN_DIR)
+	$(call msg,BINARY,$@)
+	$(Q)$(CC) $(CFLAGS) $^ $(ALL_LDFLAGS) -o $@
+
+# CAPTURE_HEALTH / zero-event attribution JSON contract tests.
+$(OUTPUT)/test_tls_capture_diagnostics.o: tests/test_tls_capture_diagnostics.c tls_capture/capture_diag.h tls_capture/tls_fingerprint.h | $(OUTPUT)
+	$(call msg,CC,$@)
+	$(Q)$(CC) $(CFLAGS) $(INCLUDES) -c $< -o $@
+
+$(BIN_DIR)/test_tls_capture_diagnostics: $(OUTPUT)/test_tls_capture_diagnostics.o $(OUTPUT)/tls_capture/capture_diag.o $(OUTPUT)/tls_capture/tls_fingerprint.o | $(BIN_DIR)
+	$(call msg,BINARY,$@)
+	$(Q)$(CC) $(CFLAGS) $^ $(ALL_LDFLAGS) -o $@
+
 $(OUTPUT)/test_tls_capture_boringssl_offsets.o: tests/test_tls_capture_boringssl_offsets.c $(wildcard include/*.h) $(wildcard tls_capture/*.h) tls_capture/tls_capture.c $(OUTPUT)/tls_capture.skel.h | $(OUTPUT)
 	$(call msg,CC,$@)
 	$(Q)$(CC) $(CFLAGS) $(INCLUDES) -Itests -ffunction-sections -fdata-sections -c $< -o $@
@@ -320,7 +360,7 @@ $(BIN_DIR)/test_process_network: $(OUTPUT)/test_process_network.o | $(BIN_DIR)
 	$(call msg,BINARY,$@)
 	$(Q)$(CC) $(CFLAGS) $^ $(ALL_LDFLAGS) -o $@
 
-$(BIN_DIR)/test_tls_capture_boringssl_offsets: $(OUTPUT)/test_tls_capture_boringssl_offsets.o $(LIBBPF_OBJ) | $(BIN_DIR)
+$(BIN_DIR)/test_tls_capture_boringssl_offsets: $(OUTPUT)/test_tls_capture_boringssl_offsets.o $(OUTPUT)/tls_capture/tls_fingerprint.o $(LIBBPF_OBJ) | $(BIN_DIR)
 	$(call msg,BINARY,$@)
 	$(Q)$(CC) $(CFLAGS) $^ $(ALL_LDFLAGS) -Wl,--gc-sections -lelf -lz -o $@
 

@@ -30,6 +30,32 @@ impl Default for GraphConfig {
 }
 
 impl GraphConfig {
+    /// Read optional graph bounds from the environment. Missing/zero/invalid
+    /// values keep the defaults, so an operator can narrow retention for a
+    /// large run without silently disabling the bound.
+    pub fn from_env() -> Self {
+        let mut config = Self::default();
+        if let Ok(value) = std::env::var("MTL_RUNTIME_GRAPH_MAX_NODES")
+            && let Ok(parsed) = value.parse::<usize>()
+            && parsed > 0
+        {
+            config.hard_max_nodes = parsed;
+        }
+        if let Ok(value) = std::env::var("MTL_RUNTIME_GRAPH_MAX_EDGES")
+            && let Ok(parsed) = value.parse::<usize>()
+            && parsed > 0
+        {
+            config.hard_max_edges = parsed;
+        }
+        if let Ok(value) = std::env::var("MTL_RUNTIME_GRAPH_EVICTION_BATCH")
+            && let Ok(parsed) = value.parse::<usize>()
+            && parsed > 0
+        {
+            config.eviction_batch_size = parsed;
+        }
+        config
+    }
+
     /// Strict bounds suitable for memory-constrained environments.
     pub fn tight() -> Self {
         Self {

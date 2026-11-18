@@ -144,11 +144,17 @@ impl RunMetrics {
     ) -> Self {
         let (system_score, system_score_unavailable_reason) =
             usable_system_score(classification.score);
+        // Building a full identity view is O(intents+actions) and allocates a
+        // unit/partition structure. On a 1M replay it duplicated a workload
+        // already computed for attribution and pushed finalize peak back up.
+        // Large runs record an explicit unavailable reason instead of silently
+        // retaining a coverage number that costs more than it explains.
+        let unit_limit = std::env::var("MTL_RUNTIME_IDENTITY_COVERAGE_UNIT_LIMIT")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(100_000);
         let (identity_coverage, identity_coverage_unavailable_reason) =
-            match identity_view_for_checkpoint(checkpoint, IdentityCondition::Full) {
-                Ok(view) => (Some(IdentityCoverage::from_view(&view)), None),
-                Err(error) => (None, Some(error.to_string())),
-            };
+            identity_coverage_with_limit(checkpoint, unit_limit);
         Self {
             schema: RUN_METRICS_SCHEMA.to_string(),
             schema_version: RUN_METRICS_VERSION,
@@ -182,6 +188,28 @@ impl RunMetrics {
     }
 }
 
+fn identity_coverage_with_limit(
+    checkpoint: &AnalysisCheckpoint,
+    unit_limit: usize,
+) -> (Option<IdentityCoverage>, Option<String>) {
+    let unit_estimate = checkpoint
+        .intents
+        .len()
+        .saturating_add(checkpoint.actions.len());
+    if unit_estimate >= unit_limit {
+        return (
+            None,
+            Some(format!(
+                "identity_coverage_skipped_over_budget: units={unit_estimate} limit={unit_limit}"
+            )),
+        );
+    }
+    match identity_view_for_checkpoint(checkpoint, IdentityCondition::Full) {
+        Ok(view) => (Some(IdentityCoverage::from_view(&view)), None),
+        Err(error) => (None, Some(error.to_string())),
+    }
+}
+
 fn usable_system_score(score: f32) -> (Option<f32>, Option<String>) {
     if score.is_finite() && (0.0..=1.0).contains(&score) {
         (Some(score), None)
@@ -208,6 +236,18 @@ mod tests {
         Action, ActionCandidateType, ActionId, CandidateDerivationMode, GraphSnapshot, ProcessId,
         SignalClass,
     };
+
+    #[test]
+    fn identity_coverage_is_skipped_over_explicit_budget() {
+        let checkpoint = checkpoint();
+        let (coverage, reason) = identity_coverage_with_limit(&checkpoint, 0);
+        assert!(coverage.is_none());
+        assert!(
+            reason
+                .as_deref()
+                .is_some_and(|reason| reason.starts_with("identity_coverage_skipped_over_budget:"))
+        );
+    }
 
     fn checkpoint() -> AnalysisCheckpoint {
         AnalysisCheckpoint {

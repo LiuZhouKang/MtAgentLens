@@ -27,7 +27,10 @@ def free_port() -> int:
         return probe.getsockname()[1]
 
 
-def wait_for_port(port: int, timeout: float = 10.0) -> None:
+def wait_for_port(port: int, timeout: float = 30.0) -> None:
+    # The sink is a Python subprocess; on a busy CI/dev host (parallel Rust
+    # builds, pytest workers) 10s was observed to be too tight. 30s does not
+    # hide a dead sink, it only tolerates scheduler/startup contention.
     deadline = time.time() + timeout
     while time.time() < deadline:
         with socket.socket() as probe:

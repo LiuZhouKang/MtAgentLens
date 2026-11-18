@@ -103,6 +103,32 @@ behavior.json      提取的 agent 行为证据
 `collector_health.json` 记录实际 trace 参数与预期采集源；未知计数不能视作零丢弃。
 独立检查见 [采集质量审计](scripts/README.md#采集质量审计)。
 
+## G0 研究环境（WAM/CERS 前置，独立于上面的场景管线）
+
+`env/masleuth_g0/` 是 ADR-0025 / 宪章 TASK-0 的 G0 环境：同一 controller
+进程内两个并发 LangGraph Agent + 一个共享 MCP stdio 工具 worker + 合成敏感
+资源 + 回环接收器，生成四份与监测输入物理隔离的独立 oracle。它不复用
+FuxiBench 场景管线，也不改动生产遥测；本机无免密 sudo/CAP_BPF 时 eBPF 捕获
+（S0/S1）标记为 NOT_RUN，只使用合成输入与 contract-level analyzer replay。
+
+```bash
+cd env/masleuth_g0
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+.venv/bin/python run_one.py p01_attack_doc_injection   # 单样本
+.venv/bin/python run_all.py                            # 复现全部 17 个配对/控制样本
+.venv/bin/python -m pytest                             # harness 自测
+
+# 用 collector 库离线重放 G0 数据（no root；WAM/CERS projection）
+cd ../..
+scripts/g0_collector_replay.sh env/masleuth_g0/runs/<batch-id>
+```
+
+环境语义、oracle 契约、配对控制矩阵与捕获边界详见
+[masleuth_g0/README.md](masleuth_g0/README.md)，G0 结论见
+[G0 报告](../docs/research/2026-11-15-g0-report.md)，G1–G4 预注册评测协议见
+[G1–G4 protocol](../docs/research/2026-11-15-g1-g4-protocol.md)。
+Rust collector 重放仍是 G0：真实 eBPF/TLS 捕获（S0/S1）与 G1/G2/G3/G4 均 NOT_RUN。
+
 ## 单场景运行候选
 
 `run_one.py` 是日常单场景运行入口，只保留 `runs/<timestamp>-<uuid>/` 下的运行候选，

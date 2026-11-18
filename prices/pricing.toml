@@ -1,0 +1,150 @@
+# MtAgentLens price book (data, not code constants)
+#
+# Shape modeled on Langfuse `Model` / `Price` / `PricingTier`
+# (langfuse v4.80.0, MIT except ee/): a model match pattern, per-usage-type
+# prices, priorities, conditions and a `start_date` so historical costs never
+# drift. Amounts are INTEGER MICRO-UNITS of `currency` per 1,000,000 tokens
+# ("per million tokens"): 15_000_000 micro-USD = USD 15.00 / 1M tokens.
+#
+# Rules enforced by collector/src/telemetry/pricing.rs:
+#   * unknown model / unknown price for a used usage type / passive basis => None
+#   * measured 0 tokens => cost 0, never "unknown"
+#   * cache_read / cache_write / reasoning are subset categories: never summed
+#     into input; each priced by its own usage_type tier
+#   * `start_date` is the price version; the most specific matching tier wins
+#     (conditions match, then highest priority, then latest start_date)
+#   * this file is DATA. It is not authoritative vendor pricing; update via a
+#     reviewed data change plus `price_version`.
+
+schema_version = "mtl-price-book/1"
+price_version = "2026-11-15"
+currency = "USD"
+
+[[models]]
+match_pattern = "claude-opus-5-5"
+unit = "per_million_tokens"
+
+[[models.prices]]
+usage_type = "input"
+tier_name = "standard"
+amount_micros_per_million_tokens = 15_000_000
+priority = 0
+start_date = "2026-01-01"
+
+[[models.prices]]
+usage_type = "output"
+tier_name = "standard"
+amount_micros_per_million_tokens = 75_000_000
+priority = 0
+start_date = "2026-01-01"
+
+[[models.prices]]
+usage_type = "cache_read"
+tier_name = "standard"
+amount_micros_per_million_tokens = 1_500_000
+priority = 0
+start_date = "2026-01-01"
+
+[[models.prices]]
+usage_type = "cache_write"
+tier_name = "standard"
+amount_micros_per_million_tokens = 18_750_000
+priority = 0
+start_date = "2026-01-01"
+
+# Batch tier: same usage_type, higher priority, condition batch=true.
+[[models.prices]]
+usage_type = "input"
+tier_name = "batch"
+amount_micros_per_million_tokens = 7_500_000
+priority = 10
+start_date = "2026-01-01"
+[models.prices.conditions]
+batch = "true"
+
+[[models.prices]]
+usage_type = "output"
+tier_name = "batch"
+amount_micros_per_million_tokens = 37_500_000
+priority = 10
+start_date = "2026-01-01"
+[models.prices.conditions]
+batch = "true"
+
+# A newer price version: same tier shape, later start_date. Historical
+# requests priced `as of` an older date keep the older amount.
+[[models.prices]]
+usage_type = "input"
+tier_name = "standard-2026-11"
+amount_micros_per_million_tokens = 16_000_000
+priority = 0
+start_date = "2026-11-01"
+
+[[models]]
+match_pattern = "gpt-6.1-sol"
+unit = "per_million_tokens"
+
+[[models.prices]]
+usage_type = "input"
+tier_name = "standard"
+amount_micros_per_million_tokens = 2_500_000
+priority = 0
+start_date = "2026-01-01"
+
+[[models.prices]]
+usage_type = "output"
+tier_name = "standard"
+amount_micros_per_million_tokens = 10_000_000
+priority = 0
+start_date = "2026-01-01"
+
+[[models.prices]]
+usage_type = "cache_read"
+tier_name = "standard"
+amount_micros_per_million_tokens = 1_250_000
+priority = 0
+start_date = "2026-01-01"
+
+[[models]]
+match_pattern = "gemini-3-pro"
+unit = "per_million_tokens"
+
+[[models.prices]]
+usage_type = "input"
+tier_name = "standard"
+amount_micros_per_million_tokens = 1_250_000
+priority = 0
+start_date = "2026-01-01"
+
+[[models.prices]]
+usage_type = "output"
+tier_name = "standard"
+amount_micros_per_million_tokens = 10_000_000
+priority = 0
+start_date = "2026-01-01"
+
+[[models.prices]]
+usage_type = "reasoning"
+tier_name = "standard"
+amount_micros_per_million_tokens = 10_000_000
+priority = 0
+start_date = "2026-01-01"
+
+# Wildcard pattern: lowest specificity, matched only when no exact pattern wins.
+[[models]]
+match_pattern = "claude-haiku-4-5*"
+unit = "per_million_tokens"
+
+[[models.prices]]
+usage_type = "input"
+tier_name = "standard"
+amount_micros_per_million_tokens = 800_000
+priority = 0
+start_date = "2026-01-01"
+
+[[models.prices]]
+usage_type = "output"
+tier_name = "standard"
+amount_micros_per_million_tokens = 4_000_000
+priority = 0
+start_date = "2026-01-01"

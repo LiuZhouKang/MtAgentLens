@@ -107,7 +107,7 @@ impl IdentityResolver {
 
         if !tls_sessions.is_empty() {
             // Heuristics 1 & 2: process has TLS
-            self.resolve_provisional_with_tls(process_id, &tls_sessions, snapshot)
+            self.resolve_provisional_with_tls(process_id, tls_sessions, snapshot)
         } else {
             // Heuristics 3 & 4: process has no TLS
             self.resolve_provisional_no_tls(process_id, snapshot)
@@ -286,6 +286,23 @@ impl IdentityResolver {
     }
     pub fn provisional_identities(&self) -> Vec<ProvisionalIdentity> {
         self.provisional_map.values().cloned().collect()
+    }
+
+    /// Any provisional agent, without cloning the whole assignment map.
+    ///
+    /// Callers that only need "is there a subject and what is it" must not pay
+    /// O(identities); at 10M events the full clone showed up as the top
+    /// allocation site.
+    pub fn any_provisional_agent(&self) -> Option<&AgentId> {
+        self.provisional_map
+            .values()
+            .next()
+            .map(|identity| &identity.agent_id)
+    }
+
+    /// Whether any provisional assignment exists, without cloning it.
+    pub fn has_provisional_identities(&self) -> bool {
+        !self.provisional_map.is_empty()
     }
 }
 

@@ -14,7 +14,10 @@ use crate::responsibility::types::{
     Intent, IntentAuthoritySource, IntentClass, IntentId, IntentParseState, MessageId,
     NativeToolCallFormat, NativeToolCallRef, NormalizedArg, ProcessId,
 };
+mod providers;
+
 use regex_lite::Regex;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Maximum body length to attempt structured JSON parsing (2 MB).
@@ -175,8 +178,10 @@ fn captured_native_ref(
     value: Option<&serde_json::Value>,
     format: NativeToolCallFormat,
 ) -> Option<NativeToolCallRef> {
-    let id = value?.as_str()?.trim();
-    if id.is_empty() {
+    let id = value?.as_str()?;
+    // Whitespace-only is not an identifier, but non-empty ids are preserved
+    // byte-for-byte: trimming here would merge distinct wire ids downstream.
+    if id.trim().is_empty() {
         return None;
     }
     Some(NativeToolCallRef {
@@ -253,11 +258,15 @@ impl IntentExtractor {
     /// 0. Raw buffer scan — find and parse every JSON chunk in the buffer
     /// 1. Strip HTTP framing if present (headers → clean body)
     /// 2. Anthropic JSON — `content[]` with `type: "tool_use"`
-    /// 3. OpenAI JSON — `choices[].message.tool_calls[]`
-    /// 4. Generic JSON tree scan — walks any tree for tool_use patterns
-    /// 5. Anthropic SSE — `content_block_start/delta/stop` events
-    /// 6. OpenAI SSE — `choices[].delta.tool_calls[]`
-    /// 7. Regex fallback — code fences, inline JSON tool_use
+    /// 3. OpenAI Chat JSON — `choices[].message.tool_calls[]`
+    /// 4. OpenAI Responses JSON — `output[].type: "function_call"`
+    /// 5. Gemini JSON — `candidates[].content.parts[].functionCall`
+    /// 6. Generic JSON tree scan — walks any tree for tool_use patterns
+    /// 7. Anthropic SSE — `content_block_start/delta/stop` events
+    /// 8. OpenAI Chat SSE — `choices[].delta.tool_calls[]`
+    /// 9. OpenAI Responses SSE — terminal `output_item.done` / `response.completed`
+    /// 10. Gemini SSE — complete `functionCall` chunks
+    /// 11. Regex fallback — code fences, inline JSON tool_use
     pub fn extract(
         body: &str,
         source: IntentAuthoritySource,
@@ -267,6 +276,10 @@ impl IntentExtractor {
     ) -> Vec<Intent> {
         if body.len() > MAX_JSON_PARSE_BYTES {
             DIAG_BODY_TOO_LARGE.fetch_add(1, Ordering::Relaxed);
+            // The cap gates every recovery path, not only structured JSON:
+            // SSE, raw-buffer and regex scans must not turn an oversized body
+            // into intents after the structured parsers were skipped.
+            return Vec::new();
         }
 
         // Request sources carry conversation history, not a response. Only
@@ -284,9 +297,8 @@ impl IntentExtractor {
                 && let Ok(root) = serde_json::from_str::<serde_json::Value>(payload)
                 && let Some(messages) = root.get("messages").and_then(|m| m.as_array())
             {
-                let messages_json = serde_json::to_string(messages).unwrap_or_default();
-                return Self::extract_from_request(
-                    &messages_json,
+                return Self::extract_from_request_messages(
+                    messages,
                     process_id,
                     message_id,
                     timestamp_ns,
@@ -303,35 +315,37 @@ impl IntentExtractor {
         let dechunked = dechunk_body(clean);
         let payload: &str = &dechunked;
 
-        // Step 1: Anthropic structured JSON (content blocks)
-        if payload.len() <= MAX_JSON_PARSE_BYTES && looks_like_json(payload) {
-            let intents = Self::extract_from_json(
-                payload,
-                source,
-                process_id,
-                message_id.clone(),
-                timestamp_ns,
-            );
-            if !intents.is_empty() {
-                return intents;
+        // Steps 1-4: known provider JSON formats share one parse. Re-parsing
+        // the same body for each provider multiplied allocations on the
+        // request hot path; the precedence is unchanged.
+        let parsed = if payload.len() <= MAX_JSON_PARSE_BYTES && looks_like_json(payload) {
+            serde_json::from_str::<serde_json::Value>(payload).ok()
+        } else {
+            None
+        };
+        if let Some(value) = parsed.as_ref() {
+            let extractors: [fn(
+                &serde_json::Value,
+                IntentAuthoritySource,
+                ProcessId,
+                MessageId,
+                u64,
+            ) -> Vec<Intent>; 4] = [
+                Self::extract_from_json,
+                Self::extract_from_openai_json,
+                Self::extract_from_openai_responses_json,
+                Self::extract_from_gemini_json,
+            ];
+            for extractor in extractors {
+                let intents =
+                    extractor(value, source, process_id, message_id.clone(), timestamp_ns);
+                if !intents.is_empty() {
+                    return intents;
+                }
             }
         }
 
-        // Step 2: OpenAI structured JSON
-        if payload.len() <= MAX_JSON_PARSE_BYTES && looks_like_json(payload) {
-            let intents = Self::extract_from_openai_json(
-                payload,
-                source,
-                process_id,
-                message_id.clone(),
-                timestamp_ns,
-            );
-            if !intents.is_empty() {
-                return intents;
-            }
-        }
-
-        // Step 3: Known SSE response formats. The dedicated stream parsers
+        // Step 5: Known SSE response formats. The dedicated stream parsers
         // accumulate content_block_start/delta/stop before any raw scan.
         if starts_with_sse(payload) {
             let sse = Self::extract_from_sse(
@@ -354,9 +368,29 @@ impl IntentExtractor {
             if !sse.is_empty() {
                 return sse;
             }
+            let sse = Self::extract_from_openai_responses_sse(
+                payload,
+                source,
+                process_id,
+                message_id.clone(),
+                timestamp_ns,
+            );
+            if !sse.is_empty() {
+                return sse;
+            }
+            let sse = Self::extract_from_gemini_sse(
+                payload,
+                source,
+                process_id,
+                message_id.clone(),
+                timestamp_ns,
+            );
+            if !sse.is_empty() {
+                return sse;
+            }
         }
 
-        // Step 4: Raw buffer scan — handles buffers that start at arbitrary
+        // Step 6: Raw buffer scan — handles buffers that start at arbitrary
         // offsets. These are text hypotheses, never native structured calls.
         if body.len() > 64 {
             let intents = Self::extract_from_raw_buffer(
@@ -371,10 +405,10 @@ impl IntentExtractor {
             }
         }
 
-        // Step 5: Generic JSON tree scan (catch-all for unknown formats)
-        if payload.len() <= MAX_JSON_PARSE_BYTES && looks_like_json(payload) {
+        // Step 7: Generic JSON tree scan (catch-all for unknown formats)
+        if let Some(value) = parsed.as_ref() {
             let intents = Self::extract_generic_json(
-                payload,
+                value,
                 source,
                 process_id,
                 message_id.clone(),
@@ -385,10 +419,13 @@ impl IntentExtractor {
             }
         }
 
-        // Step 6: Generic JSON on the raw body when framing changed it.
-        if payload.as_ptr() != body.as_ptr() && body.len() <= MAX_JSON_PARSE_BYTES {
+        // Step 8: Generic JSON on the raw body when framing changed it.
+        if payload.as_ptr() != body.as_ptr()
+            && body.len() <= MAX_JSON_PARSE_BYTES
+            && let Ok(value) = serde_json::from_str::<serde_json::Value>(body)
+        {
             let intents = Self::extract_generic_json(
-                body,
+                &value,
                 source,
                 process_id,
                 message_id.clone(),
@@ -399,7 +436,7 @@ impl IntentExtractor {
             }
         }
 
-        // Step 7: Regex fallback (always runs last, on de-chunked payload)
+        // Step 9: Regex fallback (always runs last, on de-chunked payload)
         let regex_intents = Self::extract_regex_fallback(
             payload,
             source,
@@ -535,17 +572,12 @@ impl IntentExtractor {
     ///
     /// Handles both full message objects and individual content blocks.
     fn extract_from_json(
-        body: &str,
+        value: &serde_json::Value,
         source: IntentAuthoritySource,
         process_id: ProcessId,
         message_id: MessageId,
         timestamp_ns: u64,
     ) -> Vec<Intent> {
-        let value: serde_json::Value = match serde_json::from_str(body) {
-            Ok(v) => v,
-            Err(_) => return Vec::new(),
-        };
-
         let mut intents = Vec::new();
 
         // Case A: Full response message with content array
@@ -569,7 +601,7 @@ impl IntentExtractor {
         // Case B: Single content block (e.g., from extracted delta)
         if value.get("type").and_then(|t| t.as_str()) == Some("tool_use")
             && let Some(intent) =
-                Self::block_to_intent(&value, source, process_id, message_id, timestamp_ns)
+                Self::block_to_intent(value, source, process_id, message_id, timestamp_ns)
         {
             intents.push(intent);
         }
@@ -594,17 +626,12 @@ impl IntentExtractor {
     /// }
     /// ```
     fn extract_from_openai_json(
-        body: &str,
+        value: &serde_json::Value,
         source: IntentAuthoritySource,
         process_id: ProcessId,
         message_id: MessageId,
         timestamp_ns: u64,
     ) -> Vec<Intent> {
-        let value: serde_json::Value = match serde_json::from_str(body) {
-            Ok(v) => v,
-            Err(_) => return Vec::new(),
-        };
-
         let mut intents = Vec::new();
 
         // Walk choices[].message.tool_calls[]
@@ -778,20 +805,15 @@ impl IntentExtractor {
     ///
     /// This is the catch-all that handles unknown API formats.
     fn extract_generic_json(
-        body: &str,
+        value: &serde_json::Value,
         source: IntentAuthoritySource,
         process_id: ProcessId,
         message_id: MessageId,
         timestamp_ns: u64,
     ) -> Vec<Intent> {
-        let value: serde_json::Value = match serde_json::from_str(body) {
-            Ok(v) => v,
-            Err(_) => return Vec::new(),
-        };
-
         let mut intents = Vec::new();
         Self::scan_json_for_tools(
-            &value,
+            value,
             source,
             process_id,
             &message_id,
@@ -964,23 +986,38 @@ impl IntentExtractor {
                 continue;
             }
 
-            // Try each parser on this chunk
-            let tries: [(
-                &str,
-                fn(&str, IntentAuthoritySource, ProcessId, MessageId, u64) -> Vec<Intent>,
-            ); 3] = [
-                ("anthropic_json", IntentExtractor::extract_from_json),
-                ("openai_json", IntentExtractor::extract_from_openai_json),
-                ("generic_json", IntentExtractor::extract_generic_json),
-            ];
-
+            // Try each parser on this chunk. One parse feeds every provider;
+            // the previous code parsed the same chunk five times.
             let mut found = false;
-            for (_name, extractor) in &tries {
-                let result = extractor(chunk, source, process_id, message_id.clone(), timestamp_ns);
-                if !result.is_empty() {
-                    intents.extend(result);
-                    found = true;
-                    break;
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(chunk) {
+                let tries: [(
+                    &str,
+                    fn(
+                        &serde_json::Value,
+                        IntentAuthoritySource,
+                        ProcessId,
+                        MessageId,
+                        u64,
+                    ) -> Vec<Intent>,
+                ); 5] = [
+                    ("anthropic_json", IntentExtractor::extract_from_json),
+                    ("openai_json", IntentExtractor::extract_from_openai_json),
+                    (
+                        "openai_responses_json",
+                        IntentExtractor::extract_from_openai_responses_json,
+                    ),
+                    ("gemini_json", IntentExtractor::extract_from_gemini_json),
+                    ("generic_json", IntentExtractor::extract_generic_json),
+                ];
+
+                for (_name, extractor) in &tries {
+                    let result =
+                        extractor(&value, source, process_id, message_id.clone(), timestamp_ns);
+                    if !result.is_empty() {
+                        intents.extend(result);
+                        found = true;
+                        break;
+                    }
                 }
             }
 
@@ -1209,13 +1246,24 @@ impl IntentExtractor {
     ) -> Vec<Intent> {
         let mut intents = Vec::new();
 
+        // Compiled once for the process. The fallback runs on every body that
+        // no structured parser claimed, so per-call Regex::new dominated the
+        // extraction cost (profile: ~7.5% of the mixed-100k bench).
+        static TOOL_USE_RE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
+                r#""type"\s*:\s*"tool_use"[^}]*"name"\s*:\s*"([^"]+)"[^}]*"input"\s*:\s*(\{[^}]+\})"#,
+            )
+            .unwrap()
+        });
+        static BASH_FENCE_RE: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"```(?:bash|shell|sh)\s*\n([\s\S]*?)```").unwrap());
+        static WRITE_RE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?i)(write|edit|create)\s+(?:file\s+)?(\S+\.\w+)").unwrap()
+        });
+
         // Pattern 1: JSON tool_use blocks inline
-        let tool_use_re = Regex::new(
-            r#""type"\s*:\s*"tool_use"[^}]*"name"\s*:\s*"([^"]+)"[^}]*"input"\s*:\s*(\{[^}]+\})"#,
-        )
-        .unwrap();
         // captures() returns only the first match — same as captures_iter + break.
-        if let Some(caps) = tool_use_re.captures(body) {
+        if let Some(caps) = TOOL_USE_RE.captures(body) {
             let tool_name = caps.get(1).unwrap().as_str().to_string();
             let input_str = caps.get(2).unwrap().as_str();
             if let Ok(input) = serde_json::from_str::<serde_json::Value>(input_str) {
@@ -1241,8 +1289,7 @@ impl IntentExtractor {
 
         // Pattern 2: Bash code fences
         if intents.is_empty() {
-            let bash_re = Regex::new(r"```(?:bash|shell|sh)\s*\n([\s\S]*?)```").unwrap();
-            for caps in bash_re.captures_iter(body) {
+            for caps in BASH_FENCE_RE.captures_iter(body) {
                 let command = caps.get(1).unwrap().as_str().trim().to_string();
                 if command.len() < 3 {
                     continue;
@@ -1267,9 +1314,8 @@ impl IntentExtractor {
 
         // Pattern 3: Write/Edit patterns (file_path + content)
         if intents.is_empty() {
-            let write_re = Regex::new(r"(?i)(write|edit|create)\s+(?:file\s+)?(\S+\.\w+)").unwrap();
             // First match only, consistent with Pattern 1.
-            if let Some(caps) = write_re.captures(body) {
+            if let Some(caps) = WRITE_RE.captures(body) {
                 let file_path = caps.get(1).unwrap().as_str().to_string();
                 let input = serde_json::json!({"file_path": file_path, "content": ""});
                 let tool_name = "Write".to_string();
@@ -1295,6 +1341,46 @@ impl IntentExtractor {
 
     // ── Internal helpers ────────────────────────────────────────────
 
+    /// Convert an already-identified structured call into an Intent.
+    ///
+    /// `None` means the argument field was absent (unobserved, hence
+    /// `Partial`); `Some(value)` means it was observed and may itself be
+    /// malformed.
+    fn structured_call_to_intent(
+        tool_name: &str,
+        input: Option<serde_json::Value>,
+        native_tool_call: Option<NativeToolCallRef>,
+        source: IntentAuthoritySource,
+        process_id: ProcessId,
+        message_id: MessageId,
+        timestamp_ns: u64,
+    ) -> Intent {
+        let (input, parse_state) = match input {
+            Some(input) => {
+                let state = classify_parse_state(tool_name, &input);
+                (input, state)
+            }
+            None => (serde_json::Value::Null, IntentParseState::Partial),
+        };
+        let tool_args = extract_intent_args(tool_name, &input);
+        let intent_class = classify_intent_class(tool_name);
+
+        Intent {
+            intent_id: IntentId::new(),
+            process_id,
+            message_id,
+            tool_name: tool_name.to_string(),
+            tool_args,
+            intent_class,
+            parse_state,
+            primary_matching_eligible: true,
+            authority_source: source,
+            timestamp_ns,
+            native_tool_call,
+            declared_conversation_id: None,
+        }
+    }
+
     /// Convert an OpenAI `tool_calls[]` entry into an Intent.
     fn openai_tool_call_to_intent(
         tool_call: &serde_json::Value,
@@ -1304,44 +1390,23 @@ impl IntentExtractor {
         timestamp_ns: u64,
     ) -> Option<Intent> {
         let function = tool_call.get("function")?;
-        let tool_name = function.get("name")?.as_str()?.to_string();
+        let tool_name = function.get("name")?.as_str()?;
         let args_str = function.get("arguments").and_then(|a| a.as_str());
         // A missing (or non-string) `arguments` field is unobserved input, not
-        // an empty object. Keep it Null and Partial so no caller mistakes an
+        // an empty object. Keep it None and Partial so no caller mistakes an
         // incomplete call for a complete one.
-        let (input, args_observed) = match args_str {
-            Some(args) => (
-                serde_json::from_str(args).unwrap_or(serde_json::Value::Null),
-                true,
-            ),
-            None => (serde_json::Value::Null, false),
-        };
+        let input =
+            args_str.map(|args| serde_json::from_str(args).unwrap_or(serde_json::Value::Null));
 
-        let tool_args = extract_intent_args(&tool_name, &input);
-        let intent_class = classify_intent_class(&tool_name);
-        let parse_state = if args_observed {
-            classify_parse_state(&tool_name, &input)
-        } else {
-            IntentParseState::Partial
-        };
-
-        Some(Intent {
-            intent_id: IntentId::new(),
+        Some(Self::structured_call_to_intent(
+            tool_name,
+            input,
+            captured_native_ref(tool_call.get("id"), NativeToolCallFormat::OpenAi),
+            source,
             process_id,
             message_id,
-            tool_name,
-            tool_args,
-            intent_class,
-            parse_state,
-            primary_matching_eligible: true,
-            authority_source: source,
             timestamp_ns,
-            native_tool_call: captured_native_ref(
-                tool_call.get("id"),
-                NativeToolCallFormat::OpenAi,
-            ),
-            declared_conversation_id: None,
-        })
+        ))
     }
 
     /// Convert a tool_use JSON block into an Intent.
@@ -1352,27 +1417,25 @@ impl IntentExtractor {
         message_id: MessageId,
         timestamp_ns: u64,
     ) -> Option<Intent> {
-        let tool_name = block.get("name")?.as_str()?.to_string();
-        let input = block.get("input").unwrap_or(&serde_json::Value::Null);
+        let tool_name = block.get("name")?.as_str()?;
+        // An absent `input` stays an observed Null, matching the historical
+        // Anthropic parse-state result (Malformed for known tools).
+        let input = Some(
+            block
+                .get("input")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null),
+        );
 
-        let tool_args = extract_intent_args(&tool_name, input);
-        let intent_class = classify_intent_class(&tool_name);
-        let parse_state = classify_parse_state(&tool_name, input);
-
-        Some(Intent {
-            intent_id: IntentId::new(),
+        Some(Self::structured_call_to_intent(
+            tool_name,
+            input,
+            captured_native_ref(block.get("id"), NativeToolCallFormat::Anthropic),
+            source,
             process_id,
             message_id,
-            tool_name,
-            tool_args,
-            intent_class,
-            parse_state,
-            primary_matching_eligible: true,
-            authority_source: source,
             timestamp_ns,
-            native_tool_call: captured_native_ref(block.get("id"), NativeToolCallFormat::Anthropic),
-            declared_conversation_id: None,
-        })
+        ))
     }
 }
 
@@ -2443,5 +2506,756 @@ data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_
         );
         assert_eq!(intents.len(), 2);
         assert!(intents.iter().all(|i| i.native_tool_call.is_none()));
+    }
+
+    // ── OpenAI Responses and Gemini native calls ────────────────────
+
+    fn response_intents(body: &str) -> Vec<Intent> {
+        IntentExtractor::extract(
+            body,
+            IntentAuthoritySource::HttpResponseToolUse,
+            pid(),
+            msg_id(),
+            1,
+        )
+    }
+
+    fn response_sse_intents(body: &str) -> Vec<Intent> {
+        IntentExtractor::extract(
+            body,
+            IntentAuthoritySource::SseResponseToolUse,
+            pid(),
+            msg_id(),
+            1,
+        )
+    }
+
+    fn native(intent: &Intent) -> &NativeToolCallRef {
+        intent
+            .native_tool_call
+            .as_ref()
+            .unwrap_or_else(|| panic!("expected a native call: {intent:?}"))
+    }
+
+    #[test]
+    fn responses_json_uses_call_id_not_item_id() {
+        let body = serde_json::json!({
+            "id": "resp_1",
+            "object": "response",
+            "status": "completed",
+            "output": [
+                {"type": "message", "role": "assistant", "content": [
+                    {"type": "output_text", "text": "running it"}
+                ]},
+                {"type": "function_call", "id": "fc_item_1", "call_id": "call_resp_1",
+                 "name": "Bash", "arguments": "{\"command\":\"echo resp\"}",
+                 "status": "completed"}
+            ]
+        })
+        .to_string();
+
+        let intents = response_intents(&body);
+        assert_eq!(intents.len(), 1, "{intents:?}");
+        let intent = &intents[0];
+        assert_eq!(intent.tool_name, "Bash");
+        assert_eq!(intent.parse_state, IntentParseState::Complete);
+        assert_eq!(
+            intent.authority_source,
+            IntentAuthoritySource::HttpResponseToolUse
+        );
+        assert!(intent.primary_matching_eligible);
+        assert!(
+            intent
+                .tool_args
+                .contains(&NormalizedArg::Content("echo resp".into()))
+        );
+        assert_eq!(
+            native(intent),
+            &NativeToolCallRef {
+                format: NativeToolCallFormat::OpenAiResponses,
+                id: "call_resp_1".into(),
+            },
+            "the Responses call_id is the correlation key, not the item id"
+        );
+    }
+
+    #[test]
+    fn responses_json_multiple_calls_and_missing_id() {
+        let body = serde_json::json!({
+            "output": [
+                {"type": "function_call", "call_id": "call_a", "name": "Bash",
+                 "arguments": "{\"command\":\"echo a\"}"},
+                {"type": "function_call", "id": "fc_only", "name": "Read",
+                 "arguments": "{\"file_path\":\"/tmp/b\"}"}
+            ]
+        })
+        .to_string();
+
+        let intents = response_intents(&body);
+        assert_eq!(intents.len(), 2, "{intents:?}");
+        let bash = intents
+            .iter()
+            .find(|intent| intent.tool_name == "Bash")
+            .expect("Bash call");
+        assert_eq!(native(bash).id, "call_a");
+        let read = intents
+            .iter()
+            .find(|intent| intent.tool_name == "Read")
+            .expect("Read call");
+        assert!(
+            read.native_tool_call.is_none(),
+            "an item id alone is not a tool-call reference"
+        );
+    }
+
+    #[test]
+    fn responses_json_malformed_and_missing_arguments_stay_non_complete() {
+        let body = serde_json::json!({
+            "output": [
+                {"type": "function_call", "call_id": "call_bad", "name": "Bash",
+                 "arguments": "{not json"},
+                {"type": "function_call", "call_id": "call_missing", "name": "Bash"}
+            ]
+        })
+        .to_string();
+
+        let intents = response_intents(&body);
+        assert_eq!(intents.len(), 2, "{intents:?}");
+        let bad = intents
+            .iter()
+            .find(|intent| native(intent).id == "call_bad")
+            .expect("malformed call");
+        assert_eq!(bad.parse_state, IntentParseState::Malformed);
+        assert!(bad.primary_matching_eligible);
+        let missing = intents
+            .iter()
+            .find(|intent| native(intent).id == "call_missing")
+            .expect("missing-argument call");
+        assert_eq!(missing.parse_state, IntentParseState::Partial);
+        assert!(missing.primary_matching_eligible);
+    }
+
+    #[test]
+    fn responses_sse_done_and_completed_deduplicate_calls() {
+        let body = concat!(
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":",
+            "{\"type\":\"function_call\",\"id\":\"fc_added\",\"call_id\":\"call_added\",",
+            "\"name\":\"Bash\",\"arguments\":\"{\\\"command\\\":\\\"echo added\\\"}\"}}\n\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":",
+            "{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",",
+            "\"name\":\"Bash\",\"arguments\":\"{\\\"command\\\":\\\"echo sse\\\"}\",",
+            "\"status\":\"completed\"}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",",
+            "\"status\":\"completed\",\"output\":[",
+            "{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",",
+            "\"name\":\"Bash\",\"arguments\":\"{\\\"command\\\":\\\"echo sse\\\"}\"},",
+            "{\"type\":\"function_call\",\"call_id\":\"call_2\",\"name\":\"Read\",",
+            "\"arguments\":\"{\\\"file_path\\\":\\\"/tmp/2\\\"}\"}]}}\n"
+        );
+
+        let intents = response_sse_intents(body);
+        assert_eq!(
+            intents.len(),
+            2,
+            "added is not terminal; done/completed share one call: {intents:?}"
+        );
+        let ids: std::collections::HashSet<_> = intents
+            .iter()
+            .map(|intent| native(intent).id.as_str())
+            .collect();
+        assert_eq!(ids, std::collections::HashSet::from(["call_1", "call_2"]));
+        assert!(
+            intents
+                .iter()
+                .all(|intent| intent.authority_source == IntentAuthoritySource::SseResponseToolUse)
+        );
+        let bash = intents
+            .iter()
+            .find(|intent| intent.tool_name == "Bash")
+            .expect("Bash call");
+        assert_eq!(bash.parse_state, IntentParseState::Complete);
+        assert!(
+            bash.tool_args
+                .contains(&NormalizedArg::Content("echo sse".into()))
+        );
+    }
+
+    #[test]
+    fn gemini_json_multiple_calls_and_optional_id() {
+        let body = serde_json::json!({
+            "candidates": [{
+                "content": {"parts": [
+                    {"text": "checking"},
+                    {"functionCall": {"name": "Bash", "args": {"command": "echo gem"}}},
+                    {"functionCall": {"name": "Read", "args": {"file_path": "/tmp/x"},
+                                      "id": "gem-call-1"}}
+                ]},
+                "finishReason": "STOP"
+            }],
+            "responseId": "resp_gem"
+        })
+        .to_string();
+
+        let intents = response_intents(&body);
+        assert_eq!(intents.len(), 2, "{intents:?}");
+        let bash = intents
+            .iter()
+            .find(|intent| intent.tool_name == "Bash")
+            .expect("Bash call");
+        assert!(bash.native_tool_call.is_none(), "missing id stays None");
+        assert_eq!(bash.parse_state, IntentParseState::Complete);
+        assert!(bash.primary_matching_eligible);
+        assert_eq!(
+            bash.authority_source,
+            IntentAuthoritySource::HttpResponseToolUse
+        );
+        assert!(
+            bash.tool_args
+                .contains(&NormalizedArg::Content("echo gem".into()))
+        );
+
+        let read = intents
+            .iter()
+            .find(|intent| intent.tool_name == "Read")
+            .expect("Read call");
+        assert_eq!(
+            native(read),
+            &NativeToolCallRef {
+                format: NativeToolCallFormat::Gemini,
+                id: "gem-call-1".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn gemini_json_malformed_and_missing_arguments_stay_non_complete() {
+        let body = serde_json::json!({
+            "candidates": [{"content": {"parts": [
+                {"functionCall": {"name": "Bash", "args": "not an object", "id": "gem_bad"}},
+                {"functionCall": {"name": "Bash", "id": "gem_missing"}}
+            ]}}]
+        })
+        .to_string();
+
+        let intents = response_intents(&body);
+        assert_eq!(intents.len(), 2, "{intents:?}");
+        let bad = intents
+            .iter()
+            .find(|intent| native(intent).id == "gem_bad")
+            .expect("malformed call");
+        assert_eq!(bad.parse_state, IntentParseState::Malformed);
+        assert!(bad.primary_matching_eligible);
+        let missing = intents
+            .iter()
+            .find(|intent| native(intent).id == "gem_missing")
+            .expect("missing-argument call");
+        assert_eq!(missing.parse_state, IntentParseState::Partial);
+        assert!(missing.primary_matching_eligible);
+    }
+
+    #[test]
+    fn gemini_sse_complete_function_call_is_structured() {
+        let body = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"checking\"}]},",
+            "\"finishReason\":\"STOP\"}],\"responseId\":\"resp_1\"}\n\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":",
+            "{\"name\":\"Bash\",\"args\":{\"command\":\"echo sse\"},\"id\":\"gem_sse\"}}]}}],",
+            "\"responseId\":\"resp_1\"}\n"
+        );
+
+        let intents = response_sse_intents(body);
+        assert_eq!(intents.len(), 1, "{intents:?}");
+        assert_eq!(intents[0].tool_name, "Bash");
+        assert_eq!(intents[0].parse_state, IntentParseState::Complete);
+        assert_eq!(
+            intents[0].authority_source,
+            IntentAuthoritySource::SseResponseToolUse
+        );
+        assert!(intents[0].primary_matching_eligible);
+        assert!(
+            intents[0]
+                .tool_args
+                .contains(&NormalizedArg::Content("echo sse".into()))
+        );
+        assert_eq!(
+            native(&intents[0]),
+            &NativeToolCallRef {
+                format: NativeToolCallFormat::Gemini,
+                id: "gem_sse".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn gemini_sse_malformed_function_call_is_retained_but_ineligible() {
+        let body = concat!(
+            "data: {\"candidates\":[{\"finishReason\":\"MALFORMED_FUNCTION_CALL\",",
+            "\"content\":{\"parts\":[{\"functionCall\":",
+            "{\"name\":\"Bash\",\"id\":\"gem_sse_bad\"}}]}}]}\n"
+        );
+
+        let intents = response_sse_intents(body);
+        assert_eq!(
+            intents.len(),
+            1,
+            "a provider-reported malformed call is retained: {intents:?}"
+        );
+        assert_eq!(intents[0].parse_state, IntentParseState::Malformed);
+        assert!(!intents[0].primary_matching_eligible);
+        assert_eq!(native(&intents[0]).id, "gem_sse_bad");
+    }
+
+    #[test]
+    fn gemini_sse_incomplete_function_call_is_not_structured() {
+        let body = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":",
+            "{\"name\":\"Bash\"}}]}}]}\n"
+        );
+
+        let intents = response_sse_intents(body);
+        assert!(
+            intents
+                .iter()
+                .all(|intent| !intent.primary_matching_eligible
+                    && intent.authority_source == IntentAuthoritySource::TextFallback
+                    && intent.native_tool_call.is_none()),
+            "streaming only promotes complete Gemini functionCall payloads: {intents:?}"
+        );
+    }
+
+    #[test]
+    fn responses_and_gemini_envelopes_are_not_request_history_authority() {
+        let responses = serde_json::json!({
+            "output": [{"type": "function_call", "call_id": "call_req", "name": "Bash",
+                        "arguments": "{\"command\":\"echo request\"}"}]
+        })
+        .to_string();
+        let gemini = serde_json::json!({
+            "candidates": [{"content": {"parts": [{"functionCall": {
+                "name": "Bash", "args": {"command": "echo request"}, "id": "gem_req"
+            }}]}}]
+        })
+        .to_string();
+
+        for body in [&responses, &gemini] {
+            assert!(
+                IntentExtractor::extract(
+                    body,
+                    IntentAuthoritySource::RequestHistoryAssistantToolUse,
+                    pid(),
+                    msg_id(),
+                    1,
+                )
+                .is_empty(),
+                "request history must not become a response call"
+            );
+        }
+
+        let nested = serde_json::json!({
+            "messages": [
+                {"role": "user", "content": "inspect"},
+                {"role": "assistant", "content": null, "output": [{
+                    "type": "function_call", "call_id": "call_nested",
+                    "name": "Bash", "arguments": "{\"command\":\"echo nested\"}"
+                }]},
+                {"role": "assistant", "content": null, "candidates": [{
+                    "content": {"parts": [{"functionCall": {
+                        "name": "Bash", "args": {"command": "echo nested"}, "id": "gem_nested"
+                    }}]}
+                }]}
+            ]
+        })
+        .to_string();
+
+        let intents = IntentExtractor::extract(
+            &nested,
+            IntentAuthoritySource::RequestHistoryAssistantToolUse,
+            pid(),
+            msg_id(),
+            1,
+        );
+        assert_eq!(intents.len(), 1, "only the user prompt: {intents:?}");
+        assert_eq!(intents[0].tool_name, "UserPrompt");
+        assert!(intents[0].native_tool_call.is_none());
+    }
+
+    #[test]
+    fn nested_provider_envelopes_are_not_response_authority() {
+        for body in [
+            serde_json::json!({
+                "metadata": {"output": [{"type": "function_call", "call_id": "call_nested",
+                    "name": "Bash", "arguments": "{\"command\":\"echo nested\"}"}]},
+                "padding": "x".repeat(80)
+            })
+            .to_string(),
+            serde_json::json!({
+                "metadata": {"candidates": [{"content": {"parts": [{"functionCall": {
+                    "name": "Bash", "args": {"command": "echo nested"}, "id": "gem_nested"
+                }}]}}]},
+                "padding": "x".repeat(80)
+            })
+            .to_string(),
+        ] {
+            let intents = response_intents(&body);
+            assert!(
+                intents
+                    .iter()
+                    .all(|intent| intent.native_tool_call.is_none()
+                        && intent.authority_source == IntentAuthoritySource::TextFallback
+                        && !intent.primary_matching_eligible),
+                "nested user data is never a native response call: {intents:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn existing_anthropic_and_openai_formats_remain_structured() {
+        let anthropic = serde_json::json!({
+            "content": [{"type": "tool_use", "id": "toolu_compat", "name": "Bash",
+                         "input": {"command": "echo anthropic"}}]
+        })
+        .to_string();
+        let openai = serde_json::json!({
+            "choices": [{"message": {"tool_calls": [{"id": "call_compat",
+                "function": {"name": "Bash", "arguments": "{\"command\":\"echo openai\"}"}}]}}]
+        })
+        .to_string();
+
+        for (body, format, id) in [
+            (anthropic, NativeToolCallFormat::Anthropic, "toolu_compat"),
+            (openai, NativeToolCallFormat::OpenAi, "call_compat"),
+        ] {
+            let intents = response_intents(&body);
+            assert_eq!(intents.len(), 1, "{format:?}: {intents:?}");
+            assert_eq!(
+                intents[0].authority_source,
+                IntentAuthoritySource::HttpResponseToolUse
+            );
+            assert!(intents[0].primary_matching_eligible);
+            assert_eq!(intents[0].parse_state, IntentParseState::Complete);
+            assert_eq!(
+                native(&intents[0]),
+                &NativeToolCallRef {
+                    format,
+                    id: id.into(),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn gemini_terminal_failure_downgrades_earlier_candidate_calls() {
+        let body = concat!(
+            "data: {\"candidates\":[{\"index\":0,\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"Bash\",\"args\":{\"command\":\"ls /tmp\"}}}]}}]}\n\n",
+            "data: {\"candidates\":[{\"index\":0,\"finishReason\":\"MALFORMED_FUNCTION_CALL\"}]}\n\n",
+        );
+        let intents = response_sse_intents(body);
+        assert_eq!(intents.len(), 1);
+        assert_eq!(intents[0].parse_state, IntentParseState::Malformed);
+        assert!(!intents[0].primary_matching_eligible);
+    }
+
+    #[test]
+    fn gemini_terminal_failure_is_scoped_to_its_candidate() {
+        let first = serde_json::json!({"candidates": [
+            {"index": 0, "content": {"parts": [{"functionCall": {"name": "Bash", "args": {"command": "ls /tmp"}}}]}},
+            {"index": 1, "content": {"parts": [{"functionCall": {"name": "Read", "args": {"file_path": "/tmp/x"}}}]}}
+        ]});
+        let terminal = serde_json::json!({"candidates": [{"index": 0, "finishReason": "MALFORMED_FUNCTION_CALL"}]});
+        let intents = response_sse_intents(&format!("data: {first}\n\ndata: {terminal}\n\n"));
+        assert_eq!(intents.len(), 2);
+        let bash = intents
+            .iter()
+            .find(|intent| intent.tool_name == "Bash")
+            .unwrap();
+        let read = intents
+            .iter()
+            .find(|intent| intent.tool_name == "Read")
+            .unwrap();
+        assert_eq!(bash.parse_state, IntentParseState::Malformed);
+        assert!(!bash.primary_matching_eligible);
+        assert_eq!(read.parse_state, IntentParseState::Complete);
+        assert!(read.primary_matching_eligible);
+    }
+
+    #[test]
+    fn native_tool_call_format_ranks_pin_provider_order() {
+        assert_eq!(NativeToolCallFormat::Anthropic.rank(), 0);
+        assert_eq!(NativeToolCallFormat::OpenAi.rank(), 1);
+        assert_eq!(NativeToolCallFormat::Gemini.rank(), 2);
+        assert_eq!(NativeToolCallFormat::OpenAiResponses.rank(), 3);
+    }
+
+    #[test]
+    fn captured_native_ids_preserve_exact_bytes_across_providers() {
+        let anthropic = r#"{"content":[{"type":"tool_use","id":" toolu_exact ","name":"Bash","input":{"command":"echo a"}}]}"#;
+        let openai = r#"{"choices":[{"message":{"tool_calls":[{"id":" call_chat_exact ","function":{"name":"Bash","arguments":"{\"command\":\"echo a\"}"}}]}}]}"#;
+        let responses = r#"{"output":[{"type":"function_call","call_id":" call_resp_exact ","name":"Bash","arguments":"{\"command\":\"echo a\"}"}]}"#;
+        let gemini = r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"Bash","args":{"command":"echo a"},"id":" gem_exact "}}]}}]}"#;
+
+        for (body, format, id) in [
+            (anthropic, NativeToolCallFormat::Anthropic, " toolu_exact "),
+            (openai, NativeToolCallFormat::OpenAi, " call_chat_exact "),
+            (
+                responses,
+                NativeToolCallFormat::OpenAiResponses,
+                " call_resp_exact ",
+            ),
+            (gemini, NativeToolCallFormat::Gemini, " gem_exact "),
+        ] {
+            let intents = response_intents(body);
+            assert_eq!(intents.len(), 1, "{format:?}: {intents:?}");
+            assert_eq!(
+                intents[0].native_tool_call.as_ref(),
+                Some(&NativeToolCallRef {
+                    format,
+                    id: id.to_string(),
+                }),
+                "{format:?} must preserve the captured bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn captured_native_ids_reject_whitespace_only_values() {
+        let bodies = [
+            r#"{"content":[{"type":"tool_use","id":"   ","name":"Bash","input":{"command":"echo a"}}]}"#,
+            r#"{"choices":[{"message":{"tool_calls":[{"id":"\t","function":{"name":"Bash","arguments":"{\"command\":\"echo a\"}"}}]}}]}"#,
+            r#"{"output":[{"type":"function_call","call_id":"  ","name":"Bash","arguments":"{\"command\":\"echo a\"}"}]}"#,
+            r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"Bash","args":{"command":"echo a"},"id":" "}}]}}]}"#,
+        ];
+
+        for body in bodies {
+            let intents = response_intents(body);
+            assert_eq!(intents.len(), 1, "{body}");
+            assert!(intents[0].native_tool_call.is_none(), "{body}");
+        }
+    }
+
+    #[test]
+    fn responses_non_completed_item_is_partial_and_ineligible() {
+        let body = serde_json::json!({
+            "status": "incomplete",
+            "output": [
+                {"type": "function_call", "call_id": "call_in_progress", "name": "Bash",
+                 "arguments": "{\"command\":\"echo in progress\"}", "status": "in_progress"},
+                {"type": "function_call", "call_id": "call_incomplete", "name": "Bash",
+                 "arguments": "{\"command\":\"echo incomplete\"}", "status": "incomplete"}
+            ]
+        })
+        .to_string();
+
+        let intents = response_intents(&body);
+        assert_eq!(intents.len(), 2, "{intents:?}");
+        for intent in &intents {
+            assert_eq!(intent.parse_state, IntentParseState::Partial, "{intent:?}");
+            assert!(
+                !intent.primary_matching_eligible,
+                "a non-completed item is never primary: {intent:?}"
+            );
+            assert!(intent.native_tool_call.is_some(), "{intent:?}");
+        }
+    }
+
+    #[test]
+    fn responses_completed_item_under_failed_response_stays_primary() {
+        let body = serde_json::json!({
+            "status": "failed",
+            "output": [{"type": "function_call", "call_id": "call_done", "name": "Bash",
+                        "arguments": "{\"command\":\"echo done\"}", "status": "completed"}]
+        })
+        .to_string();
+
+        let intents = response_intents(&body);
+        assert_eq!(intents.len(), 1, "{intents:?}");
+        assert_eq!(intents[0].parse_state, IntentParseState::Complete);
+        assert!(
+            intents[0].primary_matching_eligible,
+            "the item completed even though the overall response failed"
+        );
+    }
+
+    #[test]
+    fn gemini_malformed_function_call_is_malformed_and_ineligible() {
+        let body = serde_json::json!({
+            "candidates": [{
+                "finishReason": "MALFORMED_FUNCTION_CALL",
+                "content": {"parts": [{"functionCall": {
+                    "name": "Bash", "args": {"command": "echo bad"}, "id": "gem_bad"
+                }}]}
+            }]
+        })
+        .to_string();
+
+        let intents = response_intents(&body);
+        assert_eq!(intents.len(), 1, "the evidence is retained: {intents:?}");
+        assert_eq!(intents[0].parse_state, IntentParseState::Malformed);
+        assert!(!intents[0].primary_matching_eligible);
+        assert_eq!(native(&intents[0]).id, "gem_bad");
+    }
+
+    #[test]
+    fn gemini_unexpected_tool_call_is_unsupported_and_ineligible() {
+        let body = serde_json::json!({
+            "candidates": [{
+                "finishReason": "UNEXPECTED_TOOL_CALL",
+                "content": {"parts": [{"functionCall": {
+                    "name": "Bash", "args": {"command": "echo unexpected"}, "id": "gem_unexpected"
+                }}]}
+            }]
+        })
+        .to_string();
+
+        let intents = response_intents(&body);
+        assert_eq!(intents.len(), 1, "the evidence is retained: {intents:?}");
+        assert_eq!(intents[0].parse_state, IntentParseState::Unsupported);
+        assert!(!intents[0].primary_matching_eligible);
+        assert_eq!(native(&intents[0]).id, "gem_unexpected");
+    }
+
+    #[test]
+    fn responses_sse_dedup_preserves_exact_call_ids() {
+        let body = concat!(
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":",
+            "{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"Bash\",",
+            "\"arguments\":\"{\\\"command\\\":\\\"echo one\\\"}\"}}\n\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":",
+            "{\"type\":\"function_call\",\"call_id\":\"call_1 \",\"name\":\"Bash\",",
+            "\"arguments\":\"{\\\"command\\\":\\\"echo two\\\"}\"}}\n"
+        );
+
+        let intents = response_sse_intents(body);
+        assert_eq!(intents.len(), 2, "{intents:?}");
+        let ids: std::collections::BTreeSet<_> = intents
+            .iter()
+            .map(|intent| native(intent).id.as_str())
+            .collect();
+        assert_eq!(ids, std::collections::BTreeSet::from(["call_1", "call_1 "]));
+    }
+
+    #[test]
+    fn responses_sse_dedup_preserves_exact_item_ids() {
+        let body = concat!(
+            "data: {\"type\":\"response.output_item.done\",\"item\":",
+            "{\"type\":\"function_call\",\"id\":\"fc_1\",\"name\":\"Bash\",",
+            "\"arguments\":\"{\\\"command\\\":\\\"echo one\\\"}\"}}\n\n",
+            "data: {\"type\":\"response.output_item.done\",\"item\":",
+            "{\"type\":\"function_call\",\"id\":\"fc_1 \",\"name\":\"Bash\",",
+            "\"arguments\":\"{\\\"command\\\":\\\"echo two\\\"}\"}}\n"
+        );
+
+        let intents = response_sse_intents(body);
+        assert_eq!(intents.len(), 2, "{intents:?}");
+    }
+
+    #[test]
+    fn responses_sse_done_without_call_id_merges_completed_by_item_id() {
+        let body = concat!(
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":",
+            "{\"type\":\"function_call\",\"id\":\"fc_1\",\"name\":\"Bash\",",
+            "\"arguments\":\"{\\\"command\\\":\\\"echo one\\\"}\"}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[",
+            "{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"Bash\",",
+            "\"arguments\":\"{\\\"command\\\":\\\"echo one\\\"}\"}]}}\n"
+        );
+
+        let intents = response_sse_intents(body);
+        assert_eq!(intents.len(), 1, "{intents:?}");
+        assert_eq!(native(&intents[0]).id, "call_1");
+        assert!(intents[0].primary_matching_eligible);
+    }
+
+    #[test]
+    fn responses_sse_done_without_any_id_merges_completed_by_output_index() {
+        let body = concat!(
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":",
+            "{\"type\":\"function_call\",\"name\":\"Bash\",",
+            "\"arguments\":\"{\\\"command\\\":\\\"echo one\\\"}\"}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[",
+            "{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"Bash\",",
+            "\"arguments\":\"{\\\"command\\\":\\\"echo one\\\"}\"}]}}\n"
+        );
+
+        let intents = response_sse_intents(body);
+        assert_eq!(intents.len(), 1, "{intents:?}");
+        assert_eq!(native(&intents[0]).id, "call_1");
+    }
+
+    #[test]
+    fn responses_sse_missing_call_id_stays_missing_without_later_observation() {
+        let body = concat!(
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":",
+            "{\"type\":\"function_call\",\"name\":\"Bash\",",
+            "\"arguments\":\"{\\\"command\\\":\\\"echo one\\\"}\"}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[",
+            "{\"type\":\"function_call\",\"id\":\"fc_1\",\"name\":\"Bash\",",
+            "\"arguments\":\"{\\\"command\\\":\\\"echo one\\\"}\"}]}}\n"
+        );
+
+        let intents = response_sse_intents(body);
+        assert_eq!(intents.len(), 1, "{intents:?}");
+        assert!(
+            intents[0].native_tool_call.is_none(),
+            "an item id is not a call id and must never be synthesised: {intents:?}"
+        );
+    }
+
+    #[test]
+    fn responses_sse_does_not_merge_distinct_nonempty_call_ids() {
+        let body = concat!(
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":",
+            "{\"type\":\"function_call\",\"id\":\"fc_1\",\"name\":\"Bash\",",
+            "\"arguments\":\"{\\\"command\\\":\\\"echo one\\\"}\"}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[",
+            "{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_a\",\"name\":\"Bash\",",
+            "\"arguments\":\"{\\\"command\\\":\\\"echo one\\\"}\"},",
+            "{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_b\",\"name\":\"Bash\",",
+            "\"arguments\":\"{\\\"command\\\":\\\"echo two\\\"}\"}]}}\n"
+        );
+
+        let intents = response_sse_intents(body);
+        assert_eq!(intents.len(), 2, "{intents:?}");
+        let ids: std::collections::BTreeSet<_> = intents
+            .iter()
+            .map(|intent| native(intent).id.as_str())
+            .collect();
+        assert_eq!(ids, std::collections::BTreeSet::from(["call_a", "call_b"]));
+    }
+
+    #[test]
+    fn oversized_valid_sse_body_returns_no_intents_before_parsing() {
+        let event = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":",
+            "{\"name\":\"Bash\",\"args\":{\"command\":\"echo big\"},\"id\":\"gem_big\"}}]}}]}\n\n"
+        );
+        let mut body = String::from(event);
+        body.push_str(&" ".repeat(MAX_JSON_PARSE_BYTES + 1 - body.len()));
+        assert!(body.len() > MAX_JSON_PARSE_BYTES);
+
+        let before = DIAG_BODY_TOO_LARGE.load(Ordering::Relaxed);
+        let intents = response_sse_intents(&body);
+        assert!(
+            intents.is_empty(),
+            "a valid SSE body above the cap must not bypass it: {intents:?}"
+        );
+        assert!(
+            DIAG_BODY_TOO_LARGE.load(Ordering::Relaxed) > before,
+            "the skipped body must be counted"
+        );
+    }
+
+    #[test]
+    fn body_at_exact_parse_limit_is_still_parsed() {
+        let event = concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":",
+            "{\"name\":\"Bash\",\"args\":{\"command\":\"echo exact\"},\"id\":\"gem_exact\"}}]}}]}\n\n"
+        );
+        let mut body = String::from(event);
+        body.push_str(&" ".repeat(MAX_JSON_PARSE_BYTES - body.len()));
+        assert_eq!(body.len(), MAX_JSON_PARSE_BYTES);
+
+        let intents = response_sse_intents(&body);
+        assert_eq!(intents.len(), 1, "{intents:?}");
+        assert_eq!(native(&intents[0]).id, "gem_exact");
     }
 }

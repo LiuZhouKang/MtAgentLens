@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+# Example systemd unit for a single-host MtAgentLens collector.
+#
+# This is a deployment template, not a verified production configuration.
+# Review capabilities, paths and the auth token before enabling it.
+[Unit]
+Description=MtAgentLens zero-instrumentation agent observability collector
+Documentation=file:///opt/mtagentlens/docs/operations/deployment.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mtl
+Group=mtl
+EnvironmentFile=/etc/mtagentlens/mtagentlens.env
+# eBPF attachment needs kernel privileges. Prefer a dedicated host/VM and keep
+# the collector rootless where your kernel/container policy allows it.
+AmbientCapabilities=CAP_BPF CAP_PERFMON CAP_SYS_ADMIN
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_SYS_ADMIN
+NoNewPrivileges=no
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/mtagentlens /var/log/mtagentlens
+ExecStart=/opt/mtagentlens/bin/mtagentlens record -c claude --binary-path /usr/local/bin/claude \
+  --server --server-port 7395 \
+  -o /var/lib/mtagentlens/live.log
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

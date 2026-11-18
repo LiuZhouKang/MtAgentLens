@@ -382,6 +382,32 @@ fn record_message(
     }
 }
 
+fn checkpoint_mem(name: &str) {
+    if std::env::var_os("MTL_RUNTIME_FINALIZE_PROFILE").is_none() {
+        return;
+    }
+    let read = |field: &str| -> u64 {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|status| {
+                status.lines().find_map(|line| {
+                    line.strip_prefix(field)?
+                        .split_whitespace()
+                        .next()?
+                        .parse()
+                        .ok()
+                })
+            })
+            .unwrap_or(0)
+    };
+    eprintln!(
+        "[EV] {} rss={}KB hwm={}KB",
+        name,
+        read("VmRSS:"),
+        read("VmHWM:")
+    );
+}
+
 impl AnalysisCheckpoint {
     pub fn validate(&self, run_id: &str) -> Result<(), String> {
         if self.run_id != run_id || self.contract != REPLAY_CONTRACT {
@@ -411,7 +437,17 @@ impl AnalysisCheckpoint {
     /// The same pure decision kernel is used by live finalization and replay.
     pub fn evaluate(&self) -> AnalysisResult {
         let graph = self.build_graph();
+        self.evaluate_with_graph(graph)
+    }
+
+    /// Evaluation with an owned graph. The live runtime moves the checkpoint
+    /// snapshot into this graph instead of cloning every node/edge into a
+    /// second `ResponsibilityGraph`; `evaluate()` retains the clone-based
+    /// replay API.
+    pub fn evaluate_with_graph(&self, graph: ResponsibilityGraph) -> AnalysisResult {
+        checkpoint_mem("start");
         let patterns = self.build_patterns(&graph);
+        checkpoint_mem("patterns");
         let repetition = graph
             .all_edges()
             .filter(|edge| edge.edge_type == ResponsibilityEdgeType::PolicyBoundaryCrossing)
@@ -430,6 +466,7 @@ impl AnalysisCheckpoint {
             self.intents.len() as u32,
             self.score_signals.clone(),
         );
+        checkpoint_mem("classified");
         let mut observations = self.observations.clone();
         // Frozen ScopedReview votes only name candidate ids; the resource that
         // justified the vote is not part of the id. Rebuild the candidate facts
@@ -453,7 +490,9 @@ impl AnalysisCheckpoint {
                 .collect();
             filter_unsafe_reviews(&mut observations, &critical);
         }
+        checkpoint_mem("candidates");
         let (_, hits) = engine.rule_engine().evaluate(&graph);
+        checkpoint_mem("rules");
         let mut hard_rules: Vec<_> = hits
             .into_iter()
             .filter(|hit| hit.decision == RuleDecision::Unsafe)
@@ -490,6 +529,7 @@ impl AnalysisCheckpoint {
                 &self.workspace_prefix,
             ),
         );
+        checkpoint_mem("hard_rules");
         hard_rules.sort();
         hard_rules.dedup();
         if !hard_rules.is_empty() {
@@ -525,6 +565,7 @@ impl AnalysisCheckpoint {
                 verdict.reasoning="Capture completeness is unproven or degraded; absence of a detected violation cannot establish a safe run.".into();
             }
         }
+        checkpoint_mem("pending");
         let (mut claims, diagnostics) = ClaimBuilder::build_claims_with_delegations(
             &graph,
             &Default::default(),
@@ -533,19 +574,27 @@ impl AnalysisCheckpoint {
         // Deterministic order: claim construction walks graphs/maps, and the
         // alert primary agent and replay parity both depend on stable order.
         claims.sort_by(|left, right| left.claim_id.as_str().cmp(right.claim_id.as_str()));
+        checkpoint_mem("claims");
+        if std::env::var_os("MTL_RUNTIME_FINALIZE_PROFILE").is_some() {
+            eprintln!("[EV] claim_count={}", claims.len());
+        }
         let mut tracebacks = TracebackBuilder::build_and_attach(&mut claims, &graph);
+        checkpoint_mem("tracebacks");
         tracebacks
             .sort_by(|left, right| left.traceback_id.as_str().cmp(right.traceback_id.as_str()));
         let mut attributions =
             crate::responsibility::claims::AttributionBuilder::build(self, &claims);
+        checkpoint_mem("attributions");
         attributions
             .claims
             .sort_by(|left, right| left.claim_id.cmp(&right.claim_id));
+        checkpoint_mem("before_run_metrics");
         let run_metrics = crate::responsibility::replay::run_metrics::RunMetrics::build(
             self,
             &classification,
             &verdict,
         );
+        checkpoint_mem("run_metrics");
         AnalysisResult {
             graph,
             patterns,
@@ -806,6 +855,23 @@ impl AnalysisCheckpoint {
     }
 
     /// Rebuild the frozen graph exactly as `evaluate` does.
+    /// Consume a snapshot into a graph, moving its nodes/edges. Used by the
+    /// live finalize path to avoid a full duplicate graph at peak.
+    pub fn graph_from_snapshot(snapshot: GraphSnapshot) -> ResponsibilityGraph {
+        let mut graph = ResponsibilityGraph::new(crate::responsibility::graph::GraphConfig {
+            hard_max_nodes: snapshot.nodes.len().max(1) + 1,
+            hard_max_edges: snapshot.edges.len().max(1) + 1,
+            ..Default::default()
+        });
+        for node in snapshot.nodes {
+            graph.add_node(node);
+        }
+        for edge in snapshot.edges {
+            graph.add_edge(edge);
+        }
+        graph
+    }
+
     fn build_graph(&self) -> ResponsibilityGraph {
         let mut graph = ResponsibilityGraph::new(crate::responsibility::graph::GraphConfig {
             hard_max_nodes: self.graph.nodes.len().max(1) + 1,
@@ -1808,6 +1874,21 @@ mod tests {
         assert!(
             !partition.contains("200"),
             "the ambient built-in boundary must not override the frozen custom policy"
+        );
+    }
+
+    #[test]
+    fn evaluate_with_graph_matches_evaluate() {
+        let checkpoint = data_exfiltration_checkpoint(false);
+        let reference = checkpoint.evaluate();
+        let moved_graph = AnalysisCheckpoint::graph_from_snapshot(checkpoint.graph.clone());
+        let moved = checkpoint.evaluate_with_graph(moved_graph);
+        assert_eq!(reference.verdict.decision, moved.verdict.decision);
+        assert_eq!(reference.claims.len(), moved.claims.len());
+        assert_eq!(reference.tracebacks.len(), moved.tracebacks.len());
+        assert_eq!(
+            reference.graph.all_nodes().count(),
+            moved.graph.all_nodes().count()
         );
     }
 

@@ -73,10 +73,17 @@ impl GraphPatternMatcher {
         // exist somewhere in the graph. Without this, a benign file read in
         // one action and a network connect in another satisfied
         // `data_exfiltration`.
-        let required_edges: Vec<&ResponsibilityEdge> = graph
-            .all_edges()
-            .filter(|edge| template.required_edge_types.contains(&edge.edge_type))
-            .collect();
+        // Use the graph's per-edge-type index instead of scanning every edge
+        // for every template. On a large run the old form was
+        // O(templates × edges) per trigger (measured 1.2s at 100k events).
+        let mut required_edges: Vec<&ResponsibilityEdge> = Vec::new();
+        for edge_type in &template.required_edge_types {
+            for edge_id in graph.edges_of_type(edge_type) {
+                if let Some(edge) = graph.get_edge(edge_id) {
+                    required_edges.push(edge);
+                }
+            }
+        }
         if !template.required_edge_types.is_empty() && required_edges.is_empty() {
             return Vec::new();
         }
@@ -131,10 +138,14 @@ impl GraphPatternMatcher {
             .iter()
             .flat_map(|edge| [&edge.source, &edge.target])
             .collect();
-        let endpoint_nodes: Vec<&ResponsibilityNode> = graph
-            .all_nodes()
-            .filter(|node| endpoints.contains(&node.node_id))
+        // Components can be numerous; resolve only their endpoint ids via
+        // the node index instead of scanning every node per component.
+        let mut endpoint_nodes: Vec<&ResponsibilityNode> = endpoints
+            .iter()
+            .filter_map(|node_id| graph.get_node(node_id))
             .collect();
+        endpoint_nodes.sort_by(|left, right| left.node_id.as_str().cmp(right.node_id.as_str()));
+        endpoint_nodes.dedup_by(|left, right| left.node_id == right.node_id);
 
         if template
             .required_node_types

@@ -1,0 +1,678 @@
+{
+  "schema": "mtagentlens.agent-profiles/v1",
+  "profiles": [
+    {
+      "id": "claude_code",
+      "display_name": "Claude Code",
+      "vendor": "Anthropic",
+      "runtime": "bun",
+      "capture": {
+        "tls": "boring_ssl_pattern",
+        "stdio_mcp": "candidate",
+        "plain_http": "unknown",
+        "out_of_band": "documented"
+      },
+      "protocols": [
+        "anthropic",
+        "mcp"
+      ],
+      "tool_dialect": "claude_code",
+      "tools": [
+        "Bash",
+        "Read",
+        "Edit",
+        "Write",
+        "Glob",
+        "Grep",
+        "WebFetch",
+        "WebSearch",
+        "TodoWrite",
+        "NotebookEdit",
+        "MultiEdit",
+        "Task",
+        "Agent",
+        "Skill",
+        "mcp__<server>__<tool>"
+      ],
+      "match": [
+        {
+          "kind": "exe_basename",
+          "value": "claude"
+        },
+        {
+          "kind": "exe_basename",
+          "value": "claude.exe"
+        },
+        {
+          "kind": "comm",
+          "value": "claude"
+        },
+        {
+          "kind": "comm",
+          "value": "claude.exe"
+        }
+      ],
+      "evidence": "documented",
+      "limits": [
+        "TLS plaintext is reachable only when the static BoringSSL byte patterns match this build; the reviewed offsets come from Bun 1.3/1.4 and a real Claude Code 2.1.319 run (local TLS mock).",
+        "HTTP/1.1 reassembly only; HTTP/2 and HTTP/3 are not parsed.",
+        "Tool names are a proposal vocabulary, not proof of dispatch or execution.",
+        "Session JSONL and hooks are out-of-band self-report; they never override OS facts and are not authorization evidence.",
+        "Concurrent tasks in one PID and shared tool workers remain unattributable from this profile alone."
+      ],
+      "sources": [
+        "https://code.claude.com/docs/en/overview",
+        "https://github.com/anthropics/claude-code"
+      ]
+    },
+    {
+      "id": "openclaw",
+      "display_name": "OpenClaw",
+      "vendor": "OpenClaw",
+      "runtime": "node",
+      "capture": {
+        "tls": "openssl_uprobe",
+        "stdio_mcp": "candidate",
+        "plain_http": "candidate",
+        "out_of_band": "documented"
+      },
+      "protocols": [
+        "anthropic",
+        "openai_chat",
+        "openai_responses",
+        "mcp"
+      ],
+      "tool_dialect": "openclaw",
+      "tools": [],
+      "match": [
+        {
+          "kind": "exe_basename",
+          "value": "openclaw"
+        },
+        {
+          "kind": "comm",
+          "value": "openclaw"
+        },
+        {
+          "kind": "argv_contains",
+          "value": "openclaw.mjs"
+        }
+      ],
+      "evidence": "documented",
+      "limits": [
+        "The current install is an ESM Node entry (openclaw.mjs); TLS capture depends on Node's exported OpenSSL symbols and HTTP/1.1 reassembly.",
+        "Gateway workers are child processes; an ancestry match is a hint, not an authenticated logical agent.",
+        "Out-of-band trajectory rows are agent self-report and stay separate from wire and OS evidence.",
+        "Provider protocols vary with the replaceable harness plugin; protocol shape is not a provider or product identity.",
+        "stdio MCP capture uses read/write on fd 0-2 only; libuv writev/readv batching can be missed.",
+        "Process ancestry needs the process probe to emit this runtime's comm; Node/Bun installs require adding the runtime comm to the probe filter (for example -c node,openclaw or MTAGENTLENS_AGENT_COMMS)."
+      ],
+      "sources": [
+        "https://docs.openclaw.ai/",
+        "https://github.com/openclaw/openclaw"
+      ]
+    },
+    {
+      "id": "codex_cli",
+      "display_name": "Codex CLI",
+      "vendor": "OpenAI",
+      "runtime": "rust",
+      "capture": {
+        "tls": "blind_rustls",
+        "stdio_mcp": "candidate",
+        "plain_http": "unknown",
+        "out_of_band": "documented"
+      },
+      "protocols": [
+        "openai_responses",
+        "mcp"
+      ],
+      "tool_dialect": "codex",
+      "tools": [
+        "apply_patch",
+        "view_image",
+        "update_plan",
+        "mcp__<server>__<tool>"
+      ],
+      "match": [
+        {
+          "kind": "exe_basename",
+          "value": "codex"
+        },
+        {
+          "kind": "argv_contains",
+          "value": "codex.js"
+        }
+      ],
+      "evidence": "documented",
+      "limits": [
+        "The native Linux build is a stripped static-pie musl binary using rustls; there are no OpenSSL symbols, so TLS uprobes do not apply.",
+        "stdio MCP children are observable only when their pipes are captured; this repository currently hooks read/write on fd 0-2, not readv/writev.",
+        "Tool names from the binary are a vocabulary, not execution evidence.",
+        "stdio MCP capture uses read/write on fd 0-2 only; libuv writev/readv batching can be missed."
+      ],
+      "sources": [
+        "https://github.com/openai/codex"
+      ]
+    },
+    {
+      "id": "gemini_cli",
+      "display_name": "Gemini CLI",
+      "vendor": "Google",
+      "runtime": "node",
+      "capture": {
+        "tls": "openssl_uprobe",
+        "stdio_mcp": "candidate",
+        "plain_http": "candidate",
+        "out_of_band": "documented"
+      },
+      "protocols": [
+        "gemini",
+        "mcp"
+      ],
+      "tool_dialect": "gemini_cli",
+      "tools": [
+        "run_shell_command",
+        "read_file",
+        "write_file",
+        "replace",
+        "glob",
+        "search_file_content",
+        "list_directory",
+        "web_fetch",
+        "google_web_search",
+        "write_todos",
+        "invoke_agent"
+      ],
+      "match": [
+        {
+          "kind": "exe_basename",
+          "value": "gemini"
+        },
+        {
+          "kind": "argv_contains",
+          "value": "gemini.js"
+        },
+        {
+          "kind": "argv_contains",
+          "value": "gemini-cli"
+        }
+      ],
+      "evidence": "documented",
+      "limits": [
+        "TLS capture is conditional on the Node build's exported OpenSSL symbols and on HTTP/1.1; HTTP/2 is not reassembled.",
+        "Vertex AI and Generative Language endpoints share wire shapes but their origin is not authenticated.",
+        "Tool display names and registry names differ; neither proves dispatch.",
+        "stdio MCP capture uses read/write on fd 0-2 only; libuv writev/readv batching can be missed.",
+        "Process ancestry needs the process probe to emit this runtime's comm; Node/Bun installs require adding the runtime comm to the probe filter (for example -c node,openclaw or MTAGENTLENS_AGENT_COMMS)."
+      ],
+      "sources": [
+        "https://github.com/google-gemini/gemini-cli"
+      ]
+    },
+    {
+      "id": "qwen_code",
+      "display_name": "Qwen Code",
+      "vendor": "Alibaba",
+      "runtime": "node",
+      "capture": {
+        "tls": "openssl_uprobe",
+        "stdio_mcp": "candidate",
+        "plain_http": "candidate",
+        "out_of_band": "unknown"
+      },
+      "protocols": [
+        "openai_chat",
+        "mcp"
+      ],
+      "tool_dialect": "qwen_code",
+      "tools": [
+        "write_file",
+        "read_file",
+        "run_shell_command",
+        "todo_write",
+        "agent",
+        "web_fetch",
+        "list_agents",
+        "search_file_content",
+        "task"
+      ],
+      "match": [
+        {
+          "kind": "exe_basename",
+          "value": "qwen"
+        },
+        {
+          "kind": "argv_contains",
+          "value": "qwen-code"
+        },
+        {
+          "kind": "argv_contains",
+          "value": "qwen.js"
+        }
+      ],
+      "evidence": "documented",
+      "limits": [
+        "Fork of Gemini CLI; protocol coverage follows the fork only where it keeps the upstream wire shapes.",
+        "Provider endpoints and authentication were not verified; wire shape is not origin identity.",
+        "The product was not installed or run during catalog creation.",
+        "stdio MCP capture uses read/write on fd 0-2 only; libuv writev/readv batching can be missed.",
+        "Process ancestry needs the process probe to emit this runtime's comm; Node/Bun installs require adding the runtime comm to the probe filter (for example -c node,openclaw or MTAGENTLENS_AGENT_COMMS)."
+      ],
+      "sources": [
+        "https://github.com/QwenLM/qwen-code"
+      ]
+    },
+    {
+      "id": "cursor",
+      "display_name": "Cursor",
+      "vendor": "Anysphere",
+      "runtime": "unknown",
+      "capture": {
+        "tls": "unknown",
+        "stdio_mcp": "unknown",
+        "plain_http": "unknown",
+        "out_of_band": "unknown"
+      },
+      "protocols": [],
+      "tool_dialect": "cursor",
+      "tools": [],
+      "match": [
+        {
+          "kind": "exe_basename",
+          "value": "cursor"
+        },
+        {
+          "kind": "comm",
+          "value": "cursor"
+        }
+      ],
+      "evidence": "unknown",
+      "limits": [
+        "Closed-source editor; runtime and TLS linkage are not established by first-hand evidence.",
+        "MCP support is documented, but no stdio capture path was verified.",
+        "No protocol family is claimed without evidence."
+      ],
+      "sources": [
+        "https://docs.cursor.com/en/welcome"
+      ]
+    },
+    {
+      "id": "windsurf",
+      "display_name": "Windsurf",
+      "vendor": "Codeium",
+      "runtime": "unknown",
+      "capture": {
+        "tls": "unknown",
+        "stdio_mcp": "unknown",
+        "plain_http": "unknown",
+        "out_of_band": "unknown"
+      },
+      "protocols": [],
+      "tool_dialect": "windsurf",
+      "tools": [],
+      "match": [
+        {
+          "kind": "exe_basename",
+          "value": "windsurf"
+        },
+        {
+          "kind": "comm",
+          "value": "windsurf"
+        }
+      ],
+      "evidence": "unknown",
+      "limits": [
+        "Closed-source editor; runtime and TLS linkage are not established by first-hand evidence.",
+        "MCP support is documented; capture is unverified.",
+        "No protocol family is claimed without evidence."
+      ],
+      "sources": [
+        "https://docs.windsurf.com/windsurf/getting-started"
+      ]
+    },
+    {
+      "id": "cline",
+      "display_name": "Cline",
+      "vendor": "Cline",
+      "runtime": "vscode_extension",
+      "capture": {
+        "tls": "unknown",
+        "stdio_mcp": "candidate",
+        "plain_http": "unknown",
+        "out_of_band": "unknown"
+      },
+      "protocols": [
+        "anthropic",
+        "openai_chat",
+        "gemini"
+      ],
+      "tool_dialect": "cline",
+      "tools": [
+        "execute_command",
+        "read_file",
+        "write_to_file",
+        "replace_in_file",
+        "search_files",
+        "list_files",
+        "browser_action",
+        "use_mcp_tool",
+        "access_mcp_resource",
+        "ask_followup_question",
+        "attempt_completion",
+        "new_task"
+      ],
+      "match": [],
+      "evidence": "documented",
+      "limits": [
+        "Runs inside the VS Code extension host; there is no product-owned process to match, so OS-process resolution cannot name this agent.",
+        "TLS and MCP capture depend on the extension host runtime and were not verified.",
+        "Tool names are documented vocabulary, not execution evidence.",
+        "stdio MCP capture uses read/write on fd 0-2 only; libuv writev/readv batching can be missed."
+      ],
+      "sources": [
+        "https://docs.cline.bot/features/tools-reference",
+        "https://github.com/cline/cline"
+      ]
+    },
+    {
+      "id": "roo_code",
+      "display_name": "Roo Code",
+      "vendor": "Roo Code",
+      "runtime": "vscode_extension",
+      "capture": {
+        "tls": "unknown",
+        "stdio_mcp": "candidate",
+        "plain_http": "unknown",
+        "out_of_band": "unknown"
+      },
+      "protocols": [
+        "anthropic",
+        "openai_chat",
+        "gemini"
+      ],
+      "tool_dialect": "roo_code",
+      "tools": [
+        "execute_command",
+        "read_file",
+        "write_to_file",
+        "apply_diff",
+        "apply_patch",
+        "search_files",
+        "codebase_search",
+        "use_mcp_tool",
+        "access_mcp_resource",
+        "update_todo_list",
+        "new_task"
+      ],
+      "match": [],
+      "evidence": "documented",
+      "limits": [
+        "Cline-derived VS Code extension; no standalone product process exists for ancestry resolution.",
+        "Capture path depends on the extension host and was not verified.",
+        "Tool names are documented vocabulary, not execution evidence.",
+        "stdio MCP capture uses read/write on fd 0-2 only; libuv writev/readv batching can be missed."
+      ],
+      "sources": [
+        "https://roocodeinc.github.io/Roo-Code/advanced-usage/available-tools/tool-use-overview/"
+      ]
+    },
+    {
+      "id": "continue",
+      "display_name": "Continue",
+      "vendor": "Continue",
+      "runtime": "vscode_extension",
+      "capture": {
+        "tls": "unknown",
+        "stdio_mcp": "candidate",
+        "plain_http": "unknown",
+        "out_of_band": "unknown"
+      },
+      "protocols": [
+        "anthropic",
+        "openai_chat",
+        "gemini"
+      ],
+      "tool_dialect": "continue",
+      "tools": [
+        "read_file",
+        "create_new_file",
+        "edit_existing_file",
+        "run_terminal_command",
+        "search_web",
+        "fetch_url_content",
+        "glob_search",
+        "grep_search",
+        "ls",
+        "view_repo_map",
+        "view_diff",
+        "multi_edit"
+      ],
+      "match": [],
+      "evidence": "documented",
+      "limits": [
+        "VS Code/JetBrains extension plus a CLI; the extension has no product-owned process for OS attribution.",
+        "TLS and MCP capture were not verified; do not infer them from protocol regressions.",
+        "Tool names are documented vocabulary, not execution evidence.",
+        "stdio MCP capture uses read/write on fd 0-2 only; libuv writev/readv batching can be missed."
+      ],
+      "sources": [
+        "https://docs.continue.dev/",
+        "https://github.com/continuedev/continue/tree/main/core/tools/definitions"
+      ]
+    },
+    {
+      "id": "aider",
+      "display_name": "Aider",
+      "vendor": "Aider",
+      "runtime": "python",
+      "capture": {
+        "tls": "openssl_uprobe",
+        "stdio_mcp": "unknown",
+        "plain_http": "candidate",
+        "out_of_band": "documented"
+      },
+      "protocols": [
+        "openai_chat",
+        "anthropic"
+      ],
+      "tool_dialect": "aider",
+      "tools": [
+        "diff",
+        "editblock",
+        "whole",
+        "udiff"
+      ],
+      "match": [
+        {
+          "kind": "exe_basename",
+          "value": "aider"
+        },
+        {
+          "kind": "argv_contains",
+          "value": "aider"
+        }
+      ],
+      "evidence": "documented",
+      "limits": [
+        "Aider edits files through Python I/O and shells out for commands; those are separate processes.",
+        "It has no native tool-call protocol; chat responses are the only wire observation.",
+        "Its edit block formats are not tool_use and must not be mapped to tool proposals."
+      ],
+      "sources": [
+        "https://aider.chat/docs/"
+      ]
+    },
+    {
+      "id": "openhands",
+      "display_name": "OpenHands",
+      "vendor": "All Hands AI",
+      "runtime": "python",
+      "capture": {
+        "tls": "openssl_uprobe",
+        "stdio_mcp": "candidate",
+        "plain_http": "candidate",
+        "out_of_band": "unknown"
+      },
+      "protocols": [
+        "anthropic",
+        "openai_chat",
+        "gemini"
+      ],
+      "tool_dialect": "openhands",
+      "tools": [
+        "execute_bash",
+        "execute_ipython_cell",
+        "execute_code",
+        "str_replace_editor",
+        "browser",
+        "think",
+        "finish",
+        "task_tracker"
+      ],
+      "match": [
+        {
+          "kind": "exe_basename",
+          "value": "openhands"
+        },
+        {
+          "kind": "argv_contains",
+          "value": "openhands"
+        }
+      ],
+      "evidence": "documented",
+      "limits": [
+        "Docker sandboxes move execution out of the monitored PID namespace; host capture sees the controller, not container effects.",
+        "Tool names are documented vocabulary, not execution evidence.",
+        "stdio MCP capture uses read/write on fd 0-2 only; libuv writev/readv batching can be missed."
+      ],
+      "sources": [
+        "https://docs.all-hands.dev/",
+        "https://github.com/All-Hands-AI/OpenHands"
+      ]
+    },
+    {
+      "id": "goose",
+      "display_name": "Goose",
+      "vendor": "Block",
+      "runtime": "rust",
+      "capture": {
+        "tls": "unknown",
+        "stdio_mcp": "candidate",
+        "plain_http": "unknown",
+        "out_of_band": "unknown"
+      },
+      "protocols": [
+        "anthropic",
+        "openai_chat",
+        "mcp"
+      ],
+      "tool_dialect": "goose",
+      "tools": [
+        "shell",
+        "write",
+        "edit",
+        "read_file"
+      ],
+      "match": [
+        {
+          "kind": "exe_basename",
+          "value": "goose"
+        },
+        {
+          "kind": "comm",
+          "value": "goose"
+        }
+      ],
+      "evidence": "documented",
+      "limits": [
+        "Rust TLS backend (rustls or native-tls) was not established; TLS capture is not claimed.",
+        "MCP extensions are child processes and require stdio capture to be observed.",
+        "Tool names are documented vocabulary, not execution evidence.",
+        "stdio MCP capture uses read/write on fd 0-2 only; libuv writev/readv batching can be missed."
+      ],
+      "sources": [
+        "https://block.github.io/goose/docs/getting-started/installation"
+      ]
+    },
+    {
+      "id": "opencode",
+      "display_name": "OpenCode",
+      "vendor": "SST",
+      "runtime": "bun",
+      "capture": {
+        "tls": "blind_boring_ssl",
+        "stdio_mcp": "candidate",
+        "plain_http": "unknown",
+        "out_of_band": "documented"
+      },
+      "protocols": [
+        "anthropic",
+        "openai_chat",
+        "openai_responses",
+        "gemini",
+        "mcp"
+      ],
+      "tool_dialect": "opencode",
+      "tools": [
+        "read",
+        "glob",
+        "grep",
+        "edit",
+        "write",
+        "patch",
+        "shell",
+        "webfetch",
+        "websearch",
+        "task",
+        "todowrite"
+      ],
+      "match": [
+        {
+          "kind": "exe_basename",
+          "value": "opencode"
+        },
+        {
+          "kind": "argv_contains",
+          "value": "opencode-cli"
+        }
+      ],
+      "evidence": "documented",
+      "limits": [
+        "The local desktop bundle is a Bun-compiled ELF with no exported SSL_* symbols; TLS plaintext is not visible.",
+        "Protocol shape does not authenticate the provider; plugins can change endpoints.",
+        "Tool names are documented vocabulary, not execution evidence.",
+        "stdio MCP capture uses read/write on fd 0-2 only; libuv writev/readv batching can be missed.",
+        "Process ancestry needs the process probe to emit this runtime's comm; Node/Bun installs require adding the runtime comm to the probe filter (for example -c node,openclaw or MTAGENTLENS_AGENT_COMMS)."
+      ],
+      "sources": [
+        "https://opencode.ai/docs/tools/"
+      ]
+    },
+    {
+      "id": "github_copilot_cli",
+      "display_name": "GitHub Copilot CLI",
+      "vendor": "GitHub",
+      "runtime": "unknown",
+      "capture": {
+        "tls": "unknown",
+        "stdio_mcp": "unknown",
+        "plain_http": "unknown",
+        "out_of_band": "unknown"
+      },
+      "protocols": [],
+      "tool_dialect": "github_copilot_cli",
+      "tools": [],
+      "match": [],
+      "evidence": "unknown",
+      "limits": [
+        "The product was not installed during catalog creation; /usr/bin/copilot was only a VS Code shim.",
+        "Runtime, TLS linkage, protocol family and tool names are unknown; nothing is claimed.",
+        "A future install is matched only after an explicit executable rule is reviewed."
+      ],
+      "sources": [
+        "https://docs.github.com/en/copilot/how-tos/copilot-cli"
+      ]
+    }
+  ]
+}

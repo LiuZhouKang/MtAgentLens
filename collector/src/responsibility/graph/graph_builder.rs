@@ -1385,6 +1385,27 @@ impl GraphBuilder {
         evidence: &CorrelationResult,
         graph_snapshot: GraphSnapshot,
     ) -> FrozenGraph {
+        let refinements = self.apply_finalize(identity, evidence);
+        FrozenGraph::new(graph_snapshot, refinements, None)
+    }
+
+    /// Phase-2 refinement seam for callers that persist the graph snapshot
+    /// themselves and do not need a second frozen copy of every node/edge.
+    /// This is what the live runtime uses; `FrozenGraph::new` clones the whole
+    /// graph and doubled peak RSS during 1M finalization.
+    pub fn finalize_refinements(
+        &mut self,
+        identity: &AuthoritativeResolution,
+        evidence: &CorrelationResult,
+    ) -> Vec<GraphRefinement> {
+        self.apply_finalize(identity, evidence)
+    }
+
+    fn apply_finalize(
+        &mut self,
+        identity: &AuthoritativeResolution,
+        evidence: &CorrelationResult,
+    ) -> Vec<GraphRefinement> {
         let mut refinements: Vec<GraphRefinement> = Vec::new();
 
         for id_refinement in &identity.refinements {
@@ -1463,7 +1484,7 @@ impl GraphBuilder {
 
         self.subagent_boundaries = identity.subagent_boundaries.clone();
 
-        FrozenGraph::new(graph_snapshot, refinements, None)
+        refinements
     }
 
     // ── Accessors ─────────────────────────────────────────────────────
@@ -3245,8 +3266,15 @@ mod tests {
             refinements: Vec::new(),
         };
 
+        let direct_refinements = builder.finalize_refinements(&auth_resolution, &corr_result);
+        assert!(
+            direct_refinements.is_empty(),
+            "no identity/evidence refinement was supplied"
+        );
+
         let frozen = builder.finalize(&auth_resolution, &corr_result, snapshot);
         assert!(frozen.node_count() > 0);
+        assert_eq!(frozen.refinements.len(), direct_refinements.len());
     }
 
     #[test]

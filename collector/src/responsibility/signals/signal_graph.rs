@@ -8,12 +8,12 @@ use crate::responsibility::types::{
     MessageId, NativeToolCallObservation, NativeToolCallRef, ProcessId, ResponsibilityError,
     TlsSessionId,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use super::signal_snapshot::{
     MessageConversationBinding, OrphanMessage, OrphanTls, ProcessExecInfo, ProcessMetadata,
-    SignalSnapshot, TlsCollision,
+    SignalMetrics, SignalSnapshot, TlsCollision,
 };
 
 // ─── Capacity constants ───────────────────────────────────────────────
@@ -38,74 +38,115 @@ pub const ORPHAN_TTL_NS: u64 = 30_000_000_000;
 ///
 /// The graph is mutable during collection; consumers read through
 /// `snapshot()` which returns an `Arc<SignalSnapshot>`.
+/// Live signal graph collecting eBPF events.
+///
+/// Snapshot-visible state lives in one `Arc<SignalSnapshot>`: `snapshot()` is
+/// an Arc clone (O(1)) and mutations use `Arc::make_mut`, which only copies
+/// the state when an older snapshot is still alive. Runtime call sites take a
+/// snapshot, use it and drop it inside the same event, so the normal path does
+/// no whole-graph clone at all.
+///
+/// Live-only buffers (lineage memory, orphans, collisions, counters) stay
+/// outside the Arc; they are not part of the immutable snapshot contract.
+/// Canonical order of conversation bindings. The old `snapshot()` sorted rows
+/// on every call; maintaining that order at insert time makes the snapshot an
+/// Arc clone without changing the frozen contract.
+fn binding_cmp(
+    left: &MessageConversationBinding,
+    right: &MessageConversationBinding,
+) -> std::cmp::Ordering {
+    (left.process_id.pid, left.process_id.start_time_ns)
+        .cmp(&(right.process_id.pid, right.process_id.start_time_ns))
+        .then_with(|| left.message_id.as_str().cmp(right.message_id.as_str()))
+        .then_with(|| left.conversation_id.cmp(&right.conversation_id))
+}
+
+fn insert_binding_sorted(state: &mut SignalSnapshot, row: MessageConversationBinding) {
+    let position = state
+        .message_conversation_bindings
+        .binary_search_by(|probe| binding_cmp(probe, &row));
+    match position {
+        Ok(_) => {} // exact row already captured (Eq == same canonical row)
+        Err(position) => state.message_conversation_bindings.insert(position, row),
+    }
+}
+
+fn insert_native_observation_sorted(
+    state: &mut SignalSnapshot,
+    observation: NativeToolCallObservation,
+) {
+    // The canonical comparator intentionally ignores `message_id`, so equal
+    // ranges may contain distinct captured rows; dedupe on full equality and
+    // keep the comparator order stable for the snapshot contract.
+    match state
+        .native_tool_call_observations
+        .binary_search_by(|probe| probe.cmp_canonical(&observation))
+    {
+        Ok(mut index) => {
+            while index > 0
+                && state.native_tool_call_observations[index - 1].cmp_canonical(&observation)
+                    == std::cmp::Ordering::Equal
+            {
+                index -= 1;
+            }
+            let mut cursor = index;
+            while cursor < state.native_tool_call_observations.len()
+                && state.native_tool_call_observations[cursor].cmp_canonical(&observation)
+                    == std::cmp::Ordering::Equal
+            {
+                if state.native_tool_call_observations[cursor] == observation {
+                    return;
+                }
+                cursor += 1;
+            }
+            state
+                .native_tool_call_observations
+                .insert(cursor, observation);
+        }
+        Err(position) => state
+            .native_tool_call_observations
+            .insert(position, observation),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SignalGraph {
-    // ── Process tree ────────────────────────────────────────────────
-    /// All known processes by composite key.
-    processes: HashMap<ProcessId, ProcessMetadata>,
-    /// Child → parent edges.
-    parent_map: HashMap<ProcessId, ProcessId>,
+    /// Snapshot-visible state. Kept consistent after every mutation so
+    /// `snapshot()` never has to sort, merge or copy.
+    state: Arc<SignalSnapshot>,
+    /// Live parent edges (the observed ones). `state.parent_map` additionally
+    /// carries lineage memory for exited processes, exactly like the old
+    /// snapshot merge did; this map is the live-only half used to decide
+    /// whether a lineage entry may be forgotten.
+    live_parents: HashMap<ProcessId, ProcessId>,
+    /// Live-only dedupe index for `state.process_to_tls_sessions`.
+    ///
+    /// The snapshot keeps the ordered `Vec` (readers need an order-stable
+    /// slice), but membership must not be an O(sessions) scan: a long run
+    /// re-observes its TLS sessions on every captured message, and a scan per
+    /// event made routing quadratic.
+    live_tls_owners: std::collections::HashSet<(ProcessId, TlsSessionId)>,
     /// Append-only child → parent memory.
     ///
-    /// `parent_map` drops an entry when the process exits (memory hygiene), but
-    /// phase-2 batch correlation replays the whole run *after* every short-lived
-    /// build hook has exited. Without a memory the ancestor chain of an exited
-    /// `make → sh → python` hook is unknowable, which made network egress
-    /// attribution flaky (0 ↔ present across identical runs). Bounded FIFO:
-    /// oldest ancestry is forgotten before live processes are.
+    /// `live_parents` drops an entry when the process exits (memory hygiene),
+    /// but phase-2 batch correlation replays the whole run *after* every
+    /// short-lived build hook has exited. Without a memory the ancestor chain
+    /// of an exited `make → sh → python` hook is unknowable, which made network
+    /// egress attribution flaky (0 ↔ present across identical runs). Bounded
+    /// FIFO: oldest ancestry is forgotten before live processes are.
     lineage_memory: HashMap<ProcessId, ProcessId>,
     lineage_order: std::collections::VecDeque<ProcessId>,
-    /// Parent → children reverse index.
-    child_map: HashMap<ProcessId, Vec<ProcessId>>,
-
-    // ── TLS path: two-hop bindings ─────────────────────────────────
-    /// TLS session → owning process (last writer wins for shared sessions).
-    tls_to_process: HashMap<TlsSessionId, ProcessId>,
-    /// Append-only TLS session → every process observed on that session.
-    ///
-    /// `tls_to_process` keeps only the last writer. When a parent and a
-    /// child (or two worker processes) share one socket, the earlier process
-    /// vanished from the reverse index and the S2 merge — the strongest
-    /// identity signal — could not join them. This map never forgets a
-    /// participant.
-    tls_participants: HashMap<TlsSessionId, Vec<ProcessId>>,
-    /// TLS session → messages carried on that session.
-    tls_to_messages: HashMap<TlsSessionId, Vec<MessageId>>,
-
-    // ── Direct path (TLS unavailable) ──────────────────────────────
-    /// Process → messages observed directly (e.g. stdio capture).
-    direct_process_messages: HashMap<ProcessId, Vec<MessageId>>,
-    /// Request-declared message → conversation anchors, captured with the
-    /// observed process that produced the message.
-    message_conversation_bindings: Vec<MessageConversationBinding>,
-    /// Structured native references observed before intent deduplication.
-    /// Exact rows deduplicate; the frozen snapshot sorts them canonically.
-    native_tool_call_observations: HashSet<NativeToolCallObservation>,
-
-    // ── Conversation path ─────────────────────────────────────────
-    /// Conversation/session id (from the LLM request metadata) → processes
-    /// that carried it. This is the third identity signal: processes sharing
-    /// a conversation are the same logical agent even when they do not share
-    /// a process ancestor or a TLS session.
-    conversation_to_processes: HashMap<String, Vec<ProcessId>>,
-    /// Process → conversation ids it carried.
-    process_to_conversations: HashMap<ProcessId, Vec<String>>,
-
-    // ── Thread tracking ────────────────────────────────────────────
-    /// Thread ID (tid) → owning process.
-    thread_to_process: HashMap<u32, ProcessId>,
-
-    // ── Orphan buffers ─────────────────────────────────────────────
     /// Messages that arrived before their TLS session was bound to a process.
     orphan_messages: Vec<OrphanMessage>,
     /// TLS sessions that arrived before their process exec event.
     orphan_tls: Vec<OrphanTls>,
-
-    // ── Diagnostics ────────────────────────────────────────────────
     /// TLS sessions that were claimed by more than one process.
     tls_collisions: Vec<TlsCollision>,
+    /// Messages recorded through either path (sum of both maps, matching the
+    /// pre-M2b `SignalMetrics::message_count` definition).
+    message_count: usize,
     /// Cumulative count of eBPF ring-buffer lost events.
-    pub lost_event_count: u64,
+    lost_event_count: u64,
 }
 
 impl SignalGraph {
@@ -113,30 +154,73 @@ impl SignalGraph {
 
     pub fn new() -> Self {
         Self {
-            processes: HashMap::new(),
-            parent_map: HashMap::new(),
+            state: Arc::new(SignalSnapshot {
+                processes: BTreeMap::new(),
+                parent_map: HashMap::new(),
+                child_map: HashMap::new(),
+                tls_to_process: HashMap::new(),
+                tls_participants: HashMap::new(),
+                process_to_tls_sessions: HashMap::new(),
+                tls_to_messages: HashMap::new(),
+                conversation_to_processes: HashMap::new(),
+                process_to_conversations: HashMap::new(),
+                direct_process_messages: HashMap::new(),
+                message_conversation_bindings: Vec::new(),
+                native_tool_call_observations: Vec::new(),
+                thread_to_process: HashMap::new(),
+                metrics: SignalMetrics {
+                    process_count: 0,
+                    tls_session_count: 0,
+                    message_count: 0,
+                    orphan_count: 0,
+                    lost_event_count: 0,
+                },
+            }),
+            live_parents: HashMap::new(),
+            live_tls_owners: std::collections::HashSet::new(),
             lineage_memory: HashMap::new(),
             lineage_order: std::collections::VecDeque::new(),
-            child_map: HashMap::new(),
-            tls_to_process: HashMap::new(),
-            tls_participants: HashMap::new(),
-            tls_to_messages: HashMap::new(),
-            conversation_to_processes: HashMap::new(),
-            process_to_conversations: HashMap::new(),
-            direct_process_messages: HashMap::new(),
-            message_conversation_bindings: Vec::new(),
-            native_tool_call_observations: HashSet::new(),
-            thread_to_process: HashMap::new(),
             orphan_messages: Vec::new(),
             orphan_tls: Vec::new(),
             tls_collisions: Vec::new(),
+            message_count: 0,
             lost_event_count: 0,
+        }
+    }
+
+    #[inline]
+    fn state_mut(&mut self) -> &mut SignalSnapshot {
+        Arc::make_mut(&mut self.state)
+    }
+
+    /// Refresh the snapshot metrics from O(1) counters. Process/TLS counts are
+    /// map lengths; message/orphan counts are maintained incrementally.
+    fn refresh_metrics(&mut self) {
+        let metrics = SignalMetrics {
+            process_count: self.state.processes.len(),
+            tls_session_count: self.state.tls_to_process.len(),
+            message_count: self.message_count,
+            orphan_count: self.orphan_messages.len() + self.orphan_tls.len(),
+            lost_event_count: self.lost_event_count,
+        };
+        self.state_mut().metrics = metrics;
+    }
+
+    /// Remove a live parent edge, restoring the bounded lineage memory in the
+    /// snapshot-visible map (old snapshot semantics: memory fills exited gaps).
+    fn drop_live_parent_edge(&mut self, child: ProcessId) {
+        let memory_parent = self.lineage_memory.get(&child).copied();
+        self.live_parents.remove(&child);
+        let state = self.state_mut();
+        state.parent_map.remove(&child);
+        if let Some(parent) = memory_parent {
+            state.parent_map.insert(child, parent);
         }
     }
 
     // ── Observe events ─────────────────────────────────────────────
 
-    /// Record a process EXEC event.
+    /// Record a process snapshot (initial process table scan).
     ///
     /// Establishes parent→child relationship, creates metadata entries,
     /// and resolves any orphan TLS sessions waiting for this process.
@@ -171,91 +255,101 @@ impl SignalGraph {
         ts: u64,
     ) {
         // Capacity guard: evict expired before adding
-        if self.processes.len() >= MAX_PROCESSES {
+        if self.state.processes.len() >= MAX_PROCESSES {
             self.evict_expired(ts);
-            if self.processes.len() >= MAX_PROCESSES {
+            if self.state.processes.len() >= MAX_PROCESSES {
                 // Find the oldest dead process with no children and remove it
                 self.drop_one_process();
             }
         }
 
-        // Upsert child metadata.
-        // Both closures below are FnOnce, so each needs its own copy.
-        let info_update = info.clone();
-        let info_insert = info;
-        self.processes
-            .entry(child)
-            .and_modify(move |m| {
-                m.comm = info_update.comm.clone();
-                m.first_seen_ns = m.first_seen_ns.min(ts);
-                m.last_seen_ns = m.last_seen_ns.max(ts);
-                m.is_alive = m.exit_time_ns.is_none();
-                if pgid.is_some() {
-                    m.pgid = pgid;
-                }
-                // Only overwrite identity signals we actually observed —
-                // an EXEC without a cmdline must not erase a known one.
-                if info_update.cmdline.is_some() {
-                    m.cmdline = info_update.cmdline.clone();
-                }
-                if info_update.exe_path.is_some() {
-                    m.exe_path = info_update.exe_path.clone();
-                }
-                if info_update.cgroup_unit.is_some() {
-                    m.cgroup_unit = info_update.cgroup_unit.clone();
-                }
-            })
-            .or_insert_with(move || ProcessMetadata {
-                process_id: child,
-                comm: info_insert.comm,
-                pgid,
-                first_seen_ns: ts,
-                last_seen_ns: ts,
-                exit_time_ns: None,
-                exit_code: None,
-                is_alive: true,
-                cmdline: info_insert.cmdline,
-                exe_path: info_insert.exe_path,
-                cgroup_unit: info_insert.cgroup_unit,
-            });
-
-        // Upsert parent metadata (lazily discovered)
-        if parent.pid != 0 {
-            self.processes
-                .entry(parent)
-                .or_insert_with(|| ProcessMetadata {
-                    process_id: parent,
-                    comm: String::new(),
-                    pgid: None,
+        {
+            let state = self.state_mut();
+            // Upsert child metadata.
+            // Both closures below are FnOnce, so each needs its own copy.
+            let info_update = info.clone();
+            let info_insert = info;
+            state
+                .processes
+                .entry(child)
+                .and_modify(move |m| {
+                    m.comm = info_update.comm.clone();
+                    m.first_seen_ns = m.first_seen_ns.min(ts);
+                    m.last_seen_ns = m.last_seen_ns.max(ts);
+                    m.is_alive = m.exit_time_ns.is_none();
+                    if pgid.is_some() {
+                        m.pgid = pgid;
+                    }
+                    // Only overwrite identity signals we actually observed —
+                    // an EXEC without a cmdline must not erase a known one.
+                    if info_update.cmdline.is_some() {
+                        m.cmdline = info_update.cmdline.clone();
+                    }
+                    if info_update.exe_path.is_some() {
+                        m.exe_path = info_update.exe_path.clone();
+                    }
+                    if info_update.cgroup_unit.is_some() {
+                        m.cgroup_unit = info_update.cgroup_unit.clone();
+                    }
+                })
+                .or_insert_with(move || ProcessMetadata {
+                    process_id: child,
+                    comm: info_insert.comm,
+                    pgid,
                     first_seen_ns: ts,
                     last_seen_ns: ts,
                     exit_time_ns: None,
                     exit_code: None,
                     is_alive: true,
-                    cmdline: None,
-                    exe_path: None,
-                    cgroup_unit: None,
+                    cmdline: info_insert.cmdline,
+                    exe_path: info_insert.exe_path,
+                    cgroup_unit: info_insert.cgroup_unit,
                 });
+
+            // Upsert parent metadata (lazily discovered)
+            if parent.pid != 0 {
+                state
+                    .processes
+                    .entry(parent)
+                    .or_insert_with(|| ProcessMetadata {
+                        process_id: parent,
+                        comm: String::new(),
+                        pgid: None,
+                        first_seen_ns: ts,
+                        last_seen_ns: ts,
+                        exit_time_ns: None,
+                        exit_code: None,
+                        is_alive: true,
+                        cmdline: None,
+                        exe_path: None,
+                        cgroup_unit: None,
+                    });
+            }
         }
 
         // Parent-child link (skip PID 1 / init / PID 0)
         if parent.pid != 1 && parent.pid != 0 {
-            let existing_parent = self.parent_map.get(&child).copied();
+            let existing_parent = self.live_parents.get(&child).copied();
             if existing_parent != Some(parent) {
-                // Remove from old parent's child list
-                if let Some(old_parent) = existing_parent
-                    && let Some(siblings) = self.child_map.get_mut(&old_parent)
                 {
-                    siblings.retain(|c| *c != child);
+                    let state = self.state_mut();
+                    if let Some(old_parent) = existing_parent
+                        && let Some(siblings) = state.child_map.get_mut(&old_parent)
+                    {
+                        siblings.retain(|c| *c != child);
+                    }
+                    // Live edges win over lineage memory in the effective map.
+                    state.parent_map.insert(child, parent);
+                    state.child_map.entry(parent).or_default().push(child);
                 }
-                self.parent_map.insert(child, parent);
+                self.live_parents.insert(child, parent);
                 self.remember_lineage(child, parent);
-                self.child_map.entry(parent).or_default().push(child);
             }
         }
 
         // Resolve orphan TLS sessions that might match this process
         self.resolve_orphan_tls_for_process(child, ts);
+        self.refresh_metrics();
     }
 
     /// Remember an ancestry edge for phase-2 replay, bounded by
@@ -268,8 +362,8 @@ impl SignalGraph {
             let Some(oldest) = self.lineage_order.pop_front() else {
                 break;
             };
-            // Keep live edges: parent_map is authoritative while the child runs.
-            if !self.parent_map.contains_key(&oldest) {
+            // Keep live edges: the live map is authoritative while the child runs.
+            if !self.live_parents.contains_key(&oldest) {
                 self.lineage_memory.remove(&oldest);
             }
         }
@@ -277,7 +371,8 @@ impl SignalGraph {
 
     /// Record a process EXIT event.
     pub fn observe_exit(&mut self, process_id: ProcessId, exit_code: i32, ts: u64) {
-        if let Some(meta) = self.processes.get_mut(&process_id) {
+        let state = self.state_mut();
+        if let Some(meta) = state.processes.get_mut(&process_id) {
             meta.exit_time_ns = Some(ts);
             meta.exit_code = Some(exit_code);
             meta.is_alive = false;
@@ -295,14 +390,18 @@ impl SignalGraph {
         if conversation_id.is_empty() {
             return;
         }
-        let entry = self
+        let state = self.state_mut();
+        let entry = state
             .conversation_to_processes
             .entry(conversation_id.to_string())
             .or_default();
         if !entry.contains(&process_id) {
             entry.push(process_id);
         }
-        let per_process = self.process_to_conversations.entry(process_id).or_default();
+        let per_process = state
+            .process_to_conversations
+            .entry(process_id)
+            .or_default();
         if !per_process.iter().any(|id| id == conversation_id) {
             per_process.push(conversation_id.to_string());
         }
@@ -310,8 +409,8 @@ impl SignalGraph {
 
     /// Bind a TLS session to a process, diagnose collisions and resolve orphans.
     pub fn observe_tls(&mut self, process_id: ProcessId, tls_session: TlsSessionId, ts: u64) {
-        // Collision detection
-        if let Some(&existing) = self.tls_to_process.get(&tls_session)
+        // Collision detection (read-only before mutation).
+        if let Some(&existing) = self.state.tls_to_process.get(&tls_session)
             && existing != process_id
         {
             self.tls_collisions.push(TlsCollision {
@@ -322,13 +421,40 @@ impl SignalGraph {
             // Overwrite with new binding (latest wins)
         }
 
-        self.tls_to_process.insert(tls_session.clone(), process_id);
-        let participants = self
-            .tls_participants
-            .entry(tls_session.clone())
-            .or_default();
-        if !participants.contains(&process_id) {
-            participants.push(process_id);
+        // Membership is a live-only set so re-observing a session stays O(1);
+        // the ordered Vec inside the snapshot stays the read contract.
+        let previous_owner = self.state.tls_to_process.get(&tls_session).copied();
+        let rebind = previous_owner.is_some_and(|existing| existing != process_id);
+        if rebind && let Some(existing) = previous_owner {
+            self.live_tls_owners
+                .remove(&(existing, tls_session.clone()));
+        }
+        let fresh = self
+            .live_tls_owners
+            .insert((process_id, tls_session.clone()));
+        {
+            let state = self.state_mut();
+            if rebind
+                && let Some(existing) = previous_owner
+                && let Some(sessions) = state.process_to_tls_sessions.get_mut(&existing)
+            {
+                sessions.retain(|session| session != &tls_session);
+            }
+            state.tls_to_process.insert(tls_session.clone(), process_id);
+            if fresh {
+                state
+                    .process_to_tls_sessions
+                    .entry(process_id)
+                    .or_default()
+                    .push(tls_session.clone());
+            }
+            let participants = state
+                .tls_participants
+                .entry(tls_session.clone())
+                .or_default();
+            if !participants.contains(&process_id) {
+                participants.push(process_id);
+            }
         }
 
         // Resolve orphan messages waiting for this TLS session
@@ -336,13 +462,14 @@ impl SignalGraph {
 
         // Also register as orphan-TLS temporarily if process wasn't known
         // (resolved by future observe_exec)
-        if !self.processes.contains_key(&process_id) {
+        if !self.state.processes.contains_key(&process_id) {
             self.orphan_tls.push(OrphanTls {
-                tls_session: tls_session.clone(),
+                tls_session,
                 process_id,
                 ts_ns: ts,
             });
         }
+        self.refresh_metrics();
     }
 
     /// Record a message observed on a TLS session.
@@ -351,30 +478,42 @@ impl SignalGraph {
     /// added directly. Otherwise it is buffered as an orphan until the
     /// TLS binding arrives.
     pub fn observe_message_via_tls(&mut self, tls_session: TlsSessionId, msg_id: MessageId) {
-        // Always record in tls_to_messages
-        self.tls_to_messages
-            .entry(tls_session.clone())
-            .or_default()
-            .push(msg_id.clone());
-
-        // If TLS is already bound to a process, also record in direct map
-        // (for fast queries via messages_for_process)
-        if let Some(&process_id) = self.tls_to_process.get(&tls_session) {
-            self.direct_process_messages
-                .entry(process_id)
+        let bound_process = self.state.tls_to_process.get(&tls_session).copied();
+        let mut added = 1usize; // always recorded in tls_to_messages
+        {
+            let state = self.state_mut();
+            state
+                .tls_to_messages
+                .entry(tls_session)
                 .or_default()
                 .push(msg_id.clone());
+            // If TLS is already bound to a process, also record in direct map
+            // (for fast queries via messages_for_process).
+            if let Some(process_id) = bound_process {
+                state
+                    .direct_process_messages
+                    .entry(process_id)
+                    .or_default()
+                    .push(msg_id);
+                added += 1;
+            }
         }
-
-        // Even if bound, keep track of when it was observed for TTL purposes
+        self.message_count = self.message_count.saturating_add(added);
+        self.refresh_metrics();
     }
 
     /// Record a message directly bound to a process (no TLS path available).
     pub fn observe_message_direct(&mut self, process_id: ProcessId, msg_id: MessageId) {
-        self.direct_process_messages
-            .entry(process_id)
-            .or_default()
-            .push(msg_id);
+        {
+            let state = self.state_mut();
+            state
+                .direct_process_messages
+                .entry(process_id)
+                .or_default()
+                .push(msg_id);
+        }
+        self.message_count = self.message_count.saturating_add(1);
+        self.refresh_metrics();
     }
 
     /// Record one message captured for `process_id`, optionally naming the
@@ -390,16 +529,25 @@ impl SignalGraph {
         tls_session: Option<TlsSessionId>,
         msg_id: MessageId,
     ) {
-        if let Some(tls_session) = tls_session {
-            self.tls_to_messages
-                .entry(tls_session)
+        let mut added = 1usize; // direct process link is always kept
+        {
+            let state = self.state_mut();
+            if let Some(tls_session) = tls_session {
+                state
+                    .tls_to_messages
+                    .entry(tls_session)
+                    .or_default()
+                    .push(msg_id.clone());
+                added += 1;
+            }
+            state
+                .direct_process_messages
+                .entry(process_id)
                 .or_default()
-                .push(msg_id.clone());
+                .push(msg_id);
         }
-        self.direct_process_messages
-            .entry(process_id)
-            .or_default()
-            .push(msg_id);
+        self.message_count = self.message_count.saturating_add(added);
+        self.refresh_metrics();
     }
 
     /// Record the request-declared conversation/session id for one observed
@@ -423,9 +571,8 @@ impl SignalGraph {
             message_id,
             conversation_id: conversation_id.to_string(),
         };
-        if !self.message_conversation_bindings.contains(&row) {
-            self.message_conversation_bindings.push(row);
-        }
+        let state = self.state_mut();
+        insert_binding_sorted(state, row);
     }
 
     /// Record one structured native call reference for a message.
@@ -443,13 +590,36 @@ impl SignalGraph {
         if native_tool_call.id.trim().is_empty() {
             return;
         }
-        self.native_tool_call_observations
-            .insert(NativeToolCallObservation {
-                process_id,
-                message_id,
-                native_tool_call,
-                declared_conversation_id: declared_conversation_id.filter(|id| !id.is_empty()),
-            });
+        let observation = NativeToolCallObservation {
+            process_id,
+            message_id,
+            native_tool_call,
+            declared_conversation_id: declared_conversation_id.filter(|id| !id.is_empty()),
+        };
+        let state = self.state_mut();
+        insert_native_observation_sorted(state, observation);
+    }
+
+    /// Record a thread → process binding (normally supplied by the eBPF layer).
+    pub fn observe_thread(&mut self, tid: u32, process_id: ProcessId) {
+        let state = self.state_mut();
+        state.thread_to_process.insert(tid, process_id);
+    }
+
+    // ── Lost events ────────────────────────────────────────────────
+
+    /// Cumulative lost-event counter from the capture layer.
+    pub fn lost_event_count(&self) -> u64 {
+        self.lost_event_count
+    }
+
+    /// Set the cumulative lost-event counter (absolute value) and refresh the
+    /// snapshot metrics so a reader never sees a stale loss count.
+    pub fn record_lost_events(&mut self, total: u64) {
+        if self.lost_event_count != total {
+            self.lost_event_count = total;
+            self.refresh_metrics();
+        }
     }
 
     // ── Eviction ───────────────────────────────────────────────────
@@ -462,6 +632,7 @@ impl SignalGraph {
     pub fn evict_expired(&mut self, now_ns: u64) {
         // Collect dead processes eligible for eviction
         let dead: HashSet<ProcessId> = self
+            .state
             .processes
             .iter()
             .filter(|(_id, meta)| {
@@ -482,12 +653,17 @@ impl SignalGraph {
         let to_remove: HashSet<ProcessId> = dead
             .iter()
             .filter(|pid| {
-                self.child_map
+                self.state
+                    .child_map
                     .get(pid)
                     .map(|children| {
-                        !children
-                            .iter()
-                            .any(|c| self.processes.get(c).map(|m| m.is_alive).unwrap_or(false))
+                        !children.iter().any(|c| {
+                            self.state
+                                .processes
+                                .get(c)
+                                .map(|m| m.is_alive)
+                                .unwrap_or(false)
+                        })
                     })
                     .unwrap_or(true) // no children → safe to remove
             })
@@ -495,74 +671,53 @@ impl SignalGraph {
             .collect();
 
         // Remove dead processes and clean up their edges
+        let mut removed_messages = 0usize;
         for pid in &to_remove {
-            // Remove from parent's child list
-            for children in self.child_map.values_mut() {
-                children.retain(|c| c != pid);
+            {
+                let state = self.state_mut();
+                for children in state.child_map.values_mut() {
+                    children.retain(|c| c != pid);
+                }
+                state.child_map.retain(|_, children| !children.is_empty());
+                state.processes.remove(pid);
+                removed_messages += state
+                    .direct_process_messages
+                    .remove(pid)
+                    .map(|messages| messages.len())
+                    .unwrap_or(0);
             }
-            // Clean up empty child lists
-            self.child_map.retain(|_, children| !children.is_empty());
-            // Remove process
-            self.processes.remove(pid);
-            // Remove parent edge
-            self.parent_map.remove(pid);
-            // Remove direct messages
-            self.direct_process_messages.remove(pid);
+            self.drop_live_parent_edge(*pid);
         }
+        self.message_count = self.message_count.saturating_sub(removed_messages);
 
         // Evict expired orphans
         self.orphan_messages
             .retain(|o| now_ns.saturating_sub(o.ts_ns) < ORPHAN_TTL_NS);
         self.orphan_tls
             .retain(|o| now_ns.saturating_sub(o.ts_ns) < ORPHAN_TTL_NS);
+        self.refresh_metrics();
     }
 
     // ── Snapshot ───────────────────────────────────────────────────
 
     /// Produce an immutable snapshot of the current signal state.
     ///
-    /// Callers should invoke `evict_expired` before snapshotting for
-    /// clean data, though `snapshot` can be called at any time.
+    /// O(1): the snapshot-visible state is already exactly what a reader must
+    /// see (merged parent map, canonical row order, up-to-date metrics), so
+    /// this is an Arc clone. The next mutation copies the state only if this
+    /// snapshot is still alive (`Arc::make_mut`), which keeps old snapshots
+    /// isolated without a per-snapshot deep copy.
     pub fn snapshot(&self) -> Arc<SignalSnapshot> {
-        Arc::new(SignalSnapshot {
-            processes: self.processes.clone(),
-            parent_map: {
-                // Live edges win; the memory fills in processes that already
-                // exited (phase-2 replay).
-                let mut parents = self.lineage_memory.clone();
-                for (child, parent) in &self.parent_map {
-                    parents.insert(*child, *parent);
-                }
-                parents
-            },
-            child_map: self.child_map.clone(),
-            tls_to_process: self.tls_to_process.clone(),
-            tls_participants: self.tls_participants.clone(),
-            tls_to_messages: self.tls_to_messages.clone(),
-            conversation_to_processes: self.conversation_to_processes.clone(),
-            process_to_conversations: self.process_to_conversations.clone(),
-            direct_process_messages: self.direct_process_messages.clone(),
-            message_conversation_bindings: {
-                // Anchor rows have no map key, so freeze them in one canonical
-                // order; the PRE-resolver DTO must rebuild exactly this snapshot.
-                let mut rows = self.message_conversation_bindings.clone();
-                rows.sort_by(|left, right| {
-                    (left.process_id.pid, left.process_id.start_time_ns)
-                        .cmp(&(right.process_id.pid, right.process_id.start_time_ns))
-                        .then_with(|| left.message_id.as_str().cmp(right.message_id.as_str()))
-                        .then_with(|| left.conversation_id.cmp(&right.conversation_id))
-                });
-                rows
-            },
-            native_tool_call_observations: {
-                let mut rows: Vec<NativeToolCallObservation> =
-                    self.native_tool_call_observations.iter().cloned().collect();
-                rows.sort_by(NativeToolCallObservation::cmp_canonical);
-                rows
-            },
-            thread_to_process: self.thread_to_process.clone(),
-            metrics: self.compute_metrics(),
-        })
+        Arc::clone(&self.state)
+    }
+
+    /// Test-only identity of the COW allocation. If a caller holds a snapshot
+    /// across a mutation, `Arc::make_mut` must clone and this pointer changes;
+    /// routing tests use it to pin the "drop transient snapshot before mutate"
+    /// rule.
+    #[cfg(test)]
+    pub(crate) fn state_ptr(&self) -> usize {
+        Arc::as_ptr(&self.state) as usize
     }
 
     // ── Persistence ────────────────────────────────────────────────
@@ -608,12 +763,18 @@ impl SignalGraph {
 
         // Add resolved messages to the direct map for fast queries
         if !resolved.is_empty() {
-            let entry = self.direct_process_messages.entry(process_id).or_default();
-            for msg in resolved {
-                if !entry.contains(&msg) {
-                    entry.push(msg);
+            let mut added = 0usize;
+            {
+                let state = self.state_mut();
+                let entry = state.direct_process_messages.entry(process_id).or_default();
+                for msg in resolved {
+                    if !entry.contains(&msg) {
+                        entry.push(msg);
+                        added += 1;
+                    }
                 }
             }
+            self.message_count = self.message_count.saturating_add(added);
         }
     }
 
@@ -636,58 +797,60 @@ impl SignalGraph {
     fn drop_one_process(&mut self) {
         // Prefer dead, childless processes
         let candidate = self
+            .state
             .processes
             .iter()
             .filter(|(id, meta)| {
-                !meta.is_alive && self.child_map.get(id).map(|c| c.is_empty()).unwrap_or(true)
+                !meta.is_alive
+                    && self
+                        .state
+                        .child_map
+                        .get(id)
+                        .map(|c| c.is_empty())
+                        .unwrap_or(true)
             })
-            .min_by_key(|(_id, meta)| meta.last_seen_ns);
+            .min_by_key(|(_id, meta)| meta.last_seen_ns)
+            .map(|(pid, _)| *pid);
 
-        if let Some((pid, _)) = candidate {
-            let pid = *pid;
-            self.processes.remove(&pid);
-            self.parent_map.remove(&pid);
-            self.direct_process_messages.remove(&pid);
-            for children in self.child_map.values_mut() {
-                children.retain(|c| *c != pid);
-            }
-            self.child_map.retain(|_, c| !c.is_empty());
+        if let Some(pid) = candidate {
+            self.remove_process_locked(pid);
             return;
         }
 
         // Fallback: drop oldest dead process
         let candidate = self
+            .state
             .processes
             .iter()
             .filter(|(_, meta)| !meta.is_alive)
-            .min_by_key(|(_, meta)| meta.last_seen_ns);
+            .min_by_key(|(_, meta)| meta.last_seen_ns)
+            .map(|(pid, _)| *pid);
 
-        if let Some((pid, _)) = candidate {
-            let pid = *pid;
-            self.processes.remove(&pid);
-            self.parent_map.remove(&pid);
-            self.direct_process_messages.remove(&pid);
-            for children in self.child_map.values_mut() {
-                children.retain(|c| *c != pid);
-            }
-            self.child_map.retain(|_, c| !c.is_empty());
+        if let Some(pid) = candidate {
+            self.remove_process_locked(pid);
         }
     }
 
-    /// Compute SignalMetrics from current state.
-    fn compute_metrics(&self) -> super::signal_snapshot::SignalMetrics {
-        let tls_msg_count: usize = self.tls_to_messages.values().map(|v| v.len()).sum();
-        let direct_msg_count: usize = self.direct_process_messages.values().map(|v| v.len()).sum();
-        let message_count = tls_msg_count + direct_msg_count;
-        let orphan_count = self.orphan_messages.len() + self.orphan_tls.len();
-
-        super::signal_snapshot::SignalMetrics {
-            process_count: self.processes.len(),
-            tls_session_count: self.tls_to_process.len(),
-            message_count,
-            orphan_count,
-            lost_event_count: self.lost_event_count,
+    /// Remove one process and its edges/messages, preserving lineage memory in
+    /// the effective parent map (same result as the old snapshot merge).
+    fn remove_process_locked(&mut self, pid: ProcessId) {
+        let mut removed_messages = 0usize;
+        {
+            let state = self.state_mut();
+            state.processes.remove(&pid);
+            for children in state.child_map.values_mut() {
+                children.retain(|c| *c != pid);
+            }
+            state.child_map.retain(|_, c| !c.is_empty());
+            removed_messages += state
+                .direct_process_messages
+                .remove(&pid)
+                .map(|messages| messages.len())
+                .unwrap_or(0);
         }
+        self.message_count = self.message_count.saturating_sub(removed_messages);
+        self.drop_live_parent_edge(pid);
+        self.refresh_metrics();
     }
 }
 
@@ -1106,7 +1269,7 @@ mod tests {
         );
         g.observe_tls(pid(100, 1), tls("tls-1"), 2);
         g.observe_message_via_tls(tls("tls-1"), msg("m1"));
-        g.lost_event_count = 5;
+        g.record_lost_events(5);
 
         let snap = g.snapshot();
         let m = snap.metrics();
@@ -1165,6 +1328,29 @@ mod tests {
     }
 
     #[test]
+    fn tls_reverse_index_tracks_owner_and_moves_on_collision() {
+        let first = ProcessId::new(42, 1000);
+        let second = ProcessId::new(43, 2000);
+        let session = TlsSessionId::from("tls-shared");
+        let mut graph = SignalGraph::new();
+        graph.observe_tls(first, session.clone(), 10);
+        assert_eq!(
+            graph.snapshot().tls_sessions_for_process(first),
+            vec![session.clone()]
+        );
+        assert!(graph.snapshot().tls_sessions_for_process(second).is_empty());
+
+        // A collision moves ownership; the old owner's reverse index must not
+        // keep a stale session (otherwise tls_sessions_for_process lies).
+        graph.observe_tls(second, session.clone(), 11);
+        assert!(graph.snapshot().tls_sessions_for_process(first).is_empty());
+        assert_eq!(
+            graph.snapshot().tls_sessions_for_process(second),
+            vec![session]
+        );
+    }
+
+    #[test]
     fn test_tls_sessions_for_process() {
         let mut g = SignalGraph::new();
         let proc = pid(100, 1);
@@ -1182,7 +1368,7 @@ mod tests {
         let mut g = SignalGraph::new();
         let proc = pid(100, 1);
         // Manually set thread mapping (normally done by eBPF layer)
-        g.thread_to_process.insert(42, proc);
+        g.observe_thread(42, proc);
 
         let snap = g.snapshot();
         assert_eq!(snap.process_for_thread(42), Some(proc));
@@ -1252,5 +1438,151 @@ mod tests {
             snapshot.can_correlate(runner, hook),
             "lineage attribution must survive process exit for phase-2 replay"
         );
+    }
+
+    // ── ADR-0027 M2b: O(1) COW snapshots ───────────────────────────────
+
+    fn exec_info(comm: &str) -> ProcessExecInfo {
+        ProcessExecInfo {
+            comm: comm.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn snapshot_is_an_arc_clone_while_no_mutation_happens() {
+        let mut g = SignalGraph::new();
+        g.observe_exec(pid(100, 1), pid(50, 0), exec_info("node"), None, 1);
+        let first = g.snapshot();
+        let second = g.snapshot();
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "snapshot() must return the same immutable state Arc"
+        );
+        assert_eq!(Arc::strong_count(&g.state), 3);
+    }
+
+    #[test]
+    fn old_snapshot_is_isolated_from_later_mutations() {
+        let mut g = SignalGraph::new();
+        let proc = pid(100, 1);
+        g.observe_exec(proc, pid(50, 0), exec_info("node"), None, 1);
+        let old = g.snapshot();
+
+        g.observe_exec(pid(200, 2), pid(100, 1), exec_info("worker"), None, 2);
+        g.observe_tls(proc, tls("tls-old-iso"), 3);
+        g.observe_message_via_tls(tls("tls-old-iso"), msg("msg-old-iso"));
+        g.record_lost_events(7);
+
+        // The old snapshot is frozen: no new process/message/loss count.
+        assert_eq!(old.metrics().process_count, 2);
+        assert_eq!(old.metrics().tls_session_count, 0);
+        assert_eq!(old.metrics().message_count, 0);
+        assert_eq!(old.metrics().lost_event_count, 0);
+        assert!(old.get_process(200, 2).is_none());
+        assert_eq!(old.get_children(proc), &[]);
+
+        // The new snapshot sees the mutations and is a different Arc.
+        let new = g.snapshot();
+        assert!(!Arc::ptr_eq(&old, &new));
+        assert_eq!(new.metrics().process_count, 3);
+        assert_eq!(new.metrics().tls_session_count, 1);
+        // Recorded in both tls_to_messages and the bound process's direct map,
+        // matching the pre-M2b sum-of-both-maps metric definition.
+        assert_eq!(new.metrics().message_count, 2);
+        assert_eq!(new.metrics().lost_event_count, 7);
+        assert_eq!(new.get_children(proc), &[pid(200, 2)]);
+    }
+
+    #[test]
+    fn unique_owner_mutation_reuses_the_same_state_allocation() {
+        let mut g = SignalGraph::new();
+        g.observe_exec(pid(100, 1), pid(50, 0), exec_info("node"), None, 1);
+        let before = Arc::as_ptr(&g.state);
+        g.observe_exec(pid(200, 2), pid(100, 1), exec_info("worker"), None, 2);
+        assert_eq!(
+            before,
+            Arc::as_ptr(&g.state),
+            "no snapshot is alive, so Arc::make_mut must mutate in place"
+        );
+
+        // A live snapshot forces exactly one copy-on-write, then the old and
+        // new views diverge as expected.
+        let held = g.snapshot();
+        let held_ptr = Arc::as_ptr(&g.state);
+        g.observe_exit(pid(200, 2), 0, 3);
+        assert_ne!(held_ptr, Arc::as_ptr(&g.state), "held snapshot forces COW");
+        assert!(held.get_process(200, 2).is_some_and(|meta| meta.is_alive));
+        assert!(!g.snapshot().get_process(200, 2).unwrap().is_alive);
+    }
+
+    #[test]
+    fn dropping_snapshots_releases_the_arc_so_state_is_unique_again() {
+        let mut g = SignalGraph::new();
+        g.observe_exec(pid(100, 1), pid(50, 0), exec_info("node"), None, 1);
+        let snapshot = g.snapshot();
+        assert_eq!(Arc::strong_count(&g.state), 2);
+        drop(snapshot);
+        assert_eq!(Arc::strong_count(&g.state), 1, "no snapshot retention");
+    }
+
+    #[test]
+    fn lineage_memory_is_preserved_in_the_snapshot_after_eviction() {
+        let mut g = SignalGraph::new();
+        let child = pid(100, 1);
+        let parent = pid(50, 0);
+        g.observe_exec(child, parent, exec_info("make"), None, 1);
+        g.observe_exit(child, 0, 2);
+        // Evict the exited child: the live edge is dropped but phase-2 replay
+        // still needs its ancestry from the bounded lineage memory.
+        g.evict_expired(PROCESS_TTL_NS + 10);
+        assert!(g.live_parents.is_empty(), "live edge is gone");
+        let snapshot = g.snapshot();
+        assert_eq!(snapshot.get_parent(child), Some(parent));
+        assert!(
+            snapshot
+                .get_process(child.pid, child.start_time_ns)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn reparenting_keeps_child_map_and_snapshot_consistent() {
+        let mut g = SignalGraph::new();
+        let child = pid(100, 1);
+        let first = pid(50, 0);
+        let second = pid(60, 0);
+        g.observe_exec(child, first, exec_info("node"), None, 1);
+        g.observe_exec(child, second, exec_info("node"), None, 2);
+        let snapshot = g.snapshot();
+        assert_eq!(snapshot.get_parent(child), Some(second));
+        assert!(snapshot.get_children(first).is_empty());
+        assert_eq!(snapshot.get_children(second), &[child]);
+    }
+
+    #[test]
+    fn canonical_row_order_is_maintained_without_snapshot_sorting() {
+        let mut g = SignalGraph::new();
+        let low = pid(10, 1);
+        let high = pid(20, 2);
+        g.observe_message_conversation(high, msg("m-b"), "conv-b");
+        g.observe_message_conversation(low, msg("m-a"), "conv-a");
+        g.observe_message_conversation(low, msg("m-a"), "conv-a"); // duplicate
+        let native = NativeToolCallRef {
+            format: crate::responsibility::types::NativeToolCallFormat::Anthropic,
+            id: "toolu-1".into(),
+        };
+        g.observe_native_tool_call(high, msg("m-b"), native.clone(), None);
+        g.observe_native_tool_call(low, msg("m-a"), native.clone(), None);
+        g.observe_native_tool_call(low, msg("m-a"), native.clone(), None); // duplicate
+        let snapshot = g.snapshot();
+        let conversations = snapshot.message_conversations();
+        assert_eq!(conversations.len(), 2);
+        assert_eq!(conversations[0].process_id, low);
+        assert_eq!(conversations[1].process_id, high);
+        let observations = snapshot.native_tool_call_observations();
+        assert_eq!(observations.len(), 2);
+        assert_eq!(observations[0].process_id, low);
+        assert_eq!(observations[1].process_id, high);
     }
 }

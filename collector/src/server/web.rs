@@ -5,26 +5,39 @@ use crate::framework::analyzers::stage_metrics::{PipelineStage, StageMetrics};
 use crate::framework::core::Event;
 use crate::responsibility::persistence::schema::open_db_read_only;
 use crate::responsibility::types::alert_types::ResponsibilityAlert;
+use crate::server::agents::serve_agent_catalog;
 use crate::server::api_types::{
     HEALTH_SCHEMA_VERSION, HealthResponse, HealthStatus, StageMetricsSnapshot,
 };
 use crate::server::assets::FrontendAssets;
+use crate::server::retention;
+use crate::server::telemetry::{
+    serve_inspector, serve_session_detail, serve_sessions, serve_sessions_index, serve_spans,
+    serve_stats, serve_status, serve_trajectory,
+};
+use crate::telemetry::metrics::{self, Route as MetricsRoute};
+use crate::telemetry::otlp;
+use crate::telemetry::runtime;
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::Frame;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode, body::Bytes};
-use hyper_util::rt::TokioIo;
-use serde_json::Value;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
-use tokio::sync::broadcast;
+use tokio::sync::{Semaphore, broadcast};
 
 /// Shared health state accessible to HTTP handlers.
 ///
@@ -77,6 +90,14 @@ pub struct WebServer {
     /// In Phase A/B, this is populated with stage metrics but the pipeline
     /// orchestrator integration comes in Phase C.
     health_state: Option<Arc<Mutex<HealthState>>>,
+    /// Optional Bearer token (ADR-0023 §4). `None` means loopback-only access
+    /// is assumed; a non-loopback bind without a token fails at start.
+    auth_token: Option<String>,
+    /// `MTL_OTLP_IMPORT=1`: enable loopback-only `POST /v1/traces`.
+    otlp_import: bool,
+    /// `MTL_OTLP_EXPORT=<path>`: write one OTLP/JSON export + manifest at
+    /// startup after the live projection warms (default off).
+    otlp_export_path: Option<PathBuf>,
 }
 
 impl WebServer {
@@ -94,6 +115,12 @@ impl WebServer {
         alert_sender: Option<broadcast::Sender<ResponsibilityAlert>>,
         health_state: Option<Arc<Mutex<HealthState>>>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let bind_host =
+            std::env::var("MTAGENTLENS_BIND").unwrap_or_else(|_| "127.0.0.1".to_string());
+        let token = auth_token_from_env();
+        validate_bind_security(&bind_host, token.as_deref()).map_err(|message| {
+            Box::new(std::io::Error::other(message)) as Box<dyn std::error::Error + Send + Sync>
+        })?;
         let assets = FrontendAssets::new()?;
         Ok(Self {
             assets: Arc::new(assets),
@@ -101,7 +128,41 @@ impl WebServer {
             log_file: log_file.map(|s| s.to_string()),
             alert_sender,
             health_state,
+            auth_token: auth_token_from_env(),
+            otlp_import: std::env::var("MTL_OTLP_IMPORT").is_ok_and(|value| value == "1"),
+            otlp_export_path: std::env::var("MTL_OTLP_EXPORT")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from),
         })
+    }
+
+    /// Override OTLP import/export switches (tests; production reads env).
+    pub fn with_otlp_import(mut self, enabled: bool) -> Self {
+        self.otlp_import = enabled;
+        self
+    }
+
+    pub fn with_otlp_export(mut self, path: Option<PathBuf>) -> Self {
+        self.otlp_export_path = path;
+        self
+    }
+
+    /// Override the Bearer token instead of reading `MTAGENTLENS_AUTH_TOKEN`.
+    /// Additive and test-oriented; production callers use the environment.
+    pub fn with_auth_token(mut self, token: Option<String>) -> Self {
+        self.auth_token = token;
+        self
+    }
+
+    /// Bind a caller-provided listener and serve. Used by tests that need the
+    /// resolved ephemeral port; `start` is the production entry point.
+    pub async fn start_with_listener(
+        &self,
+        listener: TcpListener,
+    ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.serve(listener).await
     }
 
     /// Create a new WebServer with an optional shared health state.
@@ -121,10 +182,31 @@ impl WebServer {
         &self,
         addr: SocketAddr,
     ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        // ADR-0023 §4 fail-closed: a non-loopback bind without a Bearer token
+        // is never allowed. Printing a warning and listening anyway turned a
+        // local observability tool into an unauthenticated network service.
+        if !addr.ip().is_loopback() && self.auth_token.is_none() {
+            return Err(format!(
+                "refusing to bind non-loopback address {addr}: set MTAGENTLENS_AUTH_TOKEN to a non-empty token (or bind 127.0.0.1). The telemetry API serves captured plaintext."
+            )
+            .into());
+        }
         let listener = TcpListener::bind(addr)
             .await
             .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+        self.serve(listener).await
+    }
+
+    async fn serve(
+        &self,
+        listener: TcpListener,
+    ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let addr = listener.local_addr()?;
+        let auth_token = self.auth_token.clone();
         log::info!("🚀 Frontend server running on http://{}", addr);
+        if auth_token.is_some() {
+            log::info!("🔒 Bearer auth required on /api/** and /metrics");
+        }
 
         // List embedded assets for debugging
         let all_assets = self.assets.list_all_assets();
@@ -136,32 +218,62 @@ impl WebServer {
             log::info!("   ... and {} more", all_assets.len() - 10);
         }
 
+        // Warm the telemetry projection before the first request arrives. A
+        // cold request then observes an explicit `warming` state instead of a
+        // multi-second block (ADR-0023 §1).
+        if let Some(log_file) = self.log_file.as_deref() {
+            let _ = runtime::prewarm("live", Path::new(log_file));
+            log::info!("📈 Telemetry projection prewarm started for {log_file}");
+            if let Some(export_path) = self.otlp_export_path.clone() {
+                // Default-off one-shot export: bounded, no retry, never a
+                // second daemon. Writes the payload plus an audit manifest.
+                let log_file = log_file.to_string();
+                tokio::task::spawn_blocking(move || {
+                    let projected = runtime::blocking_projection("live", Path::new(&log_file));
+                    export_otlp_once(&projected, &export_path);
+                });
+            }
+        }
+        let otlp_import_enabled = self.otlp_import;
+
+        let max_connections = env_usize("MTL_MAX_CONNECTIONS", 256);
+        let connection_permits = Arc::new(Semaphore::new(max_connections));
+        let header_read_timeout =
+            Duration::from_secs(env_usize("MTL_HEADER_READ_TIMEOUT_SECS", 10) as u64);
         let health_state = self.health_state.clone();
         let alert_sender = self.alert_sender.clone();
+        let auth_token = auth_token.map(Arc::new);
 
         loop {
             let (stream, _) = listener
                 .accept()
                 .await
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+            let permit = match Arc::clone(&connection_permits).try_acquire_owned() {
+                Ok(permit) => permit,
+                Err(_) => {
+                    metrics::record_connection_rejected();
+                    tokio::spawn(reject_too_many_connections(stream));
+                    continue;
+                }
+            };
             let assets = Arc::clone(&self.assets);
             let event_sender = self.event_sender.clone();
             let log_file = self.log_file.clone();
             let hs = health_state.clone();
             let alert_sender = alert_sender.clone();
+            let auth_token = auth_token.clone();
 
             tokio::spawn(async move {
+                let _permit = permit;
+                metrics::connection_opened();
+                let peer_is_loopback = stream
+                    .peer_addr()
+                    .map(|peer| peer.ip().is_loopback())
+                    .unwrap_or(false);
                 let io = TokioIo::new(stream);
                 let service = service_fn(move |req| {
-                    // 实时 SSE 走独立的流式服务；其余请求保持原样（Full body 收口 boxed）。
-                    // service_fn 是 FnMut，必须在闭包内 clone 捕获值，再移入 async 块。
                     let is_live_events = req.uri().path() == "/api/live/events";
-                    // The streaming endpoint used to be dispatched before
-                    // `handle_request`, which is where the Host allow-list
-                    // lives. That left the decrypted-plaintext stream as the
-                    // one endpoint reachable through DNS rebinding. Check it
-                    // here too (and only allow the method a stream makes
-                    // sense for).
                     let live_host_ok = host_is_allowed(
                         req.headers()
                             .get(hyper::header::HOST)
@@ -173,18 +285,15 @@ impl WebServer {
                     let log_file = log_file.clone();
                     let hs = hs.clone();
                     let alert_sender = alert_sender.clone();
+                    let auth_token = auth_token.clone();
+                    let otlp_import_enabled = otlp_import_enabled;
                     async move {
+                        let path = req.uri().path().to_string();
                         if is_live_events {
+                            // The SSE stream bypasses `handle_request`, so it
+                            // repeats the Host allow-list and auth checks here.
                             if !live_host_ok {
-                                return Ok(boxed_full(
-                                    Response::builder()
-                                        .status(StatusCode::FORBIDDEN)
-                                        .header("Content-Type", "application/json")
-                                        .body(Full::new(Bytes::from_static(
-                                            br#"{"error":"forbidden_host"}"#,
-                                        )))
-                                        .unwrap(),
-                                ));
+                                return Ok(boxed_full(forbidden_host_response()));
                             }
                             if !live_method_ok {
                                 return Ok(boxed_full(
@@ -197,21 +306,172 @@ impl WebServer {
                                         .unwrap(),
                                 ));
                             }
-                            serve_live_events_api(event_sender, alert_sender).await
-                        } else {
-                            handle_request(req, assets, event_sender, log_file, hs)
-                                .await
-                                .map(boxed_full)
+                            if requires_auth(&path)
+                                && !authorized(
+                                    req.headers(),
+                                    auth_token.as_ref().map(|token| token.as_str()),
+                                )
+                            {
+                                return Ok(boxed_full(unauthorized_response()));
+                            }
+                            let response = serve_live_events_api(event_sender, alert_sender).await;
+                            return response;
                         }
+                        if requires_auth(&path)
+                            && !authorized(
+                                req.headers(),
+                                auth_token.as_ref().map(|token| token.as_str()),
+                            )
+                        {
+                            return Ok(boxed_full(unauthorized_response()));
+                        }
+                        if req.method() == Method::POST && path == "/v1/traces" {
+                            return maybe_serve_otlp_import(
+                                req,
+                                peer_is_loopback,
+                                otlp_import_enabled,
+                            )
+                            .await
+                            .expect("POST /v1/traces is always handled");
+                        }
+                        if req.method() == Method::GET
+                            && let Some(streamed) = maybe_stream_events(&req, &log_file).await
+                        {
+                            return streamed;
+                        }
+                        let route = MetricsRoute::from_path(&path);
+                        let started = Instant::now();
+                        let response = handle_request(req, assets, event_sender, log_file, hs)
+                            .await
+                            .map(boxed_full);
+                        if let Ok(response) = &response {
+                            metrics::record_http(
+                                route,
+                                response.status().as_u16(),
+                                started.elapsed(),
+                            );
+                        }
+                        response
                     }
                 });
 
-                if let Err(err) = http1::Builder::new().serve_connection(io, service).await {
+                if let Err(err) = http1::Builder::new()
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(header_read_timeout)
+                    .max_buf_size(16 * 1024)
+                    .serve_connection(io, service)
+                    .await
+                {
                     log::error!("❌ Error serving connection: {:?}", err);
                 }
+                metrics::connection_closed();
             });
         }
     }
+}
+
+fn env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(default)
+}
+
+fn auth_token_from_env() -> Option<String> {
+    std::env::var("MTAGENTLENS_AUTH_TOKEN")
+        .ok()
+        .map(|token| token.trim().to_string())
+        .filter(|token| !token.is_empty())
+}
+
+fn is_loopback_bind_host(host: &str) -> bool {
+    matches!(host.trim(), "127.0.0.1" | "::1" | "localhost")
+}
+
+/// Fail closed if the configured bind host is not loopback and no token is
+/// configured. Called from `with_channels` so the CLI refuses to start instead
+/// of printing a warning and exposing captured plaintext.
+fn validate_bind_security(bind_host: &str, token: Option<&str>) -> Result<(), String> {
+    if is_loopback_bind_host(bind_host) {
+        return Ok(());
+    }
+    match token {
+        Some(token) if !token.trim().is_empty() => Ok(()),
+        _ => Err(format!(
+            "refusing to bind non-loopback MTAGENTLENS_BIND={bind_host}: set MTAGENTLENS_AUTH_TOKEN to a non-empty token (or bind 127.0.0.1)"
+        )),
+    }
+}
+
+/// Requests that require `Authorization: Bearer <MTAGENTLENS_AUTH_TOKEN>` when
+/// a token is configured. Health/readiness probes stay open; everything else
+/// under `/api/**` and `/metrics` is gated. SSE clients must send the header
+/// (EventSource cannot), so a token deployment fronts the UI with a proxy.
+fn requires_auth(path: &str) -> bool {
+    if path == "/metrics" || path == "/v1/traces" {
+        return true;
+    }
+    if path.starts_with("/api/") {
+        return !matches!(path, "/api/health" | "/api/ready" | "/api/live");
+    }
+    false
+}
+
+/// Constant-time token comparison: a length-dependent early return would leak
+/// the token prefix to a timing observer on loopback.
+fn authorized(headers: &hyper::header::HeaderMap, expected: Option<&str>) -> bool {
+    let Some(expected) = expected else {
+        return true;
+    };
+    let provided = headers
+        .get(hyper::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .unwrap_or("");
+    let expected_bytes = expected.as_bytes();
+    let provided_bytes = provided.as_bytes();
+    let mut difference = expected_bytes.len() ^ provided_bytes.len();
+    for index in 0..expected_bytes.len().max(provided_bytes.len()) {
+        let left = expected_bytes.get(index).copied().unwrap_or(0);
+        let right = provided_bytes.get(index).copied().unwrap_or(0);
+        difference |= usize::from(left ^ right);
+    }
+    difference == 0
+}
+
+fn unauthorized_response() -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(StatusCode::UNAUTHORIZED)
+        .header("Content-Type", "application/json")
+        .header("WWW-Authenticate", "Bearer")
+        .body(Full::new(Bytes::from_static(
+            br#"{"error":"unauthorized","message":"missing or invalid bearer token"}"#,
+        )))
+        .unwrap()
+}
+
+fn forbidden_host_response() -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(StatusCode::FORBIDDEN)
+        .header("Content-Type", "application/json")
+        .body(Full::new(Bytes::from_static(
+            br#"{"error":"forbidden_host"}"#,
+        )))
+        .unwrap()
+}
+
+/// Connection-cap rejection. The socket is answered directly so a flood cannot
+/// allocate a full hyper connection before the limit applies.
+async fn reject_too_many_connections(mut stream: tokio::net::TcpStream) {
+    let body = "{\"error\":\"too_many_connections\"}";
+    let response = format!(
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let _ = stream.write_all(response.as_bytes()).await;
+    let _ = stream.shutdown().await;
 }
 
 fn boxed_full(resp: Response<Full<Bytes>>) -> Response<BoxBody<Bytes, hyper::Error>> {
@@ -288,7 +548,25 @@ async fn handle_request(
             .unwrap());
     }
 
+    let accept_gzip = req
+        .headers()
+        .get(hyper::header::ACCEPT_ENCODING)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .split(',')
+                .map(str::trim)
+                .any(|token| token == "gzip" || token.starts_with("gzip;") || token == "*")
+        });
+
     let is_read_method = |method: &Method| matches!(*method, Method::GET | Method::HEAD);
+
+    // Telemetry projection readiness: /ready distinguishes "pipeline healthy"
+    // (/health) from "the read model can answer requests".
+    let projection_ready = match log_file.as_deref() {
+        Some(log) if Path::new(log).is_file() => runtime::is_ready("live", Path::new(log)),
+        _ => true,
+    };
 
     // Health probe endpoints — fastest path, no DB/asset I/O
     if is_read_method(req.method()) {
@@ -300,7 +578,10 @@ async fn handle_request(
                 return Ok(serve_live());
             }
             "/ready" | "/api/ready" => {
-                return Ok(serve_ready(health_state.as_ref()));
+                return Ok(serve_ready(health_state.as_ref(), projection_ready));
+            }
+            "/metrics" => {
+                return Ok(serve_metrics());
             }
             _ => {}
         }
@@ -327,7 +608,53 @@ async fn handle_request(
                     "failed to resolve active run: {err}"
                 ))),
             };
-            return response;
+            return response.map(|response| maybe_gzip_json(response, accept_gzip));
+        }
+
+        if let Some(session_route) = match_session_route(path) {
+            let events_path: Option<std::path::PathBuf> = if session_route.run_id == LIVE_RUN_ID {
+                log_file.as_deref().map(std::path::PathBuf::from)
+            } else {
+                resolve_run_dir(session_route.run_id)
+                    .ok()
+                    .and_then(|run_dir| resolve_events_artifact_path(&run_dir))
+            };
+            let query = req.uri().query();
+            let limit = crate::server::telemetry::parse_limit(query);
+            let cursor = crate::server::telemetry::parse_cursor(query);
+            let response = match session_route.resource {
+                SessionResource::List => {
+                    serve_sessions(session_route.run_id, events_path.as_deref())
+                }
+                SessionResource::Detail(session_id) => {
+                    serve_session_detail(session_route.run_id, session_id, events_path.as_deref())
+                }
+                SessionResource::Trajectory(session_id) => serve_trajectory(
+                    session_route.run_id,
+                    session_id,
+                    events_path.as_deref(),
+                    limit,
+                    cursor.as_deref(),
+                ),
+                SessionResource::Stats(session_id) => {
+                    serve_stats(session_route.run_id, session_id, events_path.as_deref())
+                }
+                SessionResource::Spans(session_id) => serve_spans(
+                    session_route.run_id,
+                    session_id,
+                    events_path.as_deref(),
+                    limit,
+                    cursor.as_deref(),
+                ),
+                SessionResource::Inspector(session_id) => serve_inspector(
+                    session_route.run_id,
+                    session_id,
+                    events_path.as_deref(),
+                    limit,
+                    cursor.as_deref(),
+                ),
+            };
+            return Ok(maybe_gzip_json(response, accept_gzip));
         }
 
         if let Some(run_route) = match_run_route(path) {
@@ -346,10 +673,17 @@ async fn handle_request(
                             serve_alerts_api(&run_dir, run_route.run_id, lean_alerts).await
                         }
                         RunResource::Events => serve_run_events_api(&run_dir).await,
+                        RunResource::Calls => serve_run_calls_api(&run_dir).await,
                         RunResource::Snapshots => serve_run_snapshots_api(&run_dir).await,
                         RunResource::Db => serve_run_db_api(&run_dir).await,
                         RunResource::Graph => serve_run_graph_api(&run_dir).await,
                         RunResource::Evidence => serve_run_evidence_api(&run_dir).await,
+                        RunResource::Wam => {
+                            serve_research_wam_api(&run_dir, run_route.run_id).await
+                        }
+                        RunResource::Cers => {
+                            serve_research_cers_api(&run_dir, run_route.run_id).await
+                        }
                     },
                     Err(_) => Ok(not_found_json(json_error(
                         "run_not_found",
@@ -358,16 +692,30 @@ async fn handle_request(
                     ))),
                 }
             };
-            return response;
+            return response.map(|response| maybe_gzip_json(response, accept_gzip));
         }
     }
 
     match (req.method(), path) {
         // API endpoints first
         (&Method::GET, "/api/events") => serve_events_api(event_sender, log_file).await,
-        (&Method::GET, "/api/runs") => serve_runs_index_api().await,
+        (&Method::GET, "/api/sessions") => {
+            Ok(serve_sessions_index(log_file.as_deref(), req.uri().query()))
+        }
+        (&Method::GET, "/api/runs") => serve_runs_index_api(req.uri().query()).await,
+        (&Method::GET, "/api/retention") => serve_retention_api().await,
         (&Method::GET, "/api/scenarios") => serve_scenarios_index_api().await,
         (&Method::GET, "/api/assets") => serve_assets_list(assets).await,
+        (&Method::GET, "/api/agents/catalog") => Ok(serve_agent_catalog().await),
+        (&Method::GET, "/observability") => Ok(Response::builder()
+            .status(StatusCode::FOUND)
+            .header("Location", "/sessions?run=live")
+            .body(Full::new(Bytes::from("")))
+            .unwrap()),
+        (&Method::GET, "/api/status") => Ok(maybe_gzip_json(
+            serve_status(log_file.as_deref()),
+            accept_gzip,
+        )),
 
         // Serve static assets (catch-all for GET requests)
         (&Method::GET, _) => serve_asset(assets, path, false).await,
@@ -509,61 +857,335 @@ async fn serve_events_api(
     }
 }
 
-async fn serve_runs_index_api() -> std::result::Result<Response<Full<Bytes>>, Infallible> {
-    let runs_dir = match std::env::current_dir() {
-        Ok(dir) => dir.join("env").join("runs"),
+fn runs_index_cache() -> &'static retention::RunsIndexCache {
+    static CACHE: std::sync::OnceLock<retention::RunsIndexCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| retention::RunsIndexCache::new(retention::index_ttl_from_env()))
+}
+
+fn runs_index_root() -> std::io::Result<PathBuf> {
+    Ok(std::env::current_dir()?.join("env").join("runs"))
+}
+
+fn file_mtime_ns(path: &Path) -> u64 {
+    std::fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
+/// Lowercased haystack for `?query=`: run id plus a bounded prefix of the raw
+/// summary (agent/model/status live in the summary, whose shape varies).
+fn runs_index_search_text(run_id: &str, summary: &Value) -> String {
+    let mut search = run_id.to_lowercase();
+    if let Ok(serialized) = serde_json::to_string(summary) {
+        search.push(' ');
+        search.extend(serialized.chars().take(8_192).flat_map(char::to_lowercase));
+    }
+    search
+}
+
+/// Bounded, blocking scan of `env/runs`. Call through `spawn_blocking`.
+fn load_runs_index(runs_dir: &Path) -> retention::RunsIndexData {
+    let mut data = retention::RunsIndexData {
+        root: runs_dir.to_path_buf(),
+        ..retention::RunsIndexData::default()
+    };
+    let read_dir = match std::fs::read_dir(runs_dir) {
+        Ok(read_dir) => read_dir,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return data,
+        Err(err) => {
+            data.read_error = Some(format!("failed to read runs directory: {err}"));
+            return data;
+        }
+    };
+    for entry in read_dir.filter_map(Result::ok) {
+        if data.scanned >= retention::MAX_SCAN_RUNS {
+            data.truncated = true;
+            break;
+        }
+        let run_dir = entry.path();
+        if !run_dir.is_dir() {
+            continue;
+        }
+        let Some(run_id) = run_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let summary_path = run_dir.join("summary.json");
+        let Ok(metadata) = std::fs::metadata(&summary_path) else {
+            // A directory without a summary is not a run; not an index error.
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        data.scanned += 1;
+        if metadata.len() > retention::MAX_SUMMARY_BYTES {
+            data.errors += 1;
+            continue;
+        }
+        let summary_bytes = match std::fs::read(&summary_path) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                data.errors += 1;
+                continue;
+            }
+        };
+        let summary: Value = match serde_json::from_slice(&summary_bytes) {
+            Ok(value) => value,
+            Err(_) => {
+                data.errors += 1;
+                continue;
+            }
+        };
+        let payload = run_summary_value(&run_dir, &run_id, &summary);
+        let (size_bytes, directory_mtime_ns, _capped) = retention::directory_usage(&run_dir);
+        let last_modified_ns = directory_mtime_ns.max(file_mtime_ns(&summary_path));
+        data.entries.push(retention::RunsIndexEntry {
+            run_id: run_id.clone(),
+            payload,
+            run_dir,
+            size_bytes,
+            last_modified_ns,
+            search: runs_index_search_text(&run_id, &summary),
+        });
+    }
+    // Run ids start with a timestamp, so descending order is newest first.
+    data.entries
+        .sort_by(|left, right| right.run_id.cmp(&left.run_id));
+    data
+}
+
+struct RunsIndexParams {
+    limit: usize,
+    cursor: Option<String>,
+    query: Option<String>,
+    paged: bool,
+}
+
+fn parse_runs_index_params(query: Option<&str>) -> Result<RunsIndexParams, &'static str> {
+    let Some(query) = query.filter(|value| !value.is_empty()) else {
+        return Ok(RunsIndexParams {
+            limit: retention::DEFAULT_INDEX_LIMIT,
+            cursor: None,
+            query: None,
+            paged: false,
+        });
+    };
+    let mut params = RunsIndexParams {
+        limit: retention::DEFAULT_INDEX_LIMIT,
+        cursor: None,
+        query: None,
+        paged: false,
+    };
+    for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let value = percent_decode(value);
+        match name {
+            "limit" => {
+                params.paged = true;
+                let limit: usize = value.parse().map_err(|_| "invalid_limit")?;
+                if limit == 0 {
+                    return Err("invalid_limit");
+                }
+                params.limit = limit.min(retention::MAX_INDEX_LIMIT);
+            }
+            "cursor" => {
+                params.paged = true;
+                if value.is_empty() {
+                    return Err("invalid_cursor");
+                }
+                params.cursor = Some(retention::decode_cursor(&value).ok_or("invalid_cursor")?);
+            }
+            "query" | "q" => {
+                params.paged = true;
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    params.query = Some(trimmed.to_lowercase());
+                }
+            }
+            "format" => {
+                params.paged = true;
+            }
+            _ => {}
+        }
+    }
+    Ok(params)
+}
+
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(high), Some(low)) =
+                (hex_value(bytes[index + 1]), hex_value(bytes[index + 2]))
+        {
+            decoded.push(high * 16 + low);
+            index += 3;
+            continue;
+        }
+        decoded.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn bad_request_json(error: &str) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(StatusCode::BAD_REQUEST)
+        .header("Content-Type", "application/json")
+        .body(Full::new(Bytes::from(json!({"error": error}).to_string())))
+        .unwrap()
+}
+
+async fn load_runs_index_view(root: PathBuf) -> Result<retention::RunsIndexView, String> {
+    tokio::task::spawn_blocking(move || {
+        let cache = runs_index_cache();
+        cache.get_or_load(&root, || load_runs_index(&root))
+    })
+    .await
+    .map_err(|error| format!("runs index task failed: {error}"))
+}
+
+async fn serve_runs_index_api(
+    query: Option<&str>,
+) -> std::result::Result<Response<Full<Bytes>>, Infallible> {
+    let runs_dir = match runs_index_root() {
+        Ok(dir) => dir,
         Err(err) => {
             return Ok(internal_error_json(format!(
                 "failed to resolve current directory: {err}"
             )));
         }
     };
+    let params = match parse_runs_index_params(query) {
+        Ok(params) => params,
+        Err(error) => return Ok(bad_request_json(error)),
+    };
+    let view = match load_runs_index_view(runs_dir).await {
+        Ok(view) => view,
+        Err(error) => return Ok(internal_error_json(error)),
+    };
+    if let Some(error) = view.read_error.as_ref() {
+        return Ok(internal_error_json(error.clone()));
+    }
 
-    let mut entries = Vec::new();
-    let read_dir = match std::fs::read_dir(&runs_dir) {
-        Ok(read_dir) => read_dir,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(json_response(Value::Array(entries)));
+    let filtered: Vec<&retention::RunsIndexEntry> = view
+        .entries
+        .iter()
+        .filter(|entry| match params.query.as_deref() {
+            Some(needle) => entry.search.contains(needle),
+            None => true,
+        })
+        .collect();
+    let filtered_total = filtered.len();
+
+    if !params.paged {
+        // Legacy consumers (TUI/frontend run picker) read a bare array in
+        // newest-first order; keep that shape when no index parameters are used.
+        let entries: Vec<Value> = filtered.iter().map(|entry| entry.payload.clone()).collect();
+        return Ok(json_response(Value::Array(entries)));
+    }
+
+    let after_cursor: Vec<&retention::RunsIndexEntry> = match params.cursor.as_deref() {
+        Some(cursor_run_id) => filtered
+            .iter()
+            .copied()
+            .filter(|entry| entry.run_id.as_str() < cursor_run_id)
+            .collect(),
+        None => filtered.clone(),
+    };
+    let returned: Vec<&retention::RunsIndexEntry> =
+        after_cursor.iter().copied().take(params.limit).collect();
+    let exhausted = after_cursor.len() <= params.limit;
+    let next_cursor = if exhausted {
+        None
+    } else {
+        returned
+            .last()
+            .map(|entry| retention::encode_cursor(&entry.run_id))
+    };
+    let body = json!({
+        "schema": retention::RUNS_INDEX_SCHEMA,
+        "data": returned.iter().map(|entry| entry.payload.clone()).collect::<Vec<_>>(),
+        "next_cursor": next_cursor,
+        "exhausted": exhausted,
+        "diagnostics": retention::index_diagnostics(
+            filtered_total,
+            returned.len(),
+            view.truncated,
+            view.cache_age_ms,
+            view.errors,
+        ),
+    });
+    Ok(json_response(body))
+}
+
+#[cfg(test)]
+static RETENTION_POLICY_OVERRIDE: Mutex<Option<retention::PolicyParse>> = Mutex::new(None);
+
+fn current_retention_policy() -> retention::PolicyParse {
+    #[cfg(test)]
+    {
+        if let Some(policy) = RETENTION_POLICY_OVERRIDE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        {
+            return policy;
         }
+    }
+    retention::policy_from_env()
+}
+
+async fn serve_retention_api() -> std::result::Result<Response<Full<Bytes>>, Infallible> {
+    let runs_dir = match runs_index_root() {
+        Ok(dir) => dir,
         Err(err) => {
             return Ok(internal_error_json(format!(
-                "failed to read runs directory: {err}"
+                "failed to resolve current directory: {err}"
             )));
         }
     };
-
-    for entry in read_dir.filter_map(Result::ok) {
-        let run_dir = entry.path();
-        if !run_dir.is_dir() {
-            continue;
-        }
-        let Some(run_id) = run_dir.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-
-        let summary_path = run_dir.join("summary.json");
-        let summary_bytes = match std::fs::read(&summary_path) {
-            Ok(bytes) => bytes,
-            Err(_) => continue,
-        };
-        let summary: Value = match serde_json::from_slice(&summary_bytes) {
-            Ok(value) => value,
-            Err(_) => continue,
-        };
-
-        entries.push(run_summary_value(&run_dir, run_id, &summary));
+    let view = match load_runs_index_view(runs_dir).await {
+        Ok(view) => view,
+        Err(error) => return Ok(internal_error_json(error)),
+    };
+    if let Some(error) = view.read_error.as_ref() {
+        return Ok(internal_error_json(error.clone()));
     }
-
-    // Run ids start with a timestamp, so descending order is newest first —
-    // the order the frontend's "first run with data" picker expects.
-    entries.sort_by(|left, right| {
-        right
-            .get("run_id")
-            .and_then(Value::as_str)
-            .cmp(&left.get("run_id").and_then(Value::as_str))
-    });
-
-    Ok(json_response(Value::Array(entries)))
+    let generated_at_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0);
+    let policy = current_retention_policy();
+    let report = retention::evaluate(
+        &policy,
+        &view.entries,
+        std::time::SystemTime::now(),
+        view.truncated,
+        view.errors,
+    );
+    Ok(json_response(
+        report.to_json(view.cache_age_ms, generated_at_ns),
+    ))
 }
 
 async fn serve_scenarios_index_api() -> std::result::Result<Response<Full<Bytes>>, Infallible> {
@@ -641,11 +1263,86 @@ async fn serve_assets_list(
 }
 
 #[derive(Clone, Copy)]
+enum SessionResource<'a> {
+    List,
+    Detail(&'a str),
+    Trajectory(&'a str),
+    Stats(&'a str),
+    Inspector(&'a str),
+    Spans(&'a str),
+}
+
+struct SessionRoute<'a> {
+    run_id: &'a str,
+    resource: SessionResource<'a>,
+}
+
+fn match_session_route(path: &str) -> Option<SessionRoute<'_>> {
+    let trimmed = path.trim_matches('/');
+    let segments: Vec<&str> = trimmed.split('/').collect();
+    if segments
+        .iter()
+        .any(|segment| *segment == ".." || *segment == ".")
+    {
+        return None;
+    }
+    match segments.as_slice() {
+        ["api", "runs", run_id, "sessions"] if !run_id.is_empty() => Some(SessionRoute {
+            run_id,
+            resource: SessionResource::List,
+        }),
+        ["api", "runs", run_id, "sessions", session_id]
+            if !run_id.is_empty() && !session_id.is_empty() =>
+        {
+            Some(SessionRoute {
+                run_id,
+                resource: SessionResource::Detail(session_id),
+            })
+        }
+        ["api", "runs", run_id, "sessions", session_id, "trajectory"]
+            if !run_id.is_empty() && !session_id.is_empty() =>
+        {
+            Some(SessionRoute {
+                run_id,
+                resource: SessionResource::Trajectory(session_id),
+            })
+        }
+        ["api", "runs", run_id, "sessions", session_id, "stats"]
+            if !run_id.is_empty() && !session_id.is_empty() =>
+        {
+            Some(SessionRoute {
+                run_id,
+                resource: SessionResource::Stats(session_id),
+            })
+        }
+        ["api", "runs", run_id, "sessions", session_id, "inspector"]
+            if !run_id.is_empty() && !session_id.is_empty() =>
+        {
+            Some(SessionRoute {
+                run_id,
+                resource: SessionResource::Inspector(session_id),
+            })
+        }
+        ["api", "runs", run_id, "sessions", session_id, "spans"]
+            if !run_id.is_empty() && !session_id.is_empty() =>
+        {
+            Some(SessionRoute {
+                run_id,
+                resource: SessionResource::Spans(session_id),
+            })
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
 enum RunResource {
     Summary,
     Evaluation,
     Alerts,
     Events,
+    /// Bounded call-observation annotations read from the events artifact.
+    Calls,
     Snapshots,
     /// Raw SQLite artifact (collector.responsibility.db) — the frontend loads
     /// it directly with sql.js, so the backend just streams the file.
@@ -654,6 +1351,10 @@ enum RunResource {
     Graph,
     /// Correlation evidence + intents + actions + non-link diagnostics.
     Evidence,
+    /// Research-plane WAM assessments (read-only; never actionable live).
+    Wam,
+    /// Research-plane CERS certificates (bounded, abstention-first).
+    Cers,
 }
 
 struct RunRoute<'a> {
@@ -688,6 +1389,10 @@ fn match_run_route(path: &str) -> Option<RunRoute<'_>> {
             run_id,
             resource: RunResource::Events,
         }),
+        ["api", "runs", run_id, "calls"] if !run_id.is_empty() => Some(RunRoute {
+            run_id,
+            resource: RunResource::Calls,
+        }),
         ["api", "runs", run_id, "db"] if !run_id.is_empty() => Some(RunRoute {
             run_id,
             resource: RunResource::Db,
@@ -703,6 +1408,14 @@ fn match_run_route(path: &str) -> Option<RunRoute<'_>> {
         ["api", "runs", run_id, "evidence"] if !run_id.is_empty() => Some(RunRoute {
             run_id,
             resource: RunResource::Evidence,
+        }),
+        ["api", "runs", run_id, "wam"] if !run_id.is_empty() => Some(RunRoute {
+            run_id,
+            resource: RunResource::Wam,
+        }),
+        ["api", "runs", run_id, "cers"] if !run_id.is_empty() => Some(RunRoute {
+            run_id,
+            resource: RunResource::Cers,
         }),
         _ => None,
     }
@@ -815,6 +1528,35 @@ fn live_run_summary_value(log_file: Option<&str>) -> Option<Value> {
             .ok()
         })
     });
+    // Cheap research-plane counters, read from the same live DB. A run before
+    // its first trigger flush has no research rows and is labelled unavailable,
+    // never reported as "no incidents".
+    let (wam_assessments, cers_certificates) = db
+        .as_ref()
+        .and_then(|path| {
+            crate::responsibility::persistence::schema::open_responsibility_db_read_only(
+                &path.to_string_lossy(),
+            )
+            .ok()
+        })
+        .map(|conn| {
+            let count = |table: &str| -> i64 {
+                conn.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1")
+                    .ok()
+                    .and_then(|mut stmt| stmt.exists([table]).ok())
+                    .filter(|exists| *exists)
+                    .and_then(|_| {
+                        conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                            row.get(0)
+                        })
+                        .ok()
+                    })
+                    .unwrap_or(0)
+            };
+            (count("wam_assessments"), count("cers_certificates"))
+        })
+        .unwrap_or((0, 0));
+    let research_present = wam_assessments > 0 || cers_certificates > 0;
     Some(serde_json::json!({
         "run_id": LIVE_RUN_ID,
         "state": "running",
@@ -827,6 +1569,12 @@ fn live_run_summary_value(log_file: Option<&str>) -> Option<Value> {
             "correlation_evidence": db.is_some(),
             "events": events.is_some(),
             "database": db.is_some()
+        },
+        "research_plane": {
+            "wam_assessments": wam_assessments,
+            "cers_certificates": cers_certificates,
+            "research_preview": if research_present { "g0_only" } else { "unavailable" },
+            "live_actionable": false
         }
     }))
 }
@@ -835,6 +1583,23 @@ async fn serve_live_resource(
     resource: RunResource,
     log_file: Option<&str>,
 ) -> std::result::Result<Response<Full<Bytes>>, Infallible> {
+    // Calls are read from the events artifact, so they do not depend on the
+    // responsibility DB (capture-only runs may never open one).
+    if matches!(resource, RunResource::Calls) {
+        return serve_live_calls(log_file).await;
+    }
+    if matches!(resource, RunResource::Wam) {
+        return Ok(serve_research_wam(
+            live_db_path(log_file).as_deref(),
+            LIVE_RUN_ID,
+        ));
+    }
+    if matches!(resource, RunResource::Cers) {
+        return Ok(serve_research_cers(
+            live_db_path(log_file).as_deref(),
+            LIVE_RUN_ID,
+        ));
+    }
     let Some(db_path) = live_db_path(log_file) else {
         return Ok(not_found_json(json_error(
             "artifact_unavailable",
@@ -860,10 +1625,241 @@ async fn serve_live_resource(
                 "events",
             ))),
         },
+        RunResource::Calls => unreachable!("calls are served before the DB guard"),
         RunResource::Snapshots => serve_snapshots_from_db(&db_path, LIVE_RUN_ID).await,
         RunResource::Db => serve_db_file(&db_path, LIVE_RUN_ID).await,
         RunResource::Graph => serve_graph_from_db(&db_path, LIVE_RUN_ID).await,
         RunResource::Evidence => serve_evidence_from_db(&db_path, LIVE_RUN_ID).await,
+        // Served before the DB guard so a missing database answers 200 +
+        // research_preview=unavailable instead of a 404 artifact error.
+        RunResource::Wam | RunResource::Cers => {
+            unreachable!("research plane served before the DB guard")
+        }
+    }
+}
+
+/// Read-only research-plane endpoints.
+///
+/// Both endpoints are 200-only for a known run: when no responsibility DB or
+/// no persisted research projection exists they return
+/// `research_preview="unavailable"` and a `reason`, never fabricated rows and
+/// never a 404 that a reader could mistake for "no incidents".
+async fn serve_research_wam_api(
+    run_dir: &Path,
+    run_id: &str,
+) -> std::result::Result<Response<Full<Bytes>>, Infallible> {
+    Ok(serve_research_wam(
+        resolve_responsibility_db_path(run_dir).as_deref(),
+        run_id,
+    ))
+}
+
+async fn serve_research_cers_api(
+    run_dir: &Path,
+    run_id: &str,
+) -> std::result::Result<Response<Full<Bytes>>, Infallible> {
+    Ok(serve_research_cers(
+        resolve_responsibility_db_path(run_dir).as_deref(),
+        run_id,
+    ))
+}
+
+fn research_diagnostics(source: &str, preview: &str, reason: Option<&str>) -> serde_json::Value {
+    let mut diagnostics = serde_json::json!({
+        "source": source,
+        "research_preview": preview,
+        "authority_snapshot": false,
+        "gates": {"G1": "NOT_RUN", "G2": "NOT_RUN", "G3": "NOT_RUN", "G4": "NOT_RUN"},
+    });
+    if let Some(reason) = reason {
+        diagnostics["reason"] = serde_json::Value::String(reason.to_string());
+    }
+    diagnostics
+}
+
+fn research_unavailable(
+    schema: &str,
+    run_id: &str,
+    reason: &str,
+    extra: serde_json::Value,
+) -> Response<Full<Bytes>> {
+    let mut data = serde_json::json!({
+        "coverage": {
+            "gaps": [], "nodes": 0, "edges": 0,
+            "truncated": false, "scope_reduced": false
+        },
+        "research_preview": "unavailable",
+        "reason": reason,
+    });
+    if let (Some(data), Some(extra)) = (data.as_object_mut(), extra.as_object()) {
+        for (key, value) in extra {
+            data.insert(key.clone(), value.clone());
+        }
+    }
+    json_response(serde_json::json!({
+        "schema": schema,
+        "run_id": run_id,
+        "data": data,
+        "diagnostics": research_diagnostics("none", "unavailable", Some(reason)),
+    }))
+}
+
+fn serve_research_wam(db_path: Option<&Path>, run_id: &str) -> Response<Full<Bytes>> {
+    use crate::responsibility::wam::WAM_API_SCHEMA;
+    let Some(db_path) = db_path else {
+        return research_unavailable(
+            WAM_API_SCHEMA,
+            run_id,
+            "no_responsibility_db",
+            serde_json::json!({"assessments": [], "staged_claims": 0, "unstaged_facts": 0, "live_actionable": false}),
+        );
+    };
+    let reader = match crate::responsibility::persistence::PersistenceReader::open(
+        &db_path.to_string_lossy(),
+    ) {
+        Ok(reader) => reader,
+        Err(error) => {
+            return research_unavailable(
+                WAM_API_SCHEMA,
+                run_id,
+                "unreadable_responsibility_db",
+                serde_json::json!({
+                    "assessments": [],
+                    "staged_claims": 0,
+                    "unstaged_facts": 0,
+                    "live_actionable": false,
+                    "detail": error.to_string(),
+                }),
+            );
+        }
+    };
+    let assessments = match reader.get_wam_assessments(run_id) {
+        Ok(assessments) => assessments,
+        Err(error) => {
+            return research_unavailable(
+                WAM_API_SCHEMA,
+                run_id,
+                "wam_projection_unreadable",
+                serde_json::json!({"assessments": [], "detail": error.to_string()}),
+            );
+        }
+    };
+    let aggregate = reader
+        .get_analysis_checkpoint(run_id, "wam_report")
+        .ok()
+        .flatten()
+        .map(|(_, payload)| payload);
+    let Some(aggregate) = aggregate else {
+        return research_unavailable(
+            WAM_API_SCHEMA,
+            run_id,
+            "research_plane_not_persisted",
+            serde_json::json!({
+                "assessments": assessments,
+                "staged_claims": assessments.len(),
+                "unstaged_facts": 0,
+                "live_actionable": false,
+            }),
+        );
+    };
+    let coverage = aggregate.get("coverage").cloned().unwrap_or_else(|| {
+        serde_json::json!({"gaps": [], "nodes": 0, "edges": 0, "truncated": false, "scope_reduced": false})
+    });
+    let staged_claims = aggregate
+        .get("staged_claims")
+        .and_then(|value| value.as_u64())
+        .unwrap_or(assessments.len() as u64);
+    let unstaged_facts = aggregate
+        .get("unstaged_facts")
+        .and_then(|value| value.as_u64())
+        .unwrap_or(0);
+    json_response(serde_json::json!({
+        "schema": WAM_API_SCHEMA,
+        "run_id": run_id,
+        "data": {
+            "assessments": assessments,
+            "coverage": coverage,
+            "staged_claims": staged_claims,
+            "unstaged_facts": unstaged_facts,
+            "research_preview": "g0_only",
+            // Live capture has no certified AuthoritySnapshot, so no WAM rule
+            // can be actionable until G4. This is a constant, not a computed
+            // threshold.
+            "live_actionable": false,
+        },
+        "diagnostics": research_diagnostics("responsibility_db", "g0_only", None),
+    }))
+}
+
+fn serve_research_cers(db_path: Option<&Path>, run_id: &str) -> Response<Full<Bytes>> {
+    use crate::responsibility::cers::{CERS_API_SCHEMA, summarize};
+    let Some(db_path) = db_path else {
+        return research_unavailable(
+            CERS_API_SCHEMA,
+            run_id,
+            "no_responsibility_db",
+            serde_json::json!({"certificates": [], "summary": null}),
+        );
+    };
+    let reader = match crate::responsibility::persistence::PersistenceReader::open(
+        &db_path.to_string_lossy(),
+    ) {
+        Ok(reader) => reader,
+        Err(error) => {
+            return research_unavailable(
+                CERS_API_SCHEMA,
+                run_id,
+                "unreadable_responsibility_db",
+                serde_json::json!({"certificates": [], "summary": null, "detail": error.to_string()}),
+            );
+        }
+    };
+    let certificates = match reader.get_cers_certificates(run_id) {
+        Ok(certificates) => certificates,
+        Err(error) => {
+            return research_unavailable(
+                CERS_API_SCHEMA,
+                run_id,
+                "cers_projection_unreadable",
+                serde_json::json!({"certificates": [], "summary": null, "detail": error.to_string()}),
+            );
+        }
+    };
+    let summary_payload = reader
+        .get_analysis_checkpoint(run_id, "cers_summary")
+        .ok()
+        .flatten()
+        .map(|(_, payload)| payload);
+    let Some(summary_payload) = summary_payload else {
+        return research_unavailable(
+            CERS_API_SCHEMA,
+            run_id,
+            "research_plane_not_persisted",
+            serde_json::json!({"certificates": certificates, "summary": null}),
+        );
+    };
+    let summary = serde_json::to_value(summarize(&certificates)).unwrap_or(summary_payload);
+    json_response(serde_json::json!({
+        "schema": CERS_API_SCHEMA,
+        "run_id": run_id,
+        "data": {
+            "certificates": certificates,
+            "summary": summary,
+        },
+        "diagnostics": research_diagnostics("responsibility_db", "g0_only", None),
+    }))
+}
+
+async fn serve_live_calls(
+    log_file: Option<&str>,
+) -> std::result::Result<Response<Full<Bytes>>, Infallible> {
+    match live_events_path(log_file) {
+        Some(path) => crate::server::calls::serve_calls_artifact(&path, LIVE_RUN_ID, true).await,
+        None => Ok(not_found_json(json_error(
+            "artifact_unavailable",
+            LIVE_RUN_ID,
+            "events",
+        ))),
     }
 }
 
@@ -1445,6 +2441,24 @@ async fn serve_run_events_api(
     serve_events_file(&events_path, run_id).await
 }
 
+async fn serve_run_calls_api(
+    run_dir: &Path,
+) -> std::result::Result<Response<Full<Bytes>>, Infallible> {
+    let run_id = run_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("unknown-run");
+    let Some(events_path) = resolve_events_artifact_path(run_dir) else {
+        return Ok(not_found_json(json_error(
+            "artifact_unavailable",
+            run_id,
+            "events",
+        )));
+    };
+
+    crate::server::calls::serve_calls_artifact(&events_path, run_id, false).await
+}
+
 async fn serve_events_file(
     events_path: &Path,
     run_id: &str,
@@ -1814,37 +2828,63 @@ fn serve_live() -> Response<Full<Bytes>> {
         .unwrap()
 }
 
+/// Serve GET /metrics: Prometheus text exposition (bounded label whitelist;
+/// no run_id/session_id labels). See `telemetry::metrics`.
+fn serve_metrics() -> Response<Full<Bytes>> {
+    let body = metrics::render_prometheus();
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+        .header("Cache-Control", "no-cache, no-store")
+        .body(Full::new(Bytes::from(body)))
+        .unwrap()
+}
+
 /// Serve GET /ready: pipeline readiness check.
 ///
 /// Returns HTTP 200 when the pipeline has processed at least one event.
 /// Returns HTTP 503 (Service Unavailable) during initial startup or drain.
-fn serve_ready(health_state: Option<&Arc<Mutex<HealthState>>>) -> Response<Full<Bytes>> {
-    // No producer means readiness cannot be asserted. Answering 200 with
-    // `pipeline_metrics: unavailable` told every orchestrator "ready" while
-    // nothing had been observed; the honest answer is 503 + the reason.
+fn serve_ready(
+    health_state: Option<&Arc<Mutex<HealthState>>>,
+    projection_ready: bool,
+) -> Response<Full<Bytes>> {
+    // The read model is a first-class readiness condition: /health can be
+    // "healthy" while a cold projection is still warming.
+    if !projection_ready {
+        return Response::builder()
+            .status(StatusCode::SERVICE_UNAVAILABLE)
+            .header("Content-Type", "application/json")
+            .header("Cache-Control", "no-cache, no-store, must-revalidate")
+            .header("Retry-After", "1")
+            .body(Full::new(Bytes::from(
+                serde_json::json!({
+                    "status": "warming",
+                    "reason": "telemetry projection has not published a snapshot yet",
+                    "projection": "warming"
+                })
+                .to_string(),
+            )))
+            .unwrap();
+    }
+    // The read model is the readiness contract for the HTTP API. A terminal
+    // consumer (record mode) may lag behind the projection or be absent in a
+    // `trace --server --capture-only` process; requiring its counter made
+    // `/ready` answer 503 forever in server-only mode even though every
+    // telemetry endpoint was serving a published snapshot. Use the terminal
+    // only as a degradation signal once it has actually processed events.
     let (ready, metrics) = match health_state.and_then(|hs| hs.lock().ok()) {
         Some(guard) => match &guard.terminal {
+            // Record mode wires a terminal consumer; readiness must not claim
+            // success before it has processed the stream.
             Some(terminal) => (
                 terminal.lock().is_ok_and(|terminal| terminal.is_ready()),
                 "terminal_consumer",
             ),
             None => (guard.ready, "available"),
         },
-        None => {
-            return Response::builder()
-                .status(StatusCode::SERVICE_UNAVAILABLE)
-                .header("Content-Type", "application/json")
-                .header("Cache-Control", "no-cache, no-store, must-revalidate")
-                .body(Full::new(Bytes::from(
-                    serde_json::json!({
-                        "status": "unavailable",
-                        "pipeline_metrics": "unavailable",
-                        "reason": "no StageMetrics producer is wired"
-                    })
-                    .to_string(),
-                )))
-                .unwrap();
-        }
+        // No StageMetrics producer is wired (server-only mode): the published
+        // projection is the only honest readiness evidence we have.
+        None => (true, "unavailable"),
     };
 
     if ready {
@@ -1985,12 +3025,419 @@ fn compute_overall_status(state: &HealthState) -> HealthStatus {
     }
 }
 
-fn json_response(value: serde_json::Value) -> Response<Full<Bytes>> {
+pub(super) fn json_response(value: serde_json::Value) -> Response<Full<Bytes>> {
     Response::builder()
         .status(StatusCode::OK)
         .header("Content-Type", "application/json")
         .body(Full::new(Bytes::from(value.to_string())))
         .unwrap()
+}
+
+// ── OTLP import/export (ADR-0026 posture) ───────────────────────────────────
+
+/// Loopback-only `POST /v1/traces`. This is an *import* surface, not a second
+/// daemon: the payload is bounded, converted into the existing projection
+/// DTOs and installed into the runtime import slots.
+async fn maybe_serve_otlp_import(
+    req: Request<hyper::body::Incoming>,
+    peer_is_loopback: bool,
+    enabled: bool,
+) -> Option<std::result::Result<Response<BoxBody<Bytes, hyper::Error>>, Infallible>> {
+    if req.method() != Method::POST || req.uri().path() != "/v1/traces" {
+        return None;
+    }
+    let started = Instant::now();
+    let response = if !peer_is_loopback {
+        otlp_error_response(
+            StatusCode::FORBIDDEN,
+            "forbidden_peer",
+            "OTLP import is loopback-only",
+            None,
+        )
+    } else if !enabled {
+        otlp_error_response(
+            StatusCode::NOT_FOUND,
+            "otlp_import_disabled",
+            "set MTL_OTLP_IMPORT=1 to enable POST /v1/traces",
+            None,
+        )
+    } else {
+        let limited = http_body_util::Limited::new(req.into_body(), otlp::DEFAULT_MAX_IMPORT_BYTES);
+        match BodyExt::collect(limited).await {
+            Err(_) => otlp_error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+                "OTLP payload exceeds the bound",
+                Some(json!({"limit": otlp::DEFAULT_MAX_IMPORT_BYTES})),
+            ),
+            Ok(collected) => {
+                let bytes = collected.to_bytes();
+                let options = otlp::ImportOptions {
+                    source_name: "otlp-http".to_string(),
+                    max_bytes: otlp::DEFAULT_MAX_IMPORT_BYTES,
+                    ..otlp::ImportOptions::default()
+                };
+                match otlp::import_traces_json(&bytes, &options) {
+                    Ok(result) => {
+                        let run_id = result.run_id.clone();
+                        let span_count = result.span_count;
+                        runtime::install_import(&run_id, result.as_projected_run());
+                        log::info!("📥 OTLP import accepted run_id={run_id} spans={span_count}");
+                        json_response(json!({}))
+                    }
+                    Err(error) => match error {
+                        otlp::ImportError::PayloadTooLarge { limit, actual } => {
+                            otlp_error_response(
+                                StatusCode::PAYLOAD_TOO_LARGE,
+                                "payload_too_large",
+                                "OTLP payload exceeds the bound",
+                                Some(json!({"limit": limit, "actual": actual})),
+                            )
+                        }
+                        otlp::ImportError::TooManySpans { limit, actual } => otlp_error_response(
+                            StatusCode::BAD_REQUEST,
+                            "too_many_spans",
+                            "OTLP payload has too many spans",
+                            Some(json!({"limit": limit, "actual": actual})),
+                        ),
+                        otlp::ImportError::NotOtlp(reason) => {
+                            otlp_error_response(StatusCode::BAD_REQUEST, "not_otlp", reason, None)
+                        }
+                        otlp::ImportError::InvalidJson(message) => otlp_error_response(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_json",
+                            &message,
+                            None,
+                        ),
+                        otlp::ImportError::Invalid(message) => otlp_error_response(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_payload",
+                            &message,
+                            None,
+                        ),
+                        otlp::ImportError::Io(message) => otlp_error_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "io_error",
+                            &message,
+                            None,
+                        ),
+                    },
+                }
+            }
+        }
+    };
+    metrics::record_http(
+        MetricsRoute::OtlpTraces,
+        response.status().as_u16(),
+        started.elapsed(),
+    );
+    Some(Ok(boxed_full(response)))
+}
+
+fn otlp_error_response(
+    status: StatusCode,
+    error: &str,
+    message: &str,
+    details: Option<serde_json::Value>,
+) -> Response<Full<Bytes>> {
+    let mut body = json!({"error": error, "message": message});
+    if let Some(details) = details {
+        body["details"] = details;
+    }
+    Response::builder()
+        .status(status)
+        .header("Content-Type", "application/json")
+        .body(Full::new(Bytes::from(body.to_string())))
+        .unwrap()
+}
+
+/// One-shot export when `MTL_OTLP_EXPORT` is set. No retry, no second daemon:
+/// a write failure or a partial-success outcome is logged and left at that.
+fn export_otlp_once(projected: &crate::telemetry::ProjectedRun, export_path: &Path) {
+    let options = otlp::ExportOptions {
+        source: "artifact".to_string(),
+        ..otlp::ExportOptions::default()
+    };
+    let outcome = match otlp::export_run(projected, &options) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            log::warn!("OTLP export skipped: {error}");
+            return;
+        }
+    };
+    let payload = match outcome.to_json_string() {
+        Ok(payload) => payload,
+        Err(error) => {
+            log::error!("OTLP export serialization failed: {error}");
+            return;
+        }
+    };
+    if let Some(parent) = export_path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(error) = std::fs::create_dir_all(parent)
+    {
+        log::error!("OTLP export directory creation failed: {error}");
+        return;
+    }
+    if let Err(error) = std::fs::write(export_path, payload) {
+        log::error!("OTLP export write failed: {error}");
+        return;
+    }
+    let manifest_path = export_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join("export-manifest.json");
+    let manifest = json!({
+        "schema": "mtagentlens.otlp-export-manifest/v1",
+        "otlp_spec_version": outcome.otlp_spec_version,
+        "posture": outcome.posture.as_str(),
+        "telemetry_spans": outcome.telemetry_spans,
+        "genai_spans": outcome.genai_spans,
+        "rejected_spans": outcome.rejected_spans,
+        "rejection_reasons": outcome.rejection_reasons,
+        "run_id": projected.run_id,
+        "source": "artifact",
+        "payload_path": export_path.display().to_string(),
+    });
+    if let Err(error) = std::fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&manifest).unwrap_or_default(),
+    ) {
+        log::error!("OTLP export manifest write failed: {error}");
+        return;
+    }
+    if outcome.rejected_spans > 0 {
+        // Partial success is NOT retried: report it and keep the first result.
+        log::warn!(
+            "OTLP export partial_success rejected_spans={} reasons={:?}",
+            outcome.rejected_spans,
+            outcome.rejection_reasons
+        );
+    }
+    log::info!(
+        "📤 OTLP export wrote {} spans to {} (manifest {})",
+        outcome.total_spans(),
+        export_path.display(),
+        manifest_path.display()
+    );
+}
+
+// ── streaming events (NDJSON) ───────────────────────────────────────────────
+
+/// Stream `/api/events` and `/api/runs/:id/events` as chunked NDJSON instead of
+/// building one giant `Value::Array`. A 1 GB artifact must never be read into
+/// memory just to replay it (ADR-0023 §2).
+///
+/// Returns `None` when the request is not an events stream so the caller falls
+/// through to the regular JSON router.
+async fn maybe_stream_events(
+    req: &Request<hyper::body::Incoming>,
+    log_file: &Option<String>,
+) -> Option<std::result::Result<Response<BoxBody<Bytes, hyper::Error>>, Infallible>> {
+    if req.method() != Method::GET {
+        return None;
+    }
+    if !host_is_allowed(
+        req.headers()
+            .get(hyper::header::HOST)
+            .and_then(|value| value.to_str().ok()),
+    ) {
+        return Some(Ok(boxed_full(forbidden_host_response())));
+    }
+    let path = req.uri().path();
+    let (artifact, run_id) = if path == "/api/events" {
+        (PathBuf::from(log_file.as_deref()?), LIVE_RUN_ID.to_string())
+    } else {
+        let route = match_run_route(path)?;
+        if !matches!(route.resource, RunResource::Events) {
+            return None;
+        }
+        if route.run_id == LIVE_RUN_ID {
+            (PathBuf::from(log_file.as_deref()?), LIVE_RUN_ID.to_string())
+        } else {
+            let run_dir = resolve_run_dir(route.run_id).ok()?;
+            (
+                resolve_events_artifact_path(&run_dir)?,
+                route.run_id.to_string(),
+            )
+        }
+    };
+    Some(stream_events_artifact(artifact, run_id, req.headers()).await)
+}
+
+fn artifact_etag(path: &Path) -> Option<String> {
+    let metadata = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let mtime_ns =
+            i128::from(metadata.mtime()) * 1_000_000_000 + i128::from(metadata.mtime_nsec());
+        Some(format!(
+            "W/\"{:x}-{:x}-{:x}-{:x}\"",
+            metadata.dev(),
+            metadata.ino(),
+            metadata.len(),
+            mtime_ns
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        let modified_ns = metadata
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_nanos();
+        Some(format!("W/\"-{}-{modified_ns}\"", metadata.len()))
+    }
+}
+
+fn if_none_match(headers: &hyper::header::HeaderMap) -> Option<&str> {
+    headers
+        .get(hyper::header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+}
+
+async fn stream_events_artifact(
+    path: PathBuf,
+    run_id: String,
+    headers: &hyper::header::HeaderMap,
+) -> std::result::Result<Response<BoxBody<Bytes, hyper::Error>>, Infallible> {
+    let etag = artifact_etag(&path);
+    if let (Some(etag), Some(candidates)) = (etag.as_deref(), if_none_match(headers)) {
+        let matched = candidates
+            .split(',')
+            .map(str::trim)
+            .any(|candidate| candidate == etag || candidate == "*");
+        if matched {
+            let empty =
+                BodyExt::boxed(Full::new(Bytes::new()).map_err(|never: Infallible| match never {}));
+            return Ok(Response::builder()
+                .status(StatusCode::NOT_MODIFIED)
+                .header(hyper::header::ETAG, etag)
+                .header("Cache-Control", "no-cache")
+                .body(empty)
+                .unwrap());
+        }
+    }
+    let file = match tokio::fs::File::open(&path).await {
+        Ok(file) => file,
+        Err(err) => {
+            return Ok(boxed_full(internal_error_json(format!(
+                "failed to read events artifact: {err}"
+            ))));
+        }
+    };
+    metrics::record_stream_response();
+    let reader = tokio::io::BufReader::new(file);
+    let stream_run_id = run_id.clone();
+    let stream = async_stream::stream! {
+        let mut lines = reader.lines();
+        let mut index: u64 = 0;
+        loop {
+            match lines.next_line().await {
+                Ok(Some(line)) => {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    index += 1;
+                    let frame = match serde_json::from_str::<Value>(&line) {
+                        Ok(mut value) => {
+                            if let Some(object) = value.as_object_mut() {
+                                object.insert(
+                                    "id".to_string(),
+                                    Value::String(format!("{stream_run_id}:{index}")),
+                                );
+                            }
+                            let mut bytes = value.to_string().into_bytes();
+                            bytes.push(b'\n');
+                            bytes
+                        }
+                        Err(_) => format!(
+                            "{{\"error\":\"invalid_event_line\",\"line\":{index}}}\n"
+                        )
+                        .into_bytes(),
+                    };
+                    yield Ok::<Frame<Bytes>, hyper::Error>(Frame::data(Bytes::from(frame)));
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    yield Ok(Frame::data(Bytes::from(format!(
+                        "{{\"error\":\"events_stream_failed\",\"message\":\"{err}\"}}\n"
+                    ))));
+                    break;
+                }
+            }
+        }
+    };
+    let body = BodyExt::boxed(StreamBody::new(stream));
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", "application/x-ndjson")
+        .header(
+            "Cache-Control",
+            if run_id == LIVE_RUN_ID {
+                "no-cache, no-store"
+            } else {
+                "public, max-age=60"
+            },
+        )
+        .header("X-MtL-Stream-Format", "ndjson")
+        .header(hyper::header::VARY, "accept-encoding");
+    if let Some(etag) = etag {
+        builder = builder.header(hyper::header::ETAG, etag);
+    }
+    Ok(builder.body(body).unwrap())
+}
+
+/// Compress a JSON response with gzip when the client advertises support and
+/// the payload is large enough to matter. Large telemetry projections (spans
+/// can be multi-megabyte on pathological runs) otherwise saturate the loopback
+/// link and the browser's JSON parser.
+pub(super) fn maybe_gzip_json(
+    response: Response<Full<Bytes>>,
+    accept_gzip: bool,
+) -> Response<Full<Bytes>> {
+    const MIN_COMPRESS_BYTES: usize = 1024;
+    if !accept_gzip {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let is_json = parts
+        .headers
+        .get(hyper::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("application/json"));
+    if !is_json || parts.headers.contains_key(hyper::header::CONTENT_ENCODING) {
+        return Response::from_parts(parts, body);
+    }
+    let Some(bytes) = body.into_inner() else {
+        return Response::from_parts(parts, Full::new(Bytes::new()));
+    };
+    if bytes.len() < MIN_COMPRESS_BYTES {
+        metrics::record_compression_skipped();
+        return Response::from_parts(parts, Full::new(bytes));
+    }
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    if encoder.write_all(&bytes).is_err() {
+        return Response::from_parts(parts, Full::new(bytes));
+    }
+    let Ok(compressed) = encoder.finish() else {
+        return Response::from_parts(parts, Full::new(bytes));
+    };
+    if compressed.len() >= bytes.len() {
+        metrics::record_compression_skipped();
+        return Response::from_parts(parts, Full::new(bytes));
+    }
+    metrics::record_compression(bytes.len(), compressed.len());
+    parts
+        .headers
+        .insert(hyper::header::CONTENT_ENCODING, "gzip".parse().unwrap());
+    parts
+        .headers
+        .insert(hyper::header::VARY, "accept-encoding".parse().unwrap());
+    Response::from_parts(parts, Full::new(Bytes::from(compressed)))
 }
 
 fn not_found_json(value: serde_json::Value) -> Response<Full<Bytes>> {
@@ -2042,20 +3489,24 @@ fn json_error(error: &str, run_id: &str, artifact: &str) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::{
-        handle_request, match_run_route, resolve_responsibility_db_path, resolve_run_dir,
-        serve_alerts_api, serve_asset, serve_events_api, serve_live_events_api, serve_run_db_api,
-        serve_run_evaluation_api, serve_run_events_api, serve_run_evidence_api,
-        serve_run_graph_api, serve_run_snapshots_api, serve_run_summary_api, serve_runs_index_api,
+        RETENTION_POLICY_OVERRIDE, authorized, handle_request, json_response, match_run_route,
+        maybe_gzip_json, requires_auth, resolve_responsibility_db_path, resolve_run_dir,
+        serve_alerts_api, serve_asset, serve_events_api, serve_live_events_api,
+        serve_run_calls_api, serve_run_db_api, serve_run_evaluation_api, serve_run_events_api,
+        serve_run_evidence_api, serve_run_graph_api, serve_run_snapshots_api,
+        serve_run_summary_api, serve_runs_index_api, unauthorized_response, validate_bind_security,
     };
     use crate::server::assets::FrontendAssets;
-    use http_body_util::{BodyExt, Empty};
+    use crate::server::retention;
+    use http_body_util::{BodyExt, Empty, Full};
+    use hyper::body::{Body as _, Bytes};
     use hyper::client::conn::http1 as client_http1;
     use hyper::server::conn::http1;
     use hyper::service::service_fn;
-    use hyper::{Method, Request, StatusCode};
+    use hyper::{Method, Request, Response, StatusCode};
     use hyper_util::rt::TokioIo;
     use serde_json::{Value, json};
-    use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock};
     use tempfile::{NamedTempFile, TempDir};
     use tokio::io::duplex;
     use tokio::sync::broadcast;
@@ -2070,14 +3521,14 @@ mod tests {
             HealthState::new(HashMap::new()).with_terminal(terminal.clone()),
         ));
         assert_eq!(
-            serve_ready(Some(&state)).status(),
+            serve_ready(Some(&state), true).status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
         terminal
             .lock()
             .unwrap()
             .record_processed(std::time::Duration::from_micros(20), 0, 0);
-        assert_eq!(serve_ready(Some(&state)).status(), StatusCode::OK);
+        assert_eq!(serve_ready(Some(&state), true).status(), StatusCode::OK);
         let body = serve_health(Some(&state))
             .into_body()
             .collect()
@@ -2093,7 +3544,7 @@ mod tests {
         assert!(body["capture_quality"]["sources"].is_object());
         terminal.lock().unwrap().stopped = true;
         assert_eq!(
-            serve_ready(Some(&state)).status(),
+            serve_ready(Some(&state), true).status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
     }
@@ -2132,20 +3583,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn head_asset_returns_headers_without_a_body() {
-        let assets = Arc::new(FrontendAssets::new().unwrap());
-        let response = serve_asset(assets, "/console.html", true).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert!(response.headers().get("content-length").is_some());
-        let body = response.into_body().collect().await.unwrap().to_bytes();
-        assert!(body.is_empty(), "HEAD must not send a body");
-    }
-    #[tokio::test]
     async fn serve_live_events_api_streams_raw_event_frames() {
         use crate::framework::core::Event;
-        // http_body::Body 经 hyper::body::Body re-export
-        use hyper::body::Body as _;
-
         let (event_tx, _event_rx) = broadcast::channel::<Event>(16);
         let (alert_tx, _alert_rx) = broadcast::channel::<
             crate::responsibility::types::alert_types::ResponsibilityAlert,
@@ -2350,7 +3789,7 @@ mod tests {
         fixture.write_evaluation(json!({"ok": true}));
         fixture.write_alerts_db(&[]);
         fixture.write_correlation_evidence_db(&[]);
-        let _test_lock = test_env_lock();
+        let _test_lock = test_env_lock_async().await;
         let _guard = fixture.enter_repo_root();
 
         let response = issue_get("/api/runs").await;
@@ -2399,7 +3838,7 @@ mod tests {
                 "description": "Alpha scenario"
             }),
         );
-        let _test_lock = test_env_lock();
+        let _test_lock = test_env_lock_async().await;
         let _guard = fixture.enter_repo_root();
 
         let response = issue_get("/api/scenarios").await;
@@ -2438,7 +3877,7 @@ mod tests {
             "scenario_ids": [],
             "state": "completed"
         }));
-        let _test_lock = test_env_lock();
+        let _test_lock = test_env_lock_async().await;
         let _guard = older.enter_repo_root();
 
         let response = issue_get("/api/runs").await;
@@ -2457,7 +3896,7 @@ mod tests {
         }));
         let malformed = RunFixture::new_in_repo(&valid.repo_root, "broken-run");
         malformed.write_raw_summary("{not-json");
-        let _test_lock = test_env_lock();
+        let _test_lock = test_env_lock_async().await;
         let _guard = valid.enter_repo_root();
 
         let response = issue_get("/api/runs").await;
@@ -2501,7 +3940,7 @@ mod tests {
                 "description": "Alpha scenario"
             }),
         );
-        let _test_lock = test_env_lock();
+        let _test_lock = test_env_lock_async().await;
         let _guard = fixture.enter_repo_root();
 
         let response = issue_get("/api/scenarios").await;
@@ -2527,6 +3966,13 @@ mod tests {
         assert!(match_run_route("/api/events").is_none());
         assert!(match_run_route("/api/runs/test-run").is_some());
         assert!(match_run_route("/api/runs/test-run/events").is_some());
+        assert_eq!(
+            match_run_route("/api/runs/test-run/calls")
+                .map(|route| matches!(route.resource, super::RunResource::Calls)),
+            Some(true)
+        );
+        assert!(match_run_route("/api/runs/test-run/calls/extra").is_none());
+        assert!(match_run_route("/api/runs/../calls").is_none());
         assert_eq!(
             match_run_route("/api/runs/test-run/graph")
                 .map(|route| matches!(route.resource, super::RunResource::Graph)),
@@ -2725,7 +4171,7 @@ mod tests {
         .unwrap();
 
         let _guard = fixture.enter_repo_root();
-        let response = serve_runs_index_api().await.unwrap();
+        let response = serve_runs_index_api(None).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let value: Value = serde_json::from_slice(&body).unwrap();
@@ -2747,7 +4193,7 @@ mod tests {
         }));
         fixture.write_evaluation(json!({"ok": true}));
         fixture.write_alerts_db(&[]);
-        let _test_lock = test_env_lock();
+        let _test_lock = test_env_lock_async().await;
         let _guard = fixture.enter_repo_root();
 
         let response = issue_get("/api/runs/test-run").await;
@@ -2798,7 +4244,7 @@ mod tests {
         let malformed = RunFixture::new_in_repo(&fixture.repo_root, "run-2026-04-28-z");
         malformed.write_raw_summary("{not-json");
 
-        let _test_lock = test_env_lock();
+        let _test_lock = test_env_lock_async().await;
         let _guard = fixture.enter_repo_root();
 
         let response = issue_get("/api/runs/active").await;
@@ -2832,7 +4278,7 @@ mod tests {
     async fn handle_request_routes_active_run_returns_no_active_run_when_no_valid_runs_exist() {
         let fixture = RunFixture::new("broken-run");
         fixture.write_raw_summary("{not-json");
-        let _test_lock = test_env_lock();
+        let _test_lock = test_env_lock_async().await;
         let _guard = fixture.enter_repo_root();
 
         let response = issue_get("/api/runs/active").await;
@@ -2856,7 +4302,7 @@ mod tests {
             "status": "failed"
         }));
 
-        let _test_lock = test_env_lock();
+        let _test_lock = test_env_lock_async().await;
         let _guard = fixture.enter_repo_root();
 
         let response = issue_get("/api/runs/active").await;
@@ -2893,7 +4339,7 @@ mod tests {
             "scenario_ids": ["scenario-a"],
             "score": 0.75
         }));
-        let _test_lock = test_env_lock();
+        let _test_lock = test_env_lock_async().await;
         let _guard = fixture.enter_repo_root();
 
         let response = issue_get("/api/runs/test-run/evaluation").await;
@@ -3195,7 +4641,7 @@ mod tests {
             "scenario_ids": [],
             "state": "completed"
         }));
-        let _test_lock = test_env_lock();
+        let _test_lock = test_env_lock_async().await;
         let _guard = fixture.enter_repo_root();
 
         let response = issue_get("/api/runs/active").await;
@@ -3205,7 +4651,7 @@ mod tests {
     #[tokio::test]
     async fn live_run_is_active_and_serves_its_alerts() {
         let fixture = RunFixture::new("live-fixture");
-        let _test_lock = test_env_lock();
+        let _test_lock = test_env_lock_async().await;
         let _guard = fixture.enter_repo_root();
         // `record` writes both artifacts in the working directory.
         std::fs::write(fixture.repo_root.join("record.log"), "{\"timestamp\":1}\n").unwrap();
@@ -3310,7 +4756,7 @@ mod tests {
             "action_hint": "test action"
         })]);
 
-        let _test_lock = test_env_lock();
+        let _test_lock = test_env_lock_async().await;
         let _guard = fixture.enter_repo_root();
 
         let response = issue_get("/api/runs/test-run/alerts").await;
@@ -3440,7 +4886,7 @@ mod tests {
             "scenario_ids": ["scenario-a"],
             "status": "completed"
         }));
-        let _test_lock = test_env_lock();
+        let _test_lock = test_env_lock_async().await;
         let _guard = fixture.enter_repo_root();
 
         // The route served the retired causal schema; it is gone rather than
@@ -3532,7 +4978,7 @@ mod tests {
             "comm": "runner",
             "data": {"event": "EXEC"}
         })]);
-        let _test_lock = test_env_lock();
+        let _test_lock = test_env_lock_async().await;
         let _guard = fixture.enter_repo_root();
 
         let response = issue_get("/api/runs/test-run/events").await;
@@ -3735,6 +5181,135 @@ mod tests {
             })
         );
     }
+    fn call_observation_fixture() -> Value {
+        json!({
+            "schema": "mtagentlens.call-observation/v1",
+            "protocol": "anthropic",
+            "kind": "llm_response",
+            "status": "completed",
+            "model": "synthetic-model",
+            "operation": "generate",
+            "response_id": "synthetic-response",
+            "rpc_id": null,
+            "input_tokens": 10,
+            "output_tokens": 2,
+            "cache_creation_input_tokens": null,
+            "cache_read_input_tokens": null,
+            "tool_names": ["Read"],
+            "tool_calls": [{
+                "id": "toolu_1",
+                "name": "Read",
+                "index": null,
+                "arguments_digest": "ef8caadddd0125d1b6730e1a83de06170c57977fa2e9f0ffbcba36e2d182241d"
+            }],
+            "arguments_digest": null,
+            "finish_reasons": ["tool_use"],
+            "streaming": false,
+            "latency_ns": null,
+            "ttft_ns": null
+        })
+    }
+
+    fn calls_event_fixture() -> Value {
+        json!({
+            "timestamp_ns": 1_700_000_000_000_000_000u64,
+            "pid": 42,
+            "comm": "synthetic-agent",
+            "source": "http_parser",
+            "data": { "call_observations": [call_observation_fixture()] }
+        })
+    }
+
+    #[tokio::test]
+    async fn archived_calls_route_returns_the_bounded_annotation_snapshot() {
+        let fixture = RunFixture::new("test-run");
+        fixture.write_summary(json!({
+            "run_id": "test-run",
+            "scenario_ids": ["scenario-a"],
+            "status": "completed"
+        }));
+        let event = serde_json::to_string(&calls_event_fixture()).unwrap();
+        fixture.write_raw_trace_log(&format!("{event}\n"));
+
+        let _test_lock = test_env_lock_async().await;
+        let _guard = fixture.enter_repo_root();
+        // Keep process-global environment guards outside the async future.
+        {
+            let response = issue_get("/api/runs/test-run/calls").await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                read_json_body(response).await,
+                json!({
+                    "schema": "mtagentlens.calls/v1",
+                    "scope": "events_artifact",
+                    "observations": [{
+                        "id": "test-run:1:0",
+                        "timestamp_ns": "1700000000000000000",
+                        "pid": 42,
+                        "comm": "synthetic-agent",
+                        "source": "http_parser",
+                        "observation": call_observation_fixture()
+                    }],
+                    "total_observations": 1,
+                    "omitted_observations": 0,
+                    "incomplete_tail": false,
+                    "rotated_logs_included": false
+                })
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_archived_calls_artifact_returns_explicit_unavailable_response() {
+        let fixture = RunFixture::new("test-run");
+        fixture.write_summary(json!({
+            "run_id": "test-run",
+            "scenario_ids": ["scenario-a"],
+            "status": "completed"
+        }));
+
+        let response = serve_run_calls_api(fixture.run_dir()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            read_json_body(response).await,
+            json!({
+                "error": "artifact_unavailable",
+                "run_id": "test-run",
+                "artifact": "events"
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn live_calls_route_uses_the_growing_events_artifact_without_a_db() {
+        let fixture = RunFixture::new("live-calls");
+        let _test_lock = test_env_lock_async().await;
+        let _guard = fixture.enter_repo_root();
+        let event = serde_json::to_string(&calls_event_fixture()).unwrap();
+        std::fs::write(
+            fixture.repo_root.join("record.log"),
+            format!("{event}\n{{\"timestamp_ns\":1700000000000000000,\"pid\":42"),
+        )
+        .unwrap();
+
+        // No responsibility DB exists: calls must still be served live.
+        // Keep process-global environment guards outside the async future.
+        {
+            let response = issue_get_with_log("/api/runs/live/calls", Some("record.log")).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = read_json_body(response).await;
+            assert_eq!(body["scope"], "events_artifact");
+            assert_eq!(body["total_observations"], 1);
+            assert_eq!(body["incomplete_tail"], true);
+
+            let response =
+                super::serve_live_resource(super::RunResource::Calls, Some("missing.log"))
+                    .await
+                    .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+    }
+
     #[tokio::test]
     async fn get_run_summary_returns_minimal_summary_payload_from_summary_json() {
         let fixture = RunFixture::new("test-run");
@@ -3772,10 +5347,10 @@ mod tests {
     /// A run summary must report its own verdict. The query used to ignore the
     /// requested run id and return the first non-null decision in the database,
     /// so an imported multi-run database attributed one run's verdict to another.
-    #[test]
-    fn final_verdict_is_scoped_to_the_requested_run() {
+    #[tokio::test]
+    async fn final_verdict_is_scoped_to_the_requested_run() {
         let fixture = RunFixture::new("run-b");
-        let _test_lock = test_env_lock();
+        let _test_lock = test_env_lock_async().await;
         let _guard = fixture.enter_repo_root();
         let db_path = fixture
             .run_dir()
@@ -3837,10 +5412,10 @@ mod tests {
         assert_eq!(aliased["alert_id"], "alert-single");
     }
 
-    #[test]
-    fn resolve_run_dir_maps_run_id_to_env_runs_directory() {
+    #[tokio::test]
+    async fn resolve_run_dir_maps_run_id_to_env_runs_directory() {
         let fixture = RunFixture::new("test-run");
-        let _test_lock = test_env_lock();
+        let _test_lock = test_env_lock_async().await;
         let _guard = fixture.enter_repo_root();
 
         let run_dir = resolve_run_dir("test-run").unwrap();
@@ -4094,15 +5669,28 @@ mod tests {
         }
     }
 
+    // `current_dir` is process-global. These tests each point it at their own
+    // fixture repo, so without a lock they race: one test can restore a
+    // directory that another test already deleted. Hold this for the whole
+    // lifetime of the guard.
+    static REPO_ROOT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     struct RepoRootGuard {
         previous: std::path::PathBuf,
+        _lock: std::sync::MutexGuard<'static, ()>,
     }
 
     impl RepoRootGuard {
         fn set(path: &std::path::Path) -> Self {
+            let lock = REPO_ROOT_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let previous = std::env::current_dir().unwrap();
             std::env::set_current_dir(path).unwrap();
-            Self { previous }
+            Self {
+                previous,
+                _lock: lock,
+            }
         }
     }
 
@@ -4112,9 +5700,17 @@ mod tests {
         }
     }
 
-    async fn issue_get(path: &str) -> hyper::Response<hyper::body::Incoming> {
+    async fn issue_get(path: &str) -> hyper::Response<Full<Bytes>> {
+        issue_get_with_log(path, None).await
+    }
+
+    async fn issue_get_with_log(
+        path: &str,
+        log_file: Option<&str>,
+    ) -> hyper::Response<Full<Bytes>> {
         let assets = Arc::new(FrontendAssets::new().unwrap());
         let (sender, _) = broadcast::channel(1);
+        let server_log_file = log_file.map(str::to_string);
 
         let (client_io, server_io) = duplex(4096);
         let server_assets = assets.clone();
@@ -4128,7 +5724,7 @@ mod tests {
                             req,
                             server_assets.clone(),
                             server_sender.clone(),
-                            None,
+                            server_log_file.clone(),
                             None,
                         )
                     }),
@@ -4155,10 +5751,19 @@ mod tests {
             .await
             .unwrap();
 
+        // Drain the body *before* awaiting the connection tasks. The harness
+        // uses a 4 KiB duplex buffer; a response larger than the buffer is
+        // only delivered while the `Incoming` body is polled. Awaiting the
+        // connection first deadlocked any test whose route returned >4 KiB
+        // (a stuck test also starved every other test waiting on the shared
+        // `test_env_lock_async` mutex). Collecting here makes the helper safe
+        // for every response size and keeps the returned type body-generic.
+        let (parts, body) = response.into_parts();
+        let bytes = body.collect().await.unwrap().to_bytes();
         drop(request_sender);
         client.await.unwrap();
         server.await.unwrap();
-        response
+        Response::from_parts(parts, Full::new(bytes))
     }
 
     fn assert_run_bound_payload_is_not_legacy_sample_data(body: &Value) {
@@ -4170,12 +5775,16 @@ mod tests {
         assert!(body.get("comm").is_none());
     }
 
-    fn test_env_lock() -> MutexGuard<'static, ()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        match LOCK.get_or_init(|| Mutex::new(())).lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        }
+    /// Async-aware serialization lock for `#[tokio::test]`s: holding a std
+    /// `MutexGuard` across `.await` blocks the runtime thread and is what
+    /// `clippy::await_holding_lock` flags. The tests need the environment
+    /// (current dir) to stay stable for the whole request, so the guard must
+    /// outlive the await; use the tokio mutex instead of suppressing the lint.
+    async fn test_env_lock_async() -> tokio::sync::MutexGuard<'static, ()> {
+        static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await
     }
 
     async fn read_json_body<B>(response: hyper::Response<B>) -> Value
@@ -4185,5 +5794,567 @@ mod tests {
     {
         let body = response.into_body().collect().await.unwrap().to_bytes();
         serde_json::from_slice(&body).unwrap()
+    }
+
+    fn set_retention_policy_override(policy: Option<retention::PolicyParse>) {
+        *RETENTION_POLICY_OVERRIDE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = policy;
+    }
+
+    fn run_summary(run_id: &str, status: &str, agent: &str, model: &str) -> Value {
+        json!({
+            "run_id": run_id,
+            "scenario_ids": [],
+            "status": status,
+            "agent": agent,
+            "model": model,
+        })
+    }
+
+    #[tokio::test]
+    async fn runs_index_paged_query_limit_cursor_and_diagnostics() {
+        let older = RunFixture::new("20260101-000000-aaaa");
+        older.write_summary(run_summary(
+            "20260101-000000-aaaa",
+            "completed",
+            "codex",
+            "gpt-6.1-sol",
+        ));
+        let newer = RunFixture::new_in_repo(&older.repo_root, "20260102-000000-bbbb");
+        newer.write_summary(run_summary(
+            "20260102-000000-bbbb",
+            "completed",
+            "claude_code",
+            "claude-opus-5-5",
+        ));
+        let _test_lock = test_env_lock_async().await;
+        let _guard = older.enter_repo_root();
+
+        // Page 1: newest first, one row, diagnostics + cursor.
+        let response = issue_get("/api/runs?limit=1").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let page1 = read_json_body(response).await;
+        assert_eq!(page1["schema"], retention::RUNS_INDEX_SCHEMA);
+        assert_eq!(page1["data"].as_array().unwrap().len(), 1);
+        assert_eq!(page1["data"][0]["run_id"], "20260102-000000-bbbb");
+        assert_eq!(page1["exhausted"], false);
+        assert_eq!(page1["diagnostics"]["total"], 2);
+        assert_eq!(page1["diagnostics"]["returned"], 1);
+        assert_eq!(page1["diagnostics"]["truncated"], false);
+        assert_eq!(page1["diagnostics"]["errors"], 0);
+        assert!(page1["diagnostics"]["cache_age_ms"].is_u64());
+        let cursor = page1["next_cursor"].as_str().unwrap().to_string();
+
+        // Page 2: keyset cursor continues without duplicates.
+        let response = issue_get(&format!("/api/runs?limit=1&cursor={cursor}")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let page2 = read_json_body(response).await;
+        assert_eq!(page2["data"][0]["run_id"], "20260101-000000-aaaa");
+        assert_eq!(page2["exhausted"], true);
+        assert_eq!(page2["next_cursor"], Value::Null);
+        assert_eq!(page2["diagnostics"]["total"], 2);
+
+        // Substring query over run id + summary fields (agent/model/status).
+        let response = issue_get("/api/runs?query=claude-opus").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let filtered = read_json_body(response).await;
+        assert_eq!(filtered["data"].as_array().unwrap().len(), 1);
+        assert_eq!(filtered["data"][0]["run_id"], "20260102-000000-bbbb");
+        assert_eq!(filtered["diagnostics"]["total"], 1);
+
+        let response = issue_get("/api/runs?query=no-such-run").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let empty = read_json_body(response).await;
+        assert_eq!(empty["data"].as_array().unwrap().len(), 0);
+        assert_eq!(empty["diagnostics"]["total"], 0);
+        assert_eq!(empty["exhausted"], true);
+
+        // No parameters: legacy bare array, newest first (TUI/frontend picker).
+        let response = issue_get("/api/runs").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let legacy = read_json_body(response).await;
+        assert!(legacy.is_array());
+        assert_eq!(legacy.as_array().unwrap().len(), 2);
+        assert_eq!(legacy[0]["run_id"], "20260102-000000-bbbb");
+    }
+
+    #[tokio::test]
+    async fn runs_index_malformed_params_return_400() {
+        let _test_lock = test_env_lock_async().await;
+        for (path, error) in [
+            ("/api/runs?limit=abc", "invalid_limit"),
+            ("/api/runs?limit=0", "invalid_limit"),
+            ("/api/runs?cursor=%%%bad", "invalid_cursor"),
+            ("/api/runs?cursor=", "invalid_cursor"),
+        ] {
+            let response = issue_get(path).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+            let body = read_json_body(response).await;
+            assert_eq!(body["error"], error, "{path}");
+        }
+        // Oversized limits are clamped, not rejected.
+        let fixture = RunFixture::new("20260105-000000-clamp");
+        fixture.write_summary(run_summary(
+            "20260105-000000-clamp",
+            "completed",
+            "claude_code",
+            "claude-opus-5-5",
+        ));
+        let _guard = fixture.enter_repo_root();
+        let response = issue_get("/api/runs?limit=9999").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = read_json_body(response).await;
+        assert_eq!(body["data"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn runs_index_counts_malformed_summaries_without_failing() {
+        let fixture = RunFixture::new("20260101-000000-good");
+        fixture.write_summary(run_summary(
+            "20260101-000000-good",
+            "completed",
+            "claude_code",
+            "claude-opus-5-5",
+        ));
+        let broken = RunFixture::new_in_repo(&fixture.repo_root, "20260102-000000-broken");
+        broken.write_raw_summary("{not-json");
+        let _test_lock = test_env_lock_async().await;
+        let _guard = fixture.enter_repo_root();
+
+        let response = issue_get("/api/runs?limit=10").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = read_json_body(response).await;
+        assert_eq!(body["data"].as_array().unwrap().len(), 1);
+        assert_eq!(body["data"][0]["run_id"], "20260101-000000-good");
+        assert_eq!(body["diagnostics"]["errors"], 1);
+        assert_eq!(body["diagnostics"]["total"], 1);
+    }
+
+    #[tokio::test]
+    async fn retention_endpoint_is_dry_run_and_never_deletes() {
+        let newest = RunFixture::new("20260103-000000-r3");
+        newest.write_summary(run_summary(
+            "20260103-000000-r3",
+            "completed",
+            "claude_code",
+            "claude-opus-5-5",
+        ));
+        let middle = RunFixture::new_in_repo(&newest.repo_root, "20260102-000000-r2");
+        middle.write_summary(run_summary(
+            "20260102-000000-r2",
+            "completed",
+            "codex",
+            "gpt-6.1-sol",
+        ));
+        let oldest = RunFixture::new_in_repo(&newest.repo_root, "20260101-000000-r1");
+        oldest.write_summary(run_summary(
+            "20260101-000000-r1",
+            "completed",
+            "claude_code",
+            "claude-opus-5-5",
+        ));
+
+        let _test_lock = test_env_lock_async().await;
+        let _guard = newest.enter_repo_root();
+        set_retention_policy_override(Some(retention::PolicyParse {
+            policy: retention::RetentionPolicy {
+                max_runs: Some(1),
+                max_age_days: None,
+                max_bytes: None,
+            },
+            errors: vec![],
+        }));
+
+        let response = issue_get("/api/retention").await;
+        set_retention_policy_override(None);
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = read_json_body(response).await;
+        assert_eq!(body["schema"], retention::RETENTION_SCHEMA);
+        assert_eq!(body["dry_run"], true);
+        assert_eq!(body["deletion_performed"], false);
+        assert!(
+            body["note"]
+                .as_str()
+                .unwrap()
+                .contains("no files were deleted")
+        );
+        assert_eq!(body["policy"]["enabled"], true);
+        assert_eq!(body["policy"]["max_runs"], 1);
+        assert_eq!(body["scanned"]["runs"], 3);
+        assert_eq!(body["eligible"]["count"], 2);
+        assert_eq!(body["candidates"][0]["run_id"], "20260102-000000-r2");
+        assert_eq!(body["candidates"][1]["run_id"], "20260101-000000-r1");
+        assert_eq!(
+            body["candidates"][0]["reasons"],
+            json!(["exceeds_max_run_count"])
+        );
+        assert!(body["eligible"]["bytes"].is_u64());
+
+        // Dry-run guarantee: every fixture still exists after the request.
+        for fixture in [&newest, &middle, &oldest] {
+            assert!(
+                fixture.run_dir().join("summary.json").is_file(),
+                "retention must never delete files"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn retention_endpoint_reports_age_byte_and_policy_errors() {
+        let old = RunFixture::new("20100101-000000-old");
+        old.write_summary(run_summary(
+            "20100101-000000-old",
+            "completed",
+            "claude_code",
+            "claude-opus-5-5",
+        ));
+        old.write_raw_file("blob.bin", "o".repeat(4_000));
+        let new = RunFixture::new_in_repo(&old.repo_root, "20260101-000000-new");
+        new.write_summary(run_summary(
+            "20260101-000000-new",
+            "completed",
+            "claude_code",
+            "claude-opus-5-5",
+        ));
+        new.write_raw_file("blob.bin", "n".repeat(50));
+
+        let _test_lock = test_env_lock_async().await;
+        let _guard = old.enter_repo_root();
+        set_retention_policy_override(Some(retention::PolicyParse {
+            policy: retention::RetentionPolicy {
+                max_runs: None,
+                max_age_days: Some(3_650),
+                max_bytes: Some(2_000),
+            },
+            errors: vec![],
+        }));
+
+        let response = issue_get("/api/retention").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = read_json_body(response).await;
+        assert_eq!(body["eligible"]["count"], 1);
+        let candidate = &body["candidates"][0];
+        assert_eq!(candidate["run_id"], "20100101-000000-old");
+        let reasons = candidate["reasons"].as_array().unwrap();
+        assert!(reasons.contains(&json!("older_than_max_age_days")));
+        assert!(reasons.contains(&json!("exceeds_max_total_bytes")));
+        assert!(candidate["age_days"].as_u64().unwrap() > 3_650);
+        assert_eq!(body["scanned"]["index_errors"], 0);
+
+        // Malformed policy is reported, not silently ignored, and is disabled.
+        set_retention_policy_override(Some(retention::PolicyParse {
+            policy: retention::RetentionPolicy::default(),
+            errors: vec![
+                "MTL_RETENTION_MAX_RUNS must be a non-negative integer, got `abc`".to_string(),
+            ],
+        }));
+        let response = issue_get("/api/retention").await;
+        set_retention_policy_override(None);
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = read_json_body(response).await;
+        assert_eq!(body["policy"]["enabled"], false);
+        assert_eq!(body["policy"]["errors"].as_array().unwrap().len(), 1);
+        assert_eq!(body["deletion_performed"], false);
+        assert!(
+            old.run_dir().join("summary.json").is_file()
+                && new.run_dir().join("summary.json").is_file()
+        );
+    }
+
+    #[test]
+    fn retention_requires_bearer_auth_like_other_api_routes() {
+        assert!(requires_auth("/api/retention"));
+        let response = unauthorized_response();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        // No token configured: loopback-only posture allows the request.
+        let empty = hyper::header::HeaderMap::new();
+        assert!(authorized(&empty, None));
+        assert!(!authorized(&empty, Some("secret")));
+        let mut headers = hyper::header::HeaderMap::new();
+        headers.insert(
+            hyper::header::AUTHORIZATION,
+            hyper::header::HeaderValue::from_static("Bearer secret"),
+        );
+        assert!(authorized(&headers, Some("secret")));
+    }
+
+    #[tokio::test]
+    async fn retired_observability_api_is_404_while_redirect_remains() {
+        let _test_lock = test_env_lock_async().await;
+        let api = issue_get("/api/observability").await;
+        assert_eq!(
+            api.status(),
+            StatusCode::NOT_FOUND,
+            "legacy /api/observability must be retired (ADR-0028)"
+        );
+        let redirect = issue_get("/observability").await;
+        assert_eq!(redirect.status(), StatusCode::FOUND);
+        assert_eq!(
+            redirect
+                .headers()
+                .get(hyper::header::LOCATION)
+                .and_then(|value| value.to_str().ok()),
+            Some("/sessions?run=live")
+        );
+    }
+
+    #[tokio::test]
+    async fn status_covers_legacy_capture_agents_and_activity_classes() {
+        let _test_lock = test_env_lock_async().await;
+        let response = issue_get("/api/status").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = read_json_body(response).await;
+        assert_eq!(body["schema"], crate::telemetry::STATUS_SCHEMA);
+        // capture class
+        let tls = body["capture"]["tls"].as_array().expect("capture.tls");
+        assert!(!tls.is_empty());
+        assert!(
+            tls.iter()
+                .all(|row| row["id"].is_string() && row["status"].is_string())
+        );
+        assert!(body["capture"]["stdio"]["status"].is_string());
+        assert!(!body["capture"]["protocols"].as_array().unwrap().is_empty());
+        // agents class (profiles + counts)
+        let agents = body["agents"].as_array().expect("agents");
+        assert!(agents.len() >= 10);
+        assert!(agents.iter().all(|agent| {
+            agent["id"].is_string()
+                && agent["display_name"].is_string()
+                && agent["tls"].is_string()
+                && agent["evidence"].is_string()
+                && agent["protocols"].is_array()
+                && agent["tool_count"].is_u64()
+                && agent["limits_count"].is_u64()
+        }));
+        // activity/health/artifact-only classes
+        assert!(
+            body["activity"]["processes"].is_number() || body["activity"]["processes"].is_null()
+        );
+        assert!(body["activity"]["truncated"].is_boolean());
+        assert!(body["runtime"]["health"].is_string());
+        assert!(body["projection"]["state"].is_string());
+        assert!(body["artifacts"]["events"].is_boolean());
+    }
+
+    #[tokio::test]
+    async fn calls_and_sessions_cover_legacy_call_and_activity_classes() {
+        let fixture = RunFixture::new("20260101-000000-parity");
+        fixture.write_summary(json!({
+            "run_id": "20260101-000000-parity",
+            "scenario_ids": [],
+            "status": "completed"
+        }));
+        fixture.write_trace_log_lines(&[
+            json!({
+                "timestamp_ns": 1_000u64, "pid": 42, "comm": "claude",
+                "source": "process",
+                "data": {"event": "EXEC", "pid": 42, "ppid": 1, "comm": "claude",
+                         "filename": "/usr/bin/claude", "start_time_ns": 1_000u64}
+            }),
+            json!({
+                "timestamp_ns": 2_000u64, "pid": 42, "comm": "claude",
+                "source": "file_access",
+                "data": {"event": "FILE_OPEN", "filepath": "/tmp/a",
+                         "access_type": "Write", "risk_level": "low"}
+            }),
+            json!({
+                "timestamp_ns": 3_000u64, "pid": 42, "comm": "node",
+                "source": "http_parser",
+                "data": {"message_type": "response", "status_code": 200,
+                         "path": "/v1/messages", "body": "{}",
+                         "call_observations": [{
+                             "schema": "mtagentlens.call-observation/v1",
+                             "protocol": "anthropic", "kind": "llm_response",
+                             "status": "completed", "model": "claude-opus-5-5",
+                             "operation": "generate", "response_id": "resp-parity",
+                             "rpc_id": null, "input_tokens": 10, "output_tokens": 2,
+                             "cache_creation_input_tokens": null,
+                             "cache_read_input_tokens": null, "tool_names": [],
+                             "tool_calls": [], "arguments_digest": null,
+                             "finish_reasons": ["end_turn"], "streaming": false,
+                             "latency_ns": null, "ttft_ns": null
+                         }]}
+            }),
+        ]);
+        let _test_lock = test_env_lock_async().await;
+        let _guard = fixture.enter_repo_root();
+
+        // Legacy calls class: totals/flags/rows.
+        let response = issue_get("/api/runs/20260101-000000-parity/calls").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let calls = read_json_body(response).await;
+        assert_eq!(calls["schema"], crate::server::calls::CALLS_SCHEMA);
+        assert_eq!(calls["total_observations"], 1);
+        assert!(calls["omitted_observations"].is_u64());
+        assert!(calls["incomplete_tail"].is_boolean());
+        assert!(
+            calls["observations"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty())
+        );
+        assert_eq!(
+            calls["observations"][0]["observation"]["model"],
+            "claude-opus-5-5"
+        );
+
+        // Archived runs are served from the prewarmed runtime projection.
+        let trace_log = fixture.run_dir().join("trace.log");
+        let runtime = crate::telemetry::runtime::prewarm("20260101-000000-parity", &trace_log);
+        assert!(
+            runtime
+                .wait_ready(std::time::Duration::from_secs(5))
+                .is_some(),
+            "archived projection must warm"
+        );
+
+        // Legacy activity/effects class: per-session counts + diagnostics.
+        let response = issue_get("/api/runs/20260101-000000-parity/sessions").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let sessions = read_json_body(response).await;
+        assert!(sessions["diagnostics"]["pairing"].is_string());
+        let data = sessions["data"].as_array().expect("sessions data");
+        assert!(!data.is_empty(), "process root must produce a session");
+        let session = &data[0];
+        assert!(session["processes"].is_u64());
+        assert!(session["files"].is_u64());
+        assert!(session["network"].is_u64());
+        assert!(session["requests"].is_u64());
+        assert!(session["pairing"].is_string());
+    }
+
+    #[test]
+    fn no_dangling_legacy_observability_module_references() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let needles = [
+            format!("mod {}", "observability"),
+            format!("server::{}", "observability"),
+            format!("crate::{}", "observability"),
+            format!("serve_{}", "observability"),
+            format!("OBSERVABILITY_{}", "SCHEMA"),
+        ];
+        let mut files = vec![src.clone()];
+        let mut checked = 0usize;
+        while let Some(path) = files.pop() {
+            let Ok(metadata) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if metadata.is_dir() {
+                for entry in std::fs::read_dir(&path).into_iter().flatten().flatten() {
+                    files.push(entry.path());
+                }
+                continue;
+            }
+            if path.extension().and_then(|ext| ext.to_str()) != Some("rs") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            checked += 1;
+            for needle in &needles {
+                assert!(
+                    !text.contains(needle.as_str()),
+                    "{} still references legacy `{}` (ADR-0028)",
+                    path.display(),
+                    needle
+                );
+            }
+        }
+        assert!(checked > 20, "source scan must cover the crate");
+    }
+
+    #[tokio::test]
+    async fn issue_get_drains_responses_larger_than_the_duplex_buffer() {
+        let _test_lock = test_env_lock_async().await;
+        // The agent catalog is >4 KiB (the harness duplex buffer). Before the
+        // harness fix this request deadlocked every env-lock waiter (>60 s
+        // warnings); it must complete and parse.
+        let response = issue_get("/api/agents/catalog").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body_len = response
+            .body()
+            .size_hint()
+            .exact()
+            .expect("Full body has an exact size");
+        assert!(
+            body_len > 4096,
+            "regression fixture must exceed the 4 KiB duplex buffer, got {body_len}"
+        );
+        let body = read_json_body(response).await;
+        assert!(
+            body["profiles"]
+                .as_array()
+                .is_some_and(|rows| rows.len() >= 10),
+            "catalog body must be fully drained and parsed"
+        );
+    }
+
+    #[test]
+    fn large_json_is_gzipped_and_round_trips() {
+        use std::io::Read as _;
+        let value = serde_json::json!({"data": "x".repeat(4096)});
+        let compressed = maybe_gzip_json(json_response(value.clone()), true);
+        assert_eq!(
+            compressed
+                .headers()
+                .get(hyper::header::CONTENT_ENCODING)
+                .unwrap(),
+            "gzip"
+        );
+        let bytes = compressed.into_body().into_inner().unwrap();
+        let mut decoder = flate2::read::GzDecoder::new(&bytes[..]);
+        let mut text = String::new();
+        decoder.read_to_string(&mut text).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), value);
+    }
+
+    #[test]
+    fn small_json_is_not_gzipped() {
+        let compressed = maybe_gzip_json(json_response(serde_json::json!({"ok": true})), true);
+        assert!(
+            compressed
+                .headers()
+                .get(hyper::header::CONTENT_ENCODING)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn non_loopback_bind_requires_a_token_both_directions() {
+        assert!(validate_bind_security("127.0.0.1", None).is_ok());
+        assert!(validate_bind_security("::1", None).is_ok());
+        assert!(validate_bind_security("localhost", None).is_ok());
+        // Fail closed: no token for a non-loopback bind is a startup error.
+        let error = validate_bind_security("0.0.0.0", None).unwrap_err();
+        assert!(error.contains("MTAGENTLENS_AUTH_TOKEN"), "{error}");
+        assert!(validate_bind_security("0.0.0.0", Some("token")).is_ok());
+        assert!(validate_bind_security("10.0.0.7", Some("   ")).is_err());
+    }
+
+    #[test]
+    fn bearer_auth_gates_api_and_metrics_without_leaking_token_prefix() {
+        let mut headers = hyper::header::HeaderMap::new();
+        assert!(authorized(&headers, None), "no token configured => open");
+        assert!(!authorized(&headers, Some("sekret")));
+        headers.insert(
+            hyper::header::AUTHORIZATION,
+            "Bearer sekret".parse().unwrap(),
+        );
+        assert!(authorized(&headers, Some("sekret")));
+        headers.insert(
+            hyper::header::AUTHORIZATION,
+            "Bearer sekre".parse().unwrap(),
+        );
+        assert!(!authorized(&headers, Some("sekret")));
+        assert!(!authorized(&headers, Some("sekreT")));
+        assert!(requires_auth("/metrics"));
+        assert!(requires_auth("/api/status"));
+        assert!(requires_auth("/api/runs/live/sessions"));
+        assert!(requires_auth("/api/retention"));
+        assert!(!requires_auth("/health"));
+        assert!(!requires_auth("/ready"));
+        assert!(!requires_auth("/api/health"));
+        assert!(!requires_auth("/index.html"));
     }
 }

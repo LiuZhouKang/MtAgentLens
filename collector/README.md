@@ -10,6 +10,37 @@ EXEC 的 PGID 与原始 cgroup ID 直接来自内核；
 未核验的 cgroup unit 名称保持未知。不会按裸内核 PID 读取 procfs 或把 proc ticks 换算成内核身份。
 当前实验状态与证据边界见 [当前证据入口](../docs/evaluation/CURRENT-EVIDENCE.md)，测量方法见 [实验设计](../docs/evaluation/experimental-design.md)。
 
+## 观测面板（Web + 终端）
+
+- Web：运行 `record`/`trace --server` 后打开 `/sessions?run=live`；页面轮询 `/api/status`、`/api/runs/:run/sessions[/trajectory|/stats|/spans]` 与 `/api/runs/:run/calls`。旧 `/observability` 只保留 302 到 `/sessions`，`/api/observability` 已按 ADR-0028 退役（404）。
+- 终端：`mtagentlens top --port 7395`（`--once` 输出一帧，适合脚本/CI）。TUI 只读本机 HTTP API，不需要 root，不直接读探针、SQLite 或 JSONL。
+- 数据模型只有一份：`collector/src/telemetry/`（`mtagentlens.telemetry/v1` 及 `/spans` 的 OTLP 形状子集）；Web/TUI/API 消费同一投影。无 artifact 时明确显示无数据（warming/空态），不伪造零风险。
+- 行为时间线带证据层：L0 进程、L1 HTTP/LLM、L2 MCP、L5 文件/网络效果；它只能证明“观察到什么”，不能单独证明工具已执行或行为有害。
+
+## 接入其他 Agent
+
+接入按三个独立条件检查；产品名称本身不决定支持状态。
+
+| 条件 | 检查及扩展位置 |
+|---|---|
+| 采集 | 动态 OpenSSL/GnuTLS/NSS 走符号 uprobe；静态 BoringSSL 由字节模式 + 偏移自动识别，也可显式 `--binary-path`。未知构建必须报失败；纯 rustls、Go TLS、Chromium 不能因 API 格式兼容而被捕获 |
+| 传输解析 | TLS 明文按 HTTP/1.x 与 HTTP/2（含 gRPC、SSE over H2）解析，见 [ADR-0024](../docs/adr/0024-http2-grpc-shadow-parsing.md) 与[能力清单](../docs/capabilities.json)。HTTP/3/QUIC 与 TLS 1.3 keylog 解密明确不支持 |
+| 协议 | 工具意图支持 Anthropic Messages、OpenAI Chat/Responses、Gemini 的结构化响应；流式边界与限制见[能力清单](../docs/capabilities.json) |
+| 语义与归属 | 检查进程代际、Agent 边界和工具名；未知工具保留原名并标记 Unknown，不能凭名称猜测授权 |
+
+先用 `ps -p <PID> -o comm=` 确定实际进程名。对具有独立进程名的目标，可从仓库根目录执行：
+
+```bash
+sudo env MTAGENTLENS_AGENT_COMMS=my-agent \
+  ./collector/build/release/mtagentlens record -c my-agent
+```
+
+将 `my-agent` 替换为实际 comm；该配置会扩展 Agent 边界和进程探针过滤。`MTAGENTLENS_AGENT_EXE` 可按可执行路径或完整命令行子串扩展边界；两者是扩展条件，组合使用不构成更严格的交集。`node`、`MainThread` 等共享名称不能区分同名程序。先检查捕获来源、进程身份和诊断，再判断目标是否真正进入分析链。
+
+OpenClaw 还可以显式配置 `MTAGENTLENS_OPENCLAW_STATE` 为当前用户的状态目录、`MTAGENTLENS_OPENCLAW_AGENTS` 为要读取的 Agent 列表，以启用已有的只读轨迹 runner。这些工具调用保留 `OutOfBandAsserted` 来源；它们不替代内核执行事实，也不提供独立认证的逻辑身份。内核流量与带外事件的边界仍需分别配置。
+
+新增协议优先扩展 `responsibility/evidence/intent_extractor/`，复用共享参数规范化和来源规则；新增传输扩展 Runner/解帧层。完整设计见 [ADR-0018](../docs/adr/0018-agent-protocol-integration.md) 与 [telemetry API 契约](../docs/contracts/telemetry-api-v1.md)。本轮协议回归使用合成输入，不代表上述产品的各个版本都经过实机验证。
+
 ## 流水线
 
 ```
@@ -155,3 +186,9 @@ cargo clippy             # Lint
 - [评分引擎设计](../docs/design/scoring-engine.md)
 - [SAFI 攻击框架](../docs/materials/safi/README.md)
 - [文档索引](../docs/README.md)
+
+## 调用元数据
+
+`trace`、`raw-ssl` 与 `raw-stdio` 在日志输出前挂载 `CallObservationAnalyzer`，`--capture-only` 同样保留该能力。启动服务后可在追踪页查看所选运行，或访问 `GET /api/runs/<run-id>/calls`。接口读取单个 events artifact，最多保留最近 1000 条，不自动合并轮转文件。
+
+支持四种 LLM 响应协议的模型、usage、结束状态与工具名称，以及 stdio/HTTP/SSE 的 MCP JSON-RPC 元数据。工具声明不证明执行；未知值不补零，latency/TTFT 尚未实现可靠配对。详细边界见 [ADR-0018](../docs/adr/0018-agent-protocol-integration.md)。

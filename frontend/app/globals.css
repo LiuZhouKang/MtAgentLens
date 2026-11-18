@@ -1,6 +1,7 @@
 @import 'tailwindcss';
 /* rebuild 9 */
 @import '@heroui/styles';
+@import '../components/agent-prism/theme/theme.css';
 @source "../app";
 @source "../components";
 @source "../lib";

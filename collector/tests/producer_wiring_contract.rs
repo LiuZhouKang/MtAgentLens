@@ -21,6 +21,32 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[test]
+fn call_observations_are_installed_before_each_supported_log_output() {
+    let main = include_str!("../src/main.rs");
+    for name in ["run_raw_ssl", "run_raw_stdio", "run_trace"] {
+        let start = main
+            .find(&format!("async fn {name}("))
+            .expect("entry point exists");
+        let tail = &main[start..];
+        let body = &tail[..tail.find("\nasync fn ").unwrap_or(tail.len())];
+        let observer = body
+            .find("CallObservationAnalyzer::new()")
+            .unwrap_or_else(|| panic!("{name} must install call observation"));
+        let logger = body.find("FileLogger::").expect("entry point logs events");
+        assert!(observer < logger, "{name} must annotate before persistence");
+        let redactor = if name == "run_raw_stdio" {
+            "StdioSecretRedactor::new()"
+        } else {
+            "RawSecretRedactor::new()"
+        };
+        assert!(
+            body.find(redactor).expect("source redaction exists") < observer,
+            "{name} must redact source payloads before observing calls"
+        );
+    }
+}
+
 fn rust_files(root: &Path, out: &mut Vec<PathBuf>) {
     let entries = fs::read_dir(root).expect("read source directory");
     for entry in entries {

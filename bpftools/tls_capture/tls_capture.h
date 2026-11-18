@@ -26,6 +26,27 @@ enum tls_drop_reason {
     TLS_DROP_REASON_MAX = 2,
 };
 
+/*
+ * Per-API call counters in the api_calls array map (shared with userspace).
+ *
+ * They exist so "attached but zero events" can be attributed: zero calls means
+ * no traffic through the hooked APIs, while calls without events means the
+ * calls happened but carried no capturable plaintext (or a hook is wrong).
+ * TLS_COUNTER_WRITE_EX2_FLAGGED counts SSL_write_ex2 calls whose flags word
+ * is non-zero (OpenSSL 3.3+ QUIC `SSL_WRITE_FLAG_CONCLUDE` path).
+ */
+enum tls_api_counter {
+    TLS_COUNTER_WRITE = 0,
+    TLS_COUNTER_READ = 1,
+    TLS_COUNTER_WRITE_EX = 2,
+    TLS_COUNTER_READ_EX = 3,
+    TLS_COUNTER_WRITE_EX2 = 4,
+    TLS_COUNTER_WRITE_EX2_FLAGGED = 5,
+    TLS_COUNTER_SENDFILE = 6,
+    TLS_COUNTER_HANDSHAKE = 7,
+    TLS_COUNTER_MAX = 8,
+};
+
 struct probe_SSL_data_t {
     __u64 timestamp_ns;
     __u64 delta_ns;

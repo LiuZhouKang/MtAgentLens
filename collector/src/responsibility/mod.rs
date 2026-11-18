@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 // Copyright (c) 2026 MtAgentLens Project
 
+pub mod cers;
 pub mod claims;
 pub mod classification;
 pub mod evidence;
 pub mod graph;
 pub mod identity;
 pub mod judgment;
+pub mod kernel;
 pub mod observer;
 pub mod outofband;
 pub mod output;
@@ -17,6 +19,7 @@ pub mod runtime;
 pub mod scoring;
 pub mod signals;
 pub mod types;
+pub mod wam;
 pub mod workspace;
 
 pub use claims::{

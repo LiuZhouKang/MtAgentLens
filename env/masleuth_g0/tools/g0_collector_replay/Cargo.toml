@@ -1,0 +1,19 @@
+[package]
+name = "g0-collector-replay"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[[bin]]
+name = "g0-collector-replay"
+path = "src/main.rs"
+
+# The harness is an *external* consumer of the collector library. It does not
+# modify `collector/`; the path dependency is read-only source sharing.
+[dependencies]
+mtagentlens = { path = "../../../../collector" }
+anyhow = "1"
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = "1.0.140"
+sha2 = "0.11.0"

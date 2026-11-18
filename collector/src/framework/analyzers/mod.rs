@@ -19,6 +19,7 @@ pub trait Analyzer: Send + Sync {
 }
 
 pub mod auth_header_remover;
+pub mod call_observation;
 // causal_link_* modules removed — replaced by ResponsibilityRuntime
 pub mod common;
 pub mod connection_buffer;
@@ -27,6 +28,7 @@ pub mod file_access_audit; // FAAP-001: Compilation fixed, wiring ready
 pub mod file_access_audit_contract;
 pub mod file_logger;
 pub mod handoff_injection;
+pub mod http2;
 pub mod http_filter;
 pub mod http_parser;
 pub mod multi_agent_anomaly;
@@ -46,6 +48,7 @@ pub mod timestamp_normalizer;
 mod sse_processor_tests;
 
 pub use auth_header_remover::AuthHeaderRemover;
+pub use call_observation::CallObservationAnalyzer;
 pub use connection_buffer::ConnectionBuffer;
 
 // CausalLinkStreamingAnalyzer removed — replaced by ResponsibilityRuntime routing
@@ -56,6 +59,7 @@ pub use handoff_injection::{
 };
 pub use http_filter::{HTTPFilter, print_global_http_filter_metrics};
 pub use http_parser::HTTPParser;
+pub use http2::Http2Parser;
 pub use multi_agent_anomaly::MultiAgentAnomalyAnalyzer;
 pub use output::OutputAnalyzer;
 pub use raw_secret_redactor::RawSecretRedactor;

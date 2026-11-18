@@ -5,11 +5,15 @@
  *
  * The collector classifies actions from these lines (`routing.rs` →
  * `ActionClassifier`), so the wire format is a contract:
- *   - `event` distinguishes connect from sendto,
+ *   - `event` distinguishes connect from send,
  *   - `net_op.family` is a name the consumer can switch on,
  *   - `net_op.host`/`net_op.port` exist only when the address family was
  *     actually parsed (AF_INET). An AF_INET6 address must be reported as
  *     `unsupported_family: true` with no fabricated host.
+ *   - send(2)/sendmsg(2)/connected sendto(NULL)/socket write add
+ *     `bytes`, `peer_source` and (when the syscall has one) `sockfd`; an
+ *     unresolvable peer stays `unsupported_family` with no invented address.
+ *   - explicit-address sendto keeps its legacy shape (no new keys).
  *
  * The test runs without a kernel: it feeds a struct event to the same
  * emitter the userspace program calls.
@@ -98,7 +102,8 @@ int main(void)
 		printf("  sendto:   %s", line ? line : "(null)\n");
 		if (!line || !contains(line, "\"event\":\"NETWORK_SEND\"") ||
 		    !contains(line, "\"host\":\"192.168.1.1\"") ||
-		    !contains(line, "\"port\":53"))
+		    !contains(line, "\"port\":53") ||
+		    contains(line, "\"sockfd\"") || contains(line, "\"bytes\""))
 			failures++;
 		free(line);
 	}
@@ -151,6 +156,78 @@ int main(void)
 		line = capture_network(&e);
 		printf("  escape:   %s", line ? line : "(null)\n");
 		if (!line || !contains(line, "\"comm\":\"a\\\"b\""))
+			failures++;
+		free(line);
+	}
+
+	/* 5. send(2)/sendmsg(2) on a connected socket: peer from the socket. */
+	{
+		struct event e = base_event();
+		e.net_op.op = NET_OP_SEND;
+		e.net_op.family = 2;
+		e.net_op.supported = 1;
+		e.net_op.addr = htonl(0x7f000001);
+		e.net_op.port = 8443;
+		e.net_op.sockfd = 7;
+		e.net_op.len = 123;
+		e.net_op.peer_source = NET_PEER_SOCKET;
+
+		line = capture_network(&e);
+		printf("  send:     %s", line ? line : "(null)\n");
+		if (!line || !contains(line, "\"event\":\"NETWORK_SEND\"") ||
+		    !contains(line, "\"host\":\"127.0.0.1\"") ||
+		    !contains(line, "\"port\":8443") ||
+		    !contains(line, "\"sockfd\":7") ||
+		    !contains(line, "\"bytes\":123") ||
+		    !contains(line, "\"peer_source\":\"socket_peer\"") ||
+		    contains(line, "\"unsupported_family\""))
+			failures++;
+		free(line);
+	}
+
+	/* 5b. send(2) whose peer could not be resolved: fd/len still honest,
+	 * no fabricated host. */
+	{
+		struct event e = base_event();
+		e.net_op.op = NET_OP_SENDMSG;
+		e.net_op.family = 2;
+		e.net_op.supported = 0;
+		e.net_op.sockfd = 9;
+		e.net_op.len = 99;
+		e.net_op.peer_source = NET_PEER_NONE;
+
+		line = capture_network(&e);
+		printf("  send-unk: %s", line ? line : "(null)\n");
+		if (!line || !contains(line, "\"event\":\"NETWORK_SEND\"") ||
+		    !contains(line, "\"sockfd\":9") ||
+		    !contains(line, "\"bytes\":99") ||
+		    !contains(line, "\"peer_source\":\"none\"") ||
+		    !contains(line, "\"unsupported_family\":true") ||
+		    contains(line, "\"host\""))
+			failures++;
+		free(line);
+	}
+
+	/* 5c. write(2)/writev(2) on a socket: no fd argument; never invent one. */
+	{
+		struct event e = base_event();
+		e.net_op.op = NET_OP_SOCKET_WRITE;
+		e.net_op.family = 2;
+		e.net_op.supported = 1;
+		e.net_op.addr = htonl(0x7f000001);
+		e.net_op.port = 8443;
+		e.net_op.sockfd = -1;
+		e.net_op.len = 55;
+		e.net_op.peer_source = NET_PEER_SOCKET;
+
+		line = capture_network(&e);
+		printf("  write:    %s", line ? line : "(null)\n");
+		if (!line || !contains(line, "\"event\":\"NETWORK_SEND\"") ||
+		    !contains(line, "\"host\":\"127.0.0.1\"") ||
+		    !contains(line, "\"port\":8443") ||
+		    !contains(line, "\"bytes\":55") ||
+		    !contains(line, "\"peer_source\":\"socket_peer\"") ||
+		    contains(line, "\"sockfd\""))
 			failures++;
 		free(line);
 	}

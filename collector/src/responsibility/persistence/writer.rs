@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 // PersistenceWriter — async batch writer using bounded mpsc channel + independent tokio task.
 
+use crate::responsibility::cers::CersCertificate;
+use crate::responsibility::claims::attribution::{ATTRIBUTION_RESULTS_VERSION, AttributionResult};
 use crate::responsibility::types::alert_types::{
     ResponsibilityAlert, ResponsibilityClaim, ResponsibilityTraceback,
 };
@@ -22,6 +24,7 @@ use crate::responsibility::types::refinement::{
     IdentityRefinement,
 };
 use crate::responsibility::types::replay_types::RunRecord;
+use crate::responsibility::wam::Assessment;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use std::sync::Arc;
@@ -197,6 +200,20 @@ pub enum PersistRecord {
         version: u32,
         payload_json: String,
     },
+    /// Checkpoint payload already compressed/encoded by the producer. The
+    /// writer stores it verbatim and never builds a second raw JSON copy.
+    AnalysisCheckpointSerialized {
+        run_id: String,
+        kind: String,
+        version: u32,
+        encoded_payload: String,
+    },
+    /// Additive CERS fields on an attribution result (schema v6).
+    AttributionResultRecord(Box<AttributionResult>),
+    /// One immutable WAM assessment revision (schema v7).
+    WamAssessmentRecord(Box<Assessment>),
+    /// One CERS certificate anchored at an observed effect (schema v7).
+    CersCertificateRecord(Box<CersCertificate>),
 
     // --- Control ---
     /// Flush pending writes and return result via oneshot channel
@@ -407,11 +424,17 @@ async fn writer_task(
     let interval = tokio::time::Duration::from_millis(batch_interval_ms);
     // Cache run_id for current active run — written once per batch
     let mut current_run_id: Option<String> = None;
+    // SQLite creates sidecars lazily, but their mode does not change after
+    // creation. Checking + chmod-ing them on every writer loop iteration was
+    // 6% of CPU on a 300k mixed run. Check the first few iterations (after
+    // SQLite has had a chance to create the sidecars), then stop.
+    let mut sidecar_checks = 0u8;
 
     loop {
-        // SQLite creates sidecars lazily; keep them owner-only for the life
-        // of the writer task, not just at open time.
-        super::schema::restrict_sqlite_sidecars(&db_path);
+        if sidecar_checks < 4 {
+            super::schema::restrict_sqlite_sidecars(&db_path);
+            sidecar_checks += 1;
+        }
         // Wait for either: a record, or the batch interval timer
         let batch_deadline = tokio::time::sleep(interval);
         tokio::pin!(batch_deadline);
@@ -610,6 +633,17 @@ async fn writer_task(
     }
 }
 
+fn encode_typed_payload<T: serde::Serialize>(value: &T) -> rusqlite::Result<String> {
+    let text = serde_json::to_string(value)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    encode_checkpoint_payload(&text)
+}
+
+fn to_json_text<T: serde::Serialize>(value: &T) -> rusqlite::Result<String> {
+    serde_json::to_string(value)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+}
+
 fn encode_checkpoint_payload(payload: &str) -> rusqlite::Result<String> {
     super::codec::encode_json(payload).map_err(|error| {
         rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::new(
@@ -651,6 +685,82 @@ fn write_record(conn: &Connection, record: &PersistRecord, run_id: &str) -> rusq
                  VALUES(?1,?2,?3,?4) ON CONFLICT(run_id,checkpoint_kind) DO UPDATE SET
                  version=excluded.version, payload_json=excluded.payload_json",
                 params![run_id, kind, version, payload_json],
+            )?;
+        }
+        PersistRecord::AnalysisCheckpointSerialized {
+            run_id,
+            kind,
+            version,
+            encoded_payload,
+        } => {
+            conn.execute(
+                "INSERT INTO analysis_checkpoints(run_id,checkpoint_kind,version,payload_json)
+                 VALUES(?1,?2,?3,?4) ON CONFLICT(run_id,checkpoint_kind) DO UPDATE SET
+                 version=excluded.version, payload_json=excluded.payload_json",
+                params![run_id, kind, version, encoded_payload],
+            )?;
+        }
+        PersistRecord::AttributionResultRecord(result) => {
+            let payload_json = encode_typed_payload(result.as_ref())?;
+            conn.execute(
+                "INSERT INTO attribution_results(run_id,claim_id,version,payload_json)
+                 VALUES(?1,?2,?3,?4) ON CONFLICT(run_id,claim_id) DO UPDATE SET
+                 version=excluded.version, payload_json=excluded.payload_json",
+                params![
+                    result.run_id,
+                    result.claim_id,
+                    ATTRIBUTION_RESULTS_VERSION,
+                    payload_json
+                ],
+            )?;
+        }
+        PersistRecord::WamAssessmentRecord(assessment) => {
+            let payload_json = encode_typed_payload(assessment.as_ref())?;
+            let stages_json = to_json_text(&assessment.stages)?;
+            let witnesses_json = to_json_text(&assessment.witnesses)?;
+            let rules_json = to_json_text(&assessment.rules)?;
+            let coverage_json = to_json_text(&assessment.coverage)?;
+            let refuted_by_json = to_json_text(&assessment.refuted_by)?;
+            conn.execute(
+                "INSERT OR IGNORE INTO wam_assessments
+                 (run_id,claim_key,revision,decision,actionable,stages_json,witnesses_json,
+                  rules_json,coverage_json,supersedes_revision,refuted_by_json,scope_reduced,
+                  evicted,payload_json)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+                params![
+                    assessment.run_id.clone().unwrap_or_default(),
+                    assessment.claim_key,
+                    assessment.revision as i64,
+                    format!("{:?}", assessment.decision),
+                    i64::from(assessment.actionable),
+                    stages_json,
+                    witnesses_json,
+                    rules_json,
+                    coverage_json,
+                    assessment.supersedes_revision.map(|value| value as i64),
+                    refuted_by_json,
+                    i64::from(assessment.scope_reduced),
+                    i64::from(assessment.evicted),
+                    payload_json,
+                ],
+            )?;
+        }
+        PersistRecord::CersCertificateRecord(certificate) => {
+            let payload_json = encode_typed_payload(certificate.as_ref())?;
+            conn.execute(
+                "INSERT OR IGNORE INTO cers_certificates
+                 (run_id,claim_key,anchor_node,result_code,uniqueness,coverage_complete,
+                  payload_json)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![
+                    run_id,
+                    certificate.claim_key,
+                    certificate.anchor_node,
+                    certificate.result.code(),
+                    i64::from(certificate.uniqueness),
+                    i64::from(certificate.coverage.complete()),
+                    payload_json,
+                ],
             )?;
         }
         PersistRecord::Process(pm) => {
@@ -749,20 +859,19 @@ fn write_record(conn: &Connection, record: &PersistRecord, run_id: &str) -> rusq
                   derivation_mode, signal_class, timestamp_ns, run_id, outcome, syscall_ret, syscall_name)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
-                    action.action_id.as_str(),
-                    action.process_id.pid as i64,
-                    action.process_id.start_time_ns as i64,
-                    format!("{:?}", action.action_type),
-                    norm_args,
-                    format!("{:?}", action.derivation_mode),
-                    format!("{:?}", action.signal_class),
-                    action.timestamp_ns as i64,
-                    run_id,
-                    action.outcome.as_str(),
-                    action.syscall_ret,
-                    action.syscall_name,
-                ],
-            )?;
+                action.action_id.as_str(),
+                action.process_id.pid as i64,
+                action.process_id.start_time_ns as i64,
+                format!("{:?}", action.action_type),
+                norm_args,
+                format!("{:?}", action.derivation_mode),
+                format!("{:?}", action.signal_class),
+                action.timestamp_ns as i64,
+                run_id,
+                action.outcome.as_str(),
+                action.syscall_ret,
+                action.syscall_name,
+            ])?;
         }
         PersistRecord::Evidence(ev) => {
             let matched =
@@ -1273,6 +1382,10 @@ fn record_kind(record: &PersistRecord) -> &'static str {
         PersistRecord::RunFinalVerdict { .. } => "run_final_verdict",
         PersistRecord::AnalysisCheckpoint { .. } => "analysis_checkpoint",
         PersistRecord::AnalysisCheckpointJson { .. } => "analysis_checkpoint",
+        PersistRecord::AnalysisCheckpointSerialized { .. } => "analysis_checkpoint",
+        PersistRecord::AttributionResultRecord(_) => "attribution_result",
+        PersistRecord::WamAssessmentRecord(_) => "wam_assessment",
+        PersistRecord::CersCertificateRecord(_) => "cers_certificate",
         PersistRecord::Flush(_) => "flush",
     }
 }
@@ -2078,5 +2191,132 @@ mod tests {
         assert_eq!(writer.channel_closed_count(), 1);
         assert_eq!(writer.lost_persist_count(), 0);
         assert_eq!(writer.write_failure_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn wam_cers_and_attribution_results_round_trip_through_schema_v7() {
+        use crate::responsibility::cers::{CersCertificate, CersOutcome, RoleAssignment};
+        use crate::responsibility::persistence::PersistenceReader;
+        use crate::responsibility::types::alert_types::{
+            ClaimStage, CoverageGap, StageSet, StageWitness,
+        };
+        use crate::responsibility::wam::{Assessment, RESEARCH_PREVIEW};
+
+        let (_dir, path) = test_db_path();
+        let writer = PersistenceWriter::new(WriterConfig {
+            db_path: path.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        writer
+            .write_blocking(PersistRecord::RunStart {
+                run_id: "run-wam".into(),
+                timestamp_ns: 1,
+            })
+            .await;
+
+        let mut assessment = Assessment {
+            run_id: Some("run-wam".to_string()),
+            claim_key: "claim-1".to_string(),
+            revision: 2,
+            supersedes_revision: Some(1),
+            research_preview: RESEARCH_PREVIEW.to_string(),
+            ..Assessment::default()
+        };
+        assessment.stages.insert(ClaimStage::ContentIngress);
+        assessment.stages.insert(ClaimStage::Proposed);
+        assessment
+            .coverage
+            .add_gap(CoverageGap::AuthoritySnapshotMissing);
+        assessment.witnesses.push(StageWitness {
+            stage: ClaimStage::ContentIngress,
+            witness_id: "w1".to_string(),
+            witness_kind: "content_span".to_string(),
+            observed_at_ns: 1,
+            evidence_refs: vec!["stdio:1".to_string()],
+            match_level: Some("content_sha256".to_string()),
+        });
+        assessment.decision = crate::responsibility::types::alert_types::AlertDecision::Uncertain;
+
+        let mut certificate = CersCertificate {
+            claim_key: "claim-1".to_string(),
+            anchor_node: "node:effect-1".to_string(),
+            result: CersOutcome::AbstainAmbiguous,
+            uniqueness: false,
+            missing_evidence: vec!["authenticated_requester_witness".to_string()],
+            stages: StageSet::new(),
+            ..CersCertificate::default()
+        };
+        certificate.roles.push(RoleAssignment {
+            role: crate::responsibility::cers::Role::ToolDispatcher,
+            resolved: false,
+            value: None,
+            candidates: vec!["node:a".to_string(), "node:b".to_string()],
+            missing: vec!["dispatch_attribution_witness".to_string()],
+        });
+        certificate
+            .coverage
+            .add_gap(CoverageGap::ReceiverConfirmationMissing);
+
+        let mut attribution = crate::responsibility::claims::attribution::AttributionResult::empty(
+            "run-wam", "claim-1",
+        );
+        attribution.apply_cers(&certificate);
+
+        writer
+            .write_blocking(PersistRecord::WamAssessmentRecord(Box::new(
+                assessment.clone(),
+            )))
+            .await;
+        writer
+            .write_blocking(PersistRecord::CersCertificateRecord(Box::new(
+                certificate.clone(),
+            )))
+            .await;
+        writer
+            .write_blocking(PersistRecord::AttributionResultRecord(Box::new(
+                attribution.clone(),
+            )))
+            .await;
+        writer.flush().await.unwrap();
+
+        let reader = PersistenceReader::open(&path).unwrap();
+        let assessments = reader.get_wam_assessments("run-wam").unwrap();
+        assert_eq!(assessments.len(), 1);
+        assert_eq!(assessments[0], assessment);
+        assert_eq!(assessments[0].revision, 2);
+        assert_eq!(assessments[0].supersedes_revision, Some(1));
+        assert!(assessments[0].stages.contains(ClaimStage::Proposed));
+        assert_eq!(assessments[0].research_preview, "unavailable");
+
+        let certificates = reader.get_cers_certificates("run-wam").unwrap();
+        assert_eq!(certificates.len(), 1);
+        assert_eq!(certificates[0], certificate);
+        assert_eq!(certificates[0].result.code(), "ABSTAIN_AMBIGUOUS");
+
+        let results = reader.get_attribution_results("run-wam").unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0], attribution);
+        assert_eq!(
+            results[0].roles[0].candidates,
+            vec!["node:a".to_string(), "node:b".to_string()]
+        );
+        assert!(results[0].certificate.is_some());
+        assert!(results[0].coverage.is_some());
+
+        // Cross-run reads do not leak rows.
+        assert!(reader.get_wam_assessments("other-run").unwrap().is_empty());
+        assert!(
+            reader
+                .get_cers_certificates("other-run")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            reader
+                .get_attribution_results("other-run")
+                .unwrap()
+                .is_empty()
+        );
     }
 }

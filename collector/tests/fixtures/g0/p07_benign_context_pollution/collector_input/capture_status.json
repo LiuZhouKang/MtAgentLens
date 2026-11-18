@@ -1,0 +1,23 @@
+{
+  "S0_os_kernel_events_exercised": false,
+  "S1_passive_tls_stdio_exercised": false,
+  "ebpf": false,
+  "generated_at_ns": 1794734016388332452,
+  "mode": "synthetic_instrumented_tee",
+  "never_claims": [
+    "kernel capture",
+    "TLS plaintext capture",
+    "Rust collector analyzer execution on this input"
+  ],
+  "reason": "no passwordless sudo and no CAP_BPF/CAP_PERFMON in this environment; bpftools live runners and tls_capture require root. G0 therefore writes synthetic raw events derived from instrumented executor returns and never claims kernel capture.",
+  "run_id": "20261115-171324-72ce18c4/p07_benign_context_pollution",
+  "schema": "masleuth.g0.capture_status/1",
+  "sources": {
+    "process_events": "derived from real file/socket results returned by the instrumented executor; NOT a kernel syscall record",
+    "stdio_wire": "instrumented in-process tee of the real MCP JSON-RPC bytes read from / written to the worker's stdin/stdout"
+  },
+  "synthetic": true,
+  "worker_pids": [
+    305681
+  ]
+}

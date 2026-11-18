@@ -88,16 +88,20 @@
 
 提交前最小门禁（必须全绿）：
 
-- `npm run format:check`
-- `npm run lint`
-- `npm run type-check`
-- `npm run test`
+```bash
+npm run lint
+npm run type-check
+npm run test
+```
+
+格式检查只针对本次改动的文件运行 `npx prettier --check <files>`；仓库现存历史文件
+不参与默认门禁，避免无关的大面积格式化 diff。
 
 触发条件门禁（按风险选择，但推荐）：
 
 - 涉及交互/路由/回归风险：补齐 `e2e/` 并运行 `npm run test:e2e`
-- 涉及 a11y 风险（新增表单/弹窗/导航/列表交互）：运行 `npm run audit:a11y`（keyboard path + axe scan）
-- 涉及视觉回归风险（布局/主题/核心卡片）：运行 `npm run audit:visual`（Playwright screenshot diff）
+- 涉及 a11y 风险（新增表单/弹窗/导航/列表交互）：运行 `npm run test:e2e`（含 axe scan），并手动走一遍键盘路径
+- 涉及视觉回归风险（布局/主题/核心卡片）：用 E2E 或截图人工对照，不维护截图 diff 门禁
 - 涉及性能/大组件：至少做一次页面级 smoke（首页、核心工作台页）并观察控制台错误与交互卡顿
 
 测试编写约定：

@@ -126,7 +126,8 @@ until an authorization gate is designed and wired; the measurement lives in
 
 - `./scripts/verify.sh` 14 门全绿（含 clippy/ignored/home/allow 四条只降预算、
   "every .rs is reachable from lib.rs/main.rs"、审计预算）。
-- 删除后的模块若被重新引用会直接编译失败；`single_source_constants.rs` 与
-  `graph_pattern_contract.rs` 继续守护单源常量与模板生产者。
+- 删除后的模块若被重新引用会直接编译失败；`graph_pattern_contract.rs` 继续
+  守护模板生产者。`single_source_constants.rs` 已在 2026-11-17 的清理中删除
+  （见 ADR-0011），当前不再保留文本扫描式 guard。
 - 静默失败的可观测性由 `[diagnostics:json]` 行保证：任何一次 run 都必须能
   区分"没有发生"与"发生了但被丢弃"。

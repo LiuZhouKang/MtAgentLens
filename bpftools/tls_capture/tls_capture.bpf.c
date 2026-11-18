@@ -65,6 +65,17 @@ struct {
     __type(value, __u64);
 } dropped_events SEC(".maps");
 
+/* Per-API call counters (enum tls_api_counter in tls_capture.h). They are the
+ * traffic side of "attached but zero events": zero calls means no traffic
+ * through the hooked APIs; calls with zero events means the calls carried no
+ * capturable plaintext. */
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, TLS_COUNTER_MAX);
+    __type(key, __u32);
+    __type(value, __u64);
+} api_calls SEC(".maps");
+
 const volatile pid_t targ_pid = 0;
 const volatile uid_t targ_uid = -1;
 
@@ -84,6 +95,13 @@ static __always_inline bool trace_allowed(u32 uid, u32 pid)
 static __always_inline void inc_dropped(enum tls_drop_reason reason) {
     __u32 key = (__u32)reason;
     __u64 *cnt = bpf_map_lookup_elem(&dropped_events, &key);
+    if (cnt)
+        __sync_fetch_and_add(cnt, 1);
+}
+
+static __always_inline void inc_api_counter(enum tls_api_counter counter) {
+    __u32 key = (__u32)counter;
+    __u64 *cnt = bpf_map_lookup_elem(&api_calls, &key);
     if (cnt)
         __sync_fetch_and_add(cnt, 1);
 }
@@ -134,6 +152,8 @@ static int SSL_exit(struct pt_regs *ctx, int rw) {
     if (!trace_allowed(uid, pid)) {
         return 0;
     }
+
+    inc_api_counter(rw == 1 ? TLS_COUNTER_WRITE : TLS_COUNTER_READ);
 
     /* store arg info for later lookup */
     u64 *bufp = bpf_map_lookup_elem(&bufs, &tid);
@@ -256,7 +276,7 @@ int BPF_UPROBE(probe_SSL_read_ex_enter, void *ssl, void *buf, size_t num, size_t
     return 0;
 }
 
-static int ex_SSL_exit(struct pt_regs *ctx, int rw, int len) {
+static int ex_SSL_exit(struct pt_regs *ctx, int rw, int len, int count_slot) {
     int ret = 0;
     u64 pid_tgid = bpf_get_current_pid_tgid();
     u32 pid = pid_tgid >> 32;
@@ -267,6 +287,9 @@ static int ex_SSL_exit(struct pt_regs *ctx, int rw, int len) {
     if (!trace_allowed(uid, pid)) {
         return 0;
     }
+
+    if (count_slot >= 0)
+        inc_api_counter((enum tls_api_counter)count_slot);
 
     /* store arg info for later lookup */
     u64 *bufp = bpf_map_lookup_elem(&bufs, &tid);
@@ -357,7 +380,7 @@ int BPF_URETPROBE(probe_SSL_write_ex_exit)
     int ret = PT_REGS_RC(ctx);
     int len = (ret == 1) ? written : 0;
 
-    return ex_SSL_exit(ctx, 1, len);
+    return ex_SSL_exit(ctx, 1, len, TLS_COUNTER_WRITE_EX);
 }
 
 SEC("uretprobe/SSL_read_ex")
@@ -375,7 +398,84 @@ int BPF_URETPROBE(probe_SSL_read_ex_exit)
     int ret = PT_REGS_RC(ctx);
     int len = (ret == 1) ? written : 0;
 
-    return ex_SSL_exit(ctx, 0, len);
+    return ex_SSL_exit(ctx, 0, len, TLS_COUNTER_READ_EX);
+}
+
+/*
+ * SSL_write_ex2 (OpenSSL 3.3+): int SSL_write_ex2(SSL *s, const void *buf,
+ * size_t num, uint64_t flags, size_t *written). The 4th argument is a flags
+ * word, not the `size_t *` of SSL_write_ex, so it needs its own probe pair.
+ * QUIC streams use flags=SSL_WRITE_FLAG_CONCLUDE (0x1); the SSL object still
+ * carries plaintext, and the flag is counted separately for attribution.
+ */
+SEC("uprobe/SSL_write_ex2")
+int BPF_UPROBE(probe_SSL_write_ex2_enter, void *ssl, void *buf, size_t num,
+               __u64 flags, size_t *written) {
+    u64 pid_tgid = bpf_get_current_pid_tgid();
+    u32 pid = pid_tgid >> 32;
+    u32 tid = (u32)pid_tgid;
+    u32 uid = bpf_get_current_uid_gid();
+    u64 ts = bpf_ktime_get_ns();
+
+    if (!trace_allowed(uid, pid)) {
+        return 0;
+    }
+
+    inc_api_counter(TLS_COUNTER_WRITE_EX2);
+    if (flags != 0)
+        inc_api_counter(TLS_COUNTER_WRITE_EX2_FLAGGED);
+
+    if (store_call_args(tid, buf, ts, ssl))
+        return 0;
+    if (bpf_map_update_elem(&readbytes_ptrs, &tid, &written, BPF_ANY))
+        inc_dropped(TLS_DROP_STATE_MAP_FAILED);
+
+    return 0;
+}
+
+SEC("uretprobe/SSL_write_ex2")
+int BPF_URETPROBE(probe_SSL_write_ex2_exit)
+{
+    u32 tid = (u32)bpf_get_current_pid_tgid();
+    size_t **readbytes_ptr = bpf_map_lookup_elem(&readbytes_ptrs, &tid);
+    if (!readbytes_ptr)
+        return 0;
+
+    size_t written = 0;
+    bpf_probe_read_user(&written, sizeof(written), *readbytes_ptr);
+    bpf_map_delete_elem(&readbytes_ptrs, &tid);
+
+    int ret = PT_REGS_RC(ctx);
+    int len = (ret == 1) ? written : 0;
+
+    /* The call counter was incremented on entry (flags are only visible
+     * there), so pass -1 to avoid double counting. */
+    return ex_SSL_exit(ctx, 1, len, -1);
+}
+
+/*
+ * SSL_sendfile (OpenSSL 3.0+): the kTLS zero-copy path. The plaintext never
+ * appears in a user-space argument, so a counter-only probe reports *use* and
+ * the capability gap explicitly; it never fabricates a payload event.
+ */
+SEC("uprobe/SSL_sendfile")
+int BPF_UPROBE(probe_SSL_sendfile_enter, void *ssl, int fd, __u64 offset,
+               size_t size) {
+    u64 pid_tgid = bpf_get_current_pid_tgid();
+    u32 pid = pid_tgid >> 32;
+    u32 uid = bpf_get_current_uid_gid();
+
+    (void)ssl;
+    (void)fd;
+    (void)offset;
+    (void)size;
+
+    if (!trace_allowed(uid, pid)) {
+        return 0;
+    }
+
+    inc_api_counter(TLS_COUNTER_SENDFILE);
+    return 0;
 }
 
 SEC("uprobe/do_handshake")
@@ -412,6 +512,8 @@ int BPF_URETPROBE(probe_SSL_do_handshake_exit) {
     if (!trace_allowed(uid, pid)) {
         return 0;
     }
+
+    inc_api_counter(TLS_COUNTER_HANDSHAKE);
 
     u64 *tsp = bpf_map_lookup_elem(&start_ns, &tid);
     if (tsp == 0)

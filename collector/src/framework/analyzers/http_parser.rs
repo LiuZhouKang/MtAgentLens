@@ -1,6 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 // Copyright (c) 2026 eunomia-bpf org.
 
+//! HTTP/1.x message parser.
+//!
+//! The start line and header list are parsed by `httparse` (MIT OR Apache-2.0)
+//! instead of the previous hand-rolled `\r\n` splitting, so header folding,
+//! trailing whitespace and oversized header lists are handled by a parser that
+//! is fuzzed upstream. The resulting `HTTPEvent` shape is unchanged: the same
+//! `first_line` / `method` / `path` / `protocol` / `status_code` / `headers` /
+//! `body` / `total_size` fields are produced from the same bytes.
+//!
+//! HTTP/2 plaintext is *not* HTTP/1.x and is never guessed at here: the preface
+//! and h2-frame-looking captures are routed to `analyzers::http2` before this
+//! parser runs, and this module refuses them defensively as well.
+
 use super::event::HTTPEvent;
 use super::{Analyzer, AnalyzerError};
 use crate::framework::core::Event;
@@ -8,6 +21,11 @@ use crate::framework::runners::EventStream;
 use async_trait::async_trait;
 use futures::stream::StreamExt;
 use std::collections::HashMap;
+
+/// Upper bound on one HTTP/1.x header list. `httparse` reports
+/// `TooManyHeaders` past this, which is treated as "not a complete message"
+/// (the event passes through untouched) rather than as an error.
+const MAX_H1_HEADERS: usize = 128;
 
 /// HTTP Parser Analyzer that parses SSL traffic into HTTP requests/responses
 pub struct HTTPParser {
@@ -52,8 +70,15 @@ impl HTTPParser {
         self
     }
 
-    /// Check if SSL data contains HTTP protocol data
+    /// Check if SSL data contains HTTP/1.x protocol data.
+    ///
+    /// HTTP/2 plaintext (preface or frame-looking binary) returns `false` so
+    /// the H2 shadow parser owns it, never this line-oriented parser.
     pub fn is_http_data(data: &str) -> bool {
+        if super::http2::looks_like_http2_start(data.as_bytes()) {
+            return false;
+        }
+
         // Look for HTTP patterns
         let has_http_request = data.contains("HTTP/1.")
             && (data.contains("GET ")
@@ -77,73 +102,83 @@ impl HTTPParser {
         has_http_request || has_http_response || has_http_headers
     }
 
-    /// Parse HTTP message from accumulated data
+    /// Parse HTTP message from accumulated data.
+    ///
+    /// Returns `None` when the head is incomplete or not an HTTP/1.x message;
+    /// an incomplete head must not be reported as a complete request/response.
     pub fn parse_http_message(data: &str) -> Option<HTTPMessage> {
-        let lines: Vec<&str> = data.split("\r\n").collect();
-
-        if lines.is_empty() {
+        if super::http2::looks_like_http2_start(data.as_bytes()) {
             return None;
         }
 
-        let first_line = lines[0];
+        let bytes = data.as_bytes();
+        // Keep the start line byte-identical to the wire: the old parser split
+        // on the first `\r\n`, and downstream filters match on it.
+        let first_line_end = bytes
+            .windows(2)
+            .position(|window| window == b"\r\n")
+            .unwrap_or(bytes.len());
+        if first_line_end == 0 {
+            return None;
+        }
+        let first_line = data.get(..first_line_end)?.to_string();
+
+        let mut header_storage = [httparse::EMPTY_HEADER; MAX_H1_HEADERS];
         let mut headers = HashMap::new();
-        let mut body_start = None;
-        let mut message_type = HTTPMessageType::Request;
-        let mut method = None;
-        let mut path = None;
-        let mut protocol = None;
-        let mut status_code = None;
-        let mut status_text = None;
-
-        // Parse first line to determine message type
-        if first_line.starts_with("HTTP/") {
-            // Response
-            message_type = HTTPMessageType::Response;
-            let parts: Vec<&str> = first_line.splitn(3, ' ').collect();
-            if parts.len() >= 2 {
-                if let Ok(code) = parts[1].parse::<u16>() {
-                    status_code = Some(code);
-                }
-                if parts.len() >= 3 {
-                    status_text = Some(parts[2].to_string());
-                }
-                protocol = Some(parts[0].to_string());
-            }
-        } else {
-            // Request
-            let parts: Vec<&str> = first_line.splitn(3, ' ').collect();
-            if parts.len() >= 3 {
-                method = Some(parts[0].to_string());
-                path = Some(parts[1].to_string());
-                protocol = Some(parts[2].to_string());
-            }
-        }
-
-        // Parse headers
-        for (i, line) in lines.iter().enumerate().skip(1) {
-            if line.is_empty() {
-                body_start = Some(i + 1);
-                break;
-            }
-            if let Some(colon_pos) = line.find(':') {
-                let key = line[..colon_pos].trim().to_lowercase();
-                let value = line[colon_pos + 1..].trim().to_string();
-                headers.insert(key, value);
-            }
-        }
-
-        // Extract body if present
-        let body = if let Some(start) = body_start {
-            if start < lines.len() {
-                let body_lines: Vec<&str> = lines[start..].to_vec();
-                let body_content = body_lines.join("\r\n");
-                if !body_content.trim().is_empty() {
-                    Some(body_content)
-                } else {
-                    None
-                }
+        let (message_type, method, path, protocol, status_code, status_text, head_len) =
+            if first_line.starts_with("HTTP/") {
+                let mut response = httparse::Response::new(&mut header_storage);
+                let status = response.parse(bytes).ok()?;
+                let head_len = match status {
+                    httparse::Status::Complete(len) => len,
+                    httparse::Status::Partial => return None,
+                };
+                let protocol = response.version.map(|version| format!("HTTP/1.{version}"));
+                let status_code = response.code;
+                let status_text = response.reason.map(str::to_string);
+                collect_headers(&mut headers, response.headers);
+                (
+                    HTTPMessageType::Response,
+                    None,
+                    None,
+                    protocol,
+                    status_code,
+                    status_text,
+                    head_len,
+                )
             } else {
+                let mut request = httparse::Request::new(&mut header_storage);
+                let status = request.parse(bytes).ok()?;
+                let head_len = match status {
+                    httparse::Status::Complete(len) => len,
+                    httparse::Status::Partial => return None,
+                };
+                if request.method.is_none() || request.path.is_none() {
+                    return None;
+                }
+                let method = request.method.map(str::to_string);
+                let path = request.path.map(str::to_string);
+                let protocol = request.version.map(|version| format!("HTTP/1.{version}"));
+                collect_headers(&mut headers, request.headers);
+                (
+                    HTTPMessageType::Request,
+                    method,
+                    path,
+                    protocol,
+                    None,
+                    None,
+                    head_len,
+                )
+            };
+
+        // Everything past the head is the body, byte-for-byte (the old
+        // split/join over `\r\n` was an identity transform).
+        let body = if head_len < bytes.len() {
+            let body_content = String::from_utf8_lossy(&bytes[head_len..]).into_owned();
+            if body_content.trim().is_empty() {
                 None
+            } else {
+                Some(body_content)
             }
         } else {
             None
@@ -151,7 +186,7 @@ impl HTTPParser {
 
         Some(HTTPMessage {
             message_type,
-            first_line: first_line.to_string(),
+            first_line,
             headers,
             body,
             raw_data: data.to_string(),
@@ -246,6 +281,23 @@ impl HTTPParser {
     }
 }
 
+impl Default for HTTPParser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn collect_headers(headers: &mut HashMap<String, String>, parsed: &[httparse::Header<'_>]) {
+    for header in parsed {
+        let name = header.name.trim().to_ascii_lowercase();
+        if name.is_empty() {
+            continue;
+        }
+        let value = String::from_utf8_lossy(header.value).trim().to_string();
+        headers.insert(name, value);
+    }
+}
+
 #[async_trait]
 impl Analyzer for HTTPParser {
     async fn process(&mut self, stream: EventStream) -> Result<EventStream, AnalyzerError> {
@@ -262,6 +314,11 @@ impl Analyzer for HTTPParser {
                     if event.data.get("partial").and_then(|value| value.as_bool()) == Some(true) {
                         return Some(event);
                     }
+                    // HTTP/2 plaintext is owned by the shadow parser; its raw
+                    // frames must never be interpreted as HTTP/1.x lines.
+                    if event.data.get("transport").and_then(|value| value.as_str()) == Some("h2") {
+                        return Some(event);
+                    }
                     Self::handle_ssl_event(event, include_raw_data)
                 } else {
                     Some(event) // Pass through other events
@@ -274,5 +331,96 @@ impl Analyzer for HTTPParser {
 
     fn name(&self) -> &str {
         "HTTPParser"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn parse(data: &str) -> Option<HTTPMessage> {
+        HTTPParser::parse_http_message(data)
+    }
+
+    #[test]
+    fn parses_request_start_line_and_headers() {
+        let message = parse(
+            "POST /v1/messages?beta=true HTTP/1.1\r\nHost: api.anthropic.com\r\nContent-Length: 5\r\n\r\nhello",
+        )
+        .expect("complete request must parse");
+        assert_eq!(message.message_type, HTTPMessageType::Request);
+        assert_eq!(message.method.as_deref(), Some("POST"));
+        assert_eq!(message.path.as_deref(), Some("/v1/messages?beta=true"));
+        assert_eq!(message.protocol.as_deref(), Some("HTTP/1.1"));
+        assert_eq!(
+            message.headers.get("host").map(String::as_str),
+            Some("api.anthropic.com")
+        );
+        assert_eq!(message.body.as_deref(), Some("hello"));
+        assert_eq!(message.first_line, "POST /v1/messages?beta=true HTTP/1.1");
+    }
+
+    #[test]
+    fn parses_response_status_and_body() {
+        let message = parse(
+            "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\n\r\n{\"error\":\"rate\"}",
+        )
+        .expect("complete response must parse");
+        assert_eq!(message.message_type, HTTPMessageType::Response);
+        assert_eq!(message.status_code, Some(429));
+        assert_eq!(message.status_text.as_deref(), Some("Too Many Requests"));
+        assert_eq!(message.protocol.as_deref(), Some("HTTP/1.1"));
+        assert_eq!(
+            message.headers.get("content-type").map(String::as_str),
+            Some("application/json")
+        );
+        assert_eq!(message.body.as_deref(), Some("{\"error\":\"rate\"}"));
+    }
+
+    #[test]
+    fn incomplete_head_is_not_reported_as_a_message() {
+        assert!(parse("HTTP/1.1 200 OK\r\nContent-Len").is_none());
+        assert!(parse("GET /part").is_none());
+    }
+
+    #[test]
+    fn non_http_payloads_are_not_parsed() {
+        assert!(parse("{\"json\":true}").is_none());
+        assert!(parse("data: {\"x\":1}\n\n").is_none());
+    }
+
+    #[test]
+    fn http2_preface_and_frames_are_never_h1() {
+        let preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+        assert!(!HTTPParser::is_http_data(preface));
+        assert!(parse(preface).is_none());
+
+        let settings = [0u8, 0, 6, 4, 0, 0, 0, 0, 0];
+        let text = String::from_utf8_lossy(&settings).into_owned();
+        assert!(!HTTPParser::is_http_data(&text));
+        assert!(parse(&text).is_none());
+    }
+
+    #[test]
+    fn analyzer_wraps_the_parsed_message_in_the_existing_event_shape() {
+        let raw = Event::new_with_timestamp(
+            7,
+            "ssl".into(),
+            42,
+            "curl".into(),
+            json!({
+                "function": "WRITE/SEND",
+                "ssl_ptr": 4096,
+                "data": "GET /health HTTP/1.1\r\nHost: example.test\r\n\r\n",
+            }),
+        );
+        let parsed = HTTPParser::handle_ssl_event(raw, true).expect("event is kept");
+        assert_eq!(parsed.source, "http_parser");
+        assert_eq!(parsed.data["message_type"], "request");
+        assert_eq!(parsed.data["method"], "GET");
+        assert_eq!(parsed.data["path"], "/health");
+        assert_eq!(parsed.data["has_body"], false);
+        assert_eq!(parsed.data["captured_tls"]["ssl_ptr"], 4096);
     }
 }

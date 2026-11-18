@@ -15,8 +15,8 @@
 //
 //  1. A guard must first assert that what it inspects EXISTS and is non-empty.
 //     Otherwise it passes while checking nothing (see
-//     `responsibility_naming_guards.rs`, which inspects a directory that no
-//     longer exists and `continue`s forever).
+//     `responsibility_naming_guards.rs` (deleted in the 2026-11-17 cleanup),
+//     which inspected a directory that no longer exists and `continue`s forever).
 //  2. Guards check reality against a machine-readable source of truth, not
 //     against a hardcoded list. `docs/capabilities.json` is that source: adding
 //     a scenario category without registering it here fails the build, and

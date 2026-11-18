@@ -26,13 +26,15 @@ npm run build          # next build + normalize-static-export
 ```bash
 npm run lint           # ESLint
 npm run type-check     # tsc --noEmit
-npm run format:check   # Prettier
 npm run test           # vitest 单元测试
-npm run test:e2e       # Playwright E2E
-npm run ci:quality     # 以上全部 + coverage + build + a11y/响应式/交互审计
+npm run test:e2e       # Playwright E2E（Chromium，需后端与浏览器）
+npm run format:check   # Prettier，按需运行
+npm run test:coverage  # vitest + coverage，按需运行
 ```
 
-`npm run audit:*` 系列提供按维度的 Playwright 审计（a11y、响应式、交互延迟、兼容性、主题、视觉回归）。
+`npm run test:e2e` 覆盖会话、调用观测、数据库导入与 axe 可访问性检查；
+首次运行前先启动后端或按 `e2e/` 内注释准备数据。视觉回归和按维度审计脚本
+已退役，布局改动用 E2E 或截图人工核对。
 
 ## 页面
 

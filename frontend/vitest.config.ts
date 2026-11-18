@@ -1,9 +1,14 @@
 import { defineConfig } from 'vitest/config';
 import path from 'path';
+import { availableParallelism } from 'node:os';
 
 export default defineConfig({
   test: {
     environment: 'node',
+    // verify.sh runs this suite next to the Rust tests. Twelve workers is the
+    // best wall time on the 32-core reference machine; cap it on smaller hosts
+    // so Vitest never oversubscribes the CPU.
+    maxWorkers: Math.min(12, Math.max(1, availableParallelism())),
     // Use synchronous worker logging to avoid Vitest's pending-console RPC race.
     // https://github.com/vitest-dev/vitest/issues/11153
     disableConsoleIntercept: true,

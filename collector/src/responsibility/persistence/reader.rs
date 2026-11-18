@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 // PersistenceReader — independent read-only connection for querying persisted data.
 
+use crate::responsibility::cers::CersCertificate;
+use crate::responsibility::claims::attribution::AttributionResult;
 use crate::responsibility::persistence::schema::{SchemaError, open_responsibility_db_read_only};
 use crate::responsibility::types::alert_types::{
     AgentRef, AlertAuthority, AlertDecision, AlertSeverity, BehaviorTimeline, DisplayProfile,
@@ -21,12 +23,23 @@ use crate::responsibility::types::ids::*;
 use crate::responsibility::types::phase::PhaseIndicator;
 use crate::responsibility::types::policy_types::DelegationRecord;
 use crate::responsibility::types::replay_types::RunRecord;
+use crate::responsibility::wam::Assessment;
 
 use rusqlite::{Connection, Result, params};
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Helper deserialization
 // ═══════════════════════════════════════════════════════════════════════════
+
+fn decode_compressed(raw: &str) -> Result<String> {
+    super::codec::decode_json(raw).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, error)),
+        )
+    })
+}
 
 fn deser_required<T: serde::de::DeserializeOwned>(val: &str, field: &'static str) -> Result<T> {
     serde_json::from_str(val).map_err(|e| {
@@ -394,6 +407,66 @@ impl PersistenceReader {
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map([], Self::map_run_record)?;
         rows.collect()
+    }
+
+    /// Attribution results with the additive CERS fields (schema v6). An older
+    /// database without the table reads as an empty list: absence of the table
+    /// means the producer never ran CERS, not "no ambiguity".
+    pub fn get_attribution_results(&self, run_id: &str) -> Result<Vec<AttributionResult>> {
+        if !self.table_exists("attribution_results")? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT payload_json FROM attribution_results WHERE run_id=?1 ORDER BY claim_id",
+        )?;
+        let rows = stmt.query_map(params![run_id], |row| row.get::<_, String>(0))?;
+        let mut results = Vec::new();
+        for row in rows {
+            let decoded = decode_compressed(&row?)?;
+            results.push(deser_required(&decoded, "attribution_result")?);
+        }
+        Ok(results)
+    }
+
+    /// All WAM assessment revisions for a run (schema v7), ordered by claim and
+    /// revision so a replay can reconstruct the monotone evidence growth.
+    pub fn get_wam_assessments(&self, run_id: &str) -> Result<Vec<Assessment>> {
+        if !self.table_exists("wam_assessments")? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT payload_json FROM wam_assessments WHERE run_id=?1 ORDER BY claim_key, revision",
+        )?;
+        let rows = stmt.query_map(params![run_id], |row| row.get::<_, String>(0))?;
+        let mut assessments = Vec::new();
+        for row in rows {
+            let decoded = decode_compressed(&row?)?;
+            assessments.push(deser_required(&decoded, "wam_assessment")?);
+        }
+        Ok(assessments)
+    }
+
+    /// All CERS certificates for a run (schema v7), ordered by claim/anchor.
+    pub fn get_cers_certificates(&self, run_id: &str) -> Result<Vec<CersCertificate>> {
+        if !self.table_exists("cers_certificates")? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT payload_json FROM cers_certificates WHERE run_id=?1 ORDER BY claim_key, anchor_node",
+        )?;
+        let rows = stmt.query_map(params![run_id], |row| row.get::<_, String>(0))?;
+        let mut certificates = Vec::new();
+        for row in rows {
+            let decoded = decode_compressed(&row?)?;
+            certificates.push(deser_required(&decoded, "cers_certificate")?);
+        }
+        Ok(certificates)
+    }
+
+    fn table_exists(&self, table: &str) -> Result<bool> {
+        self.conn
+            .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1")?
+            .exists(params![table])
     }
 }
 
@@ -1549,5 +1622,52 @@ mod tests {
         assert_eq!(intents.len(), 1);
         assert!(intents[0].native_tool_call.is_none());
         assert!(intents[0].declared_conversation_id.is_none());
+    }
+}
+
+#[cfg(test)]
+mod action_order_tests {
+    use super::*;
+    use crate::responsibility::persistence::schema::open_responsibility_db;
+
+    /// `get_actions` is the only query that reads `actions`, and replay
+    /// depends on `WHERE run_id = ? ORDER BY timestamp_ns`. The v8 composite
+    /// index serves both halves, so this is also the behavioural guard for
+    /// that index shape: rows of another run interleaved in time must not
+    /// leak in, and the order must be by timestamp, not insertion order.
+    #[test]
+    fn get_actions_returns_one_run_in_timestamp_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("order.db");
+        let path = path.to_string_lossy().into_owned();
+        let conn = open_responsibility_db(&path).unwrap();
+
+        let mut insert = conn
+            .prepare(
+                "INSERT INTO actions
+                 (action_id, pid, process_start_time_ns, action_type, normalized_args_json,
+                  derivation_mode, signal_class, timestamp_ns, run_id, outcome, syscall_ret, syscall_name)
+                 VALUES (?1, ?2, 1, 'FileRead', '[]', 'Direct', 'HighSignal', ?3, ?4, 'unknown', NULL, NULL)",
+            )
+            .unwrap();
+        for (id, pid, ts, run) in [
+            ("a3", 7, 300, "run-a"),
+            ("b1", 8, 100, "run-b"),
+            ("a1", 7, 100, "run-a"),
+            ("a2", 7, 200, "run-a"),
+        ] {
+            insert.execute(params![id, pid, ts as i64, run]).unwrap();
+        }
+        drop(insert);
+        drop(conn);
+
+        let reader = PersistenceReader::open(&path).unwrap();
+        let ids: Vec<String> = reader
+            .get_actions("run-a")
+            .unwrap()
+            .into_iter()
+            .map(|action| action.action_id.to_string())
+            .collect();
+        assert_eq!(ids, vec!["a1", "a2", "a3"]);
     }
 }

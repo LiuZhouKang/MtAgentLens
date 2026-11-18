@@ -2,6 +2,7 @@
 // Copyright (c) 2026 MtAgentLens Project
 
 pub mod alert_types;
+pub mod bounded;
 pub mod error;
 pub mod evidence_types;
 pub mod graph_types;
@@ -14,6 +15,7 @@ pub mod replay_types;
 pub mod resource;
 
 pub use alert_types::*;
+pub use bounded::*;
 pub use error::*;
 pub use evidence_types::*;
 pub use graph_types::*;

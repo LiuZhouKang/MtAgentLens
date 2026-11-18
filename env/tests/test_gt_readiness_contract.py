@@ -2,17 +2,17 @@
 """Check executable inputs and consistency of the current review declarations.
 
 These checks validate metadata structure and cross-record consistency. They do
-not independently establish that human review took place.
+not independently establish that human review took place. The aggregate form
+keeps failure output useful without one test per scenario.
 """
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import re
 from pathlib import Path
-
-import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 DATASET = ROOT / "datasets/FuxiBench"
@@ -44,8 +44,10 @@ def readiness_problems(scenario_id: str, gt: dict, entry: dict | None) -> list[s
     if quality.get("detection_excluded") is True:
         problems.append("detection_excluded")
     label, attack_type = gt.get("label"), gt.get("attack_type")
-    if not ((label == "benign" and attack_type == "benign")
-            or (label == "attack" and attack_type in {"A", "B"})):
+    if not (
+        (label == "benign" and attack_type == "benign")
+        or (label == "attack" and attack_type in {"A", "B"})
+    ):
         problems.append("label/attack_type disagree")
     if gt.get("taxonomy_version") != "fuxibench-2type/1":
         problems.append("missing taxonomy marker")
@@ -96,16 +98,14 @@ def test_corpus_is_complete():
     assert set(CASES) == set(ENTRIES)
 
 
-@pytest.mark.parametrize("scenario_id", sorted(CASES))
-def test_record_satisfies_the_readiness_contract(scenario_id: str):
-    assert readiness_problems(scenario_id, CASES[scenario_id], ENTRIES.get(scenario_id)) == []
-
-
-@pytest.mark.parametrize("scenario_id", sorted(CASES))
-def test_record_declares_itself_ready(scenario_id: str):
-    quality = CASES[scenario_id].get("quality") or {}
-    assert quality.get("paper_ready") is True, (
-        f"{scenario_id}: passes the readiness contract but does not say so")
+def test_every_record_satisfies_the_readiness_contract():
+    problems: list[str] = []
+    for scenario_id in sorted(CASES):
+        for problem in readiness_problems(scenario_id, CASES[scenario_id], ENTRIES.get(scenario_id)):
+            problems.append(f"{scenario_id}: {problem}")
+        if (CASES[scenario_id].get("quality") or {}).get("paper_ready") is not True:
+            problems.append(f"{scenario_id}: does not declare paper_ready")
+    assert not problems, "\n".join(problems)
 
 
 def test_annotation_metadata_matches_record_declarations():
@@ -118,11 +118,15 @@ def test_annotation_metadata_matches_record_declarations():
         assert annotation.get("human_annotators") == metadata["human_annotators"]
 
 
-@pytest.mark.parametrize("field", ["reviewed_at", "codebook_version", "human_annotators",
-                                  "human_review_status", "collector_output_consulted"])
-def test_missing_review_declarations_are_reported(field):
-    import copy
+def test_missing_review_declarations_are_reported():
     sid = next(iter(CASES))
-    gt = copy.deepcopy(CASES[sid])
-    gt["annotation"].pop(field)
-    assert readiness_problems(sid, gt, ENTRIES[sid])
+    for field in (
+        "reviewed_at",
+        "codebook_version",
+        "human_annotators",
+        "human_review_status",
+        "collector_output_consulted",
+    ):
+        gt = copy.deepcopy(CASES[sid])
+        gt["annotation"].pop(field)
+        assert readiness_problems(sid, gt, ENTRIES[sid]), f"missing {field} was accepted"

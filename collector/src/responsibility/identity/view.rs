@@ -632,7 +632,7 @@ mod tests {
     use crate::responsibility::types::{
         MessageId, NativeToolCallFormat, NativeToolCallRef, ProcessId, TlsSessionId,
     };
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap};
 
     fn pid(pid: u32, start: u64) -> ProcessId {
         ProcessId::new(pid, start)
@@ -1292,7 +1292,7 @@ mod tests {
     fn c4_uses_the_passed_custom_comm_boundary() {
         let parent = pid(100, 1);
         let child = pid(200, 2);
-        let mut processes = HashMap::new();
+        let mut processes = BTreeMap::new();
         processes.insert(parent, process(parent, "my-agent"));
         processes.insert(child, process(child, "my-agent"));
         let mut parent_map = HashMap::new();
@@ -1313,6 +1313,7 @@ mod tests {
             child_map,
             tls_to_process,
             tls_participants,
+            process_to_tls_sessions: HashMap::new(),
             tls_to_messages: HashMap::new(),
             conversation_to_processes: HashMap::new(),
             process_to_conversations: HashMap::new(),

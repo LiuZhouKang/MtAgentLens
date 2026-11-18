@@ -54,11 +54,20 @@ export function useRunEvidence(activeRunId: string | null) {
     return evidenceQuery.data?.evidence ?? EMPTY_EVIDENCE.evidence;
   }, [isDemo, isDbBacked, isApiBacked, storeEvidence, evidenceQuery.data?.evidence]);
 
+  // A capture-only / live run without a responsibility DB legitimately has no
+  // evidence endpoint (HTTP 404). That is a missing artifact, not a failed
+  // query: the workbench already renders the explicit "db data pending" state.
+  // Surface only real transport/server failures as an error banner.
+  const evidenceError = evidenceQuery.error;
+  const missingArtifact =
+    evidenceError instanceof Error && /\b404\b/.test(evidenceError.message);
   return {
     evidenceItems,
     evidenceQuery,
     evidenceLoading: isApiBacked && evidenceQuery.isLoading,
     evidenceError:
-      isApiBacked && evidenceQuery.error instanceof Error ? evidenceQuery.error.message : null,
+      isApiBacked && !missingArtifact && evidenceError instanceof Error
+        ? evidenceError.message
+        : null,
   };
 }

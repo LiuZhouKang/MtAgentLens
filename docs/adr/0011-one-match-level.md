@@ -78,9 +78,12 @@ value. Had any existed, the mapping table below is the interpretation to use.
    at it. The assertion is unchanged.
 4. **Rename** the `NewEvidenceCorrelator` alias back to `EvidenceCorrelator`
    now that the legacy one no longer exists — one name, one type.
-5. **Gate it**: `collector/tests/single_source_constants.rs` asserts exactly one
-   `enum MatchLevel` and exactly one `AGENT_COMMS` definition in
-   `collector/src`. A second copy fails the build.
+5. **Gate it (retired 2026-11-17)**: `collector/tests/single_source_constants.rs`
+   used to assert exactly one `enum MatchLevel` and exactly one `AGENT_COMMS`
+   definition in `collector/src`. The guard was removed in the dirty-tree
+   cleanup; it is deliberately not replaced by another text-scanning test. The
+   invariant stays architectural, and a duplicate type should be eliminated at
+   the type/re-export level rather than by reviving a scanner.
 
 ## Consequences
 
@@ -98,6 +101,7 @@ value. Had any existed, the mapping table below is the interpretation to use.
 
 - `cargo check --all-targets` after deletion: no references remain.
 - `cargo test`: 1018 passed / 0 failed / 3 ignored.
-- `single_source_constants` passes and fails if a second `enum MatchLevel` or
-  `AGENT_COMMS` definition is added.
+- `single_source_constants` was removed in the 2026-11-17 cleanup; there is no
+  automated text-scanning guard today. Duplicate types are eliminated at the
+  type/re-export level, not by restoring the scanner.
 - `docs/prepare/09-后端代码深度详解.md` no longer describes the deleted file.

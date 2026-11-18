@@ -10,6 +10,17 @@ import type {
 
 const BASE = '';
 
+/** HTTP failure that keeps the status code so callers can distinguish 404. */
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+}
+
 /** 统一实时 SSE 端点（后端 record/trace 直播流：告警 + 原始事件 + 心跳）。 */
 export const LIVE_EVENTS_URL = '/api/live/events';
 
@@ -25,7 +36,7 @@ async function fetchJson<T>(url: string): Promise<T> {
     const res = await fetch(`${BASE}${url}`, { signal: controller.signal });
     if (!res.ok) {
       const err = await res.json().catch(() => ({ message: res.statusText }));
-      throw new Error(err.message || `HTTP ${res.status}`);
+      throw new ApiError(err.message || `HTTP ${res.status}`, res.status);
     }
     const body = await res.json();
     return body.data ?? body;
@@ -42,7 +53,7 @@ async function fetchBuffer(url: string, timeoutMs = FETCH_TIMEOUT_MS): Promise<A
     const res = await fetch(`${BASE}${url}`, { signal: controller.signal });
     if (!res.ok) {
       const err = await res.json().catch(() => ({ message: res.statusText }));
-      throw new Error(err.message || `HTTP ${res.status}`);
+      throw new ApiError(err.message || `HTTP ${res.status}`, res.status);
     }
     return await res.arrayBuffer();
   } finally {
@@ -111,4 +122,7 @@ export const api = {
 
   getSnapshots: (id: string) => fetchJson<GraphSnapshot[]>(`/api/runs/${id}/snapshots`),
 
+  /** Validated by the caller: unknown wire shapes must not become zero successes. */
+  getCalls: (id: string): Promise<unknown> =>
+    fetchJson<unknown>(`/api/runs/${encodeURIComponent(id)}/calls`),
 };

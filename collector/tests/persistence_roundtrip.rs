@@ -7,6 +7,7 @@
 // first. The optional MTAGENTLENS_CONTRACT_DB export feeds the browser e2e
 // test with the same fully flushed database; no source fixture is generated.
 
+use mtagentlens::responsibility::persistence::schema::LATEST_SCHEMA_VERSION;
 use mtagentlens::responsibility::persistence::{
     PersistRecord, PersistenceReader, PersistenceWriter, WriterConfig,
 };
@@ -195,7 +196,7 @@ async fn shared_ids_round_trip_per_run_through_real_writer_and_reader() {
     let schema_version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .expect("read schema version");
-    assert_eq!(schema_version, 5);
+    assert_eq!(schema_version, LATEST_SCHEMA_VERSION);
 
     for spec in &RUNS {
         let alerts = reader

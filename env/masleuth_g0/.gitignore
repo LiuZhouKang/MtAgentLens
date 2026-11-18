@@ -1,0 +1,8 @@
+# G0 runtime artifacts are local-only (same policy as env/runs/).
+runs/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+# Rust replay harness build output (cargo target dir)
+tools/g0_collector_replay/target/

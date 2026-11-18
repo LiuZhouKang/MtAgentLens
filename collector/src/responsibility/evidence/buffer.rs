@@ -27,6 +27,10 @@ const DEFAULT_TTL_NS: u64 = 120_000_000_000; // 120 seconds
 #[derive(Debug, Clone)]
 pub struct IntentBuffer {
     items: VecDeque<Intent>,
+    /// Monotonic insertion sequence parallel to `items` (M2b inverted index:
+    /// lets the correlator refer to a buffered item without cloning it).
+    seqs: VecDeque<u64>,
+    next_seq: u64,
     // Fast lookup: tracks which intent IDs are currently buffered
     ids: HashSet<IntentId>,
     max_size: usize,
@@ -37,6 +41,8 @@ impl IntentBuffer {
     pub fn new() -> Self {
         Self {
             items: VecDeque::new(),
+            seqs: VecDeque::new(),
+            next_seq: 0,
             ids: HashSet::new(),
             max_size: DEFAULT_MAX_SIZE,
             ttl_ns: DEFAULT_TTL_NS,
@@ -47,6 +53,8 @@ impl IntentBuffer {
     pub fn with_config(max_size: usize, ttl_ns: u64) -> Self {
         Self {
             items: VecDeque::new(),
+            seqs: VecDeque::new(),
+            next_seq: 0,
             ids: HashSet::new(),
             max_size,
             ttl_ns,
@@ -64,6 +72,8 @@ impl IntentBuffer {
 
         self.ids.insert(intent.intent_id.clone());
         self.items.push_back(intent);
+        self.seqs.push_back(self.next_seq);
+        self.next_seq += 1;
     }
 
     /// Evict all intents older than `now_ns - ttl_ns`.
@@ -72,6 +82,7 @@ impl IntentBuffer {
         while let Some(front) = self.items.front() {
             if front.timestamp_ns < cutoff {
                 let removed = self.items.pop_front().unwrap();
+                self.seqs.pop_front();
                 self.ids.remove(&removed.intent_id);
             } else {
                 break;
@@ -83,6 +94,7 @@ impl IntentBuffer {
     fn evict_oldest_if_full(&mut self) {
         while self.items.len() >= self.max_size {
             if let Some(removed) = self.items.pop_front() {
+                self.seqs.pop_front();
                 self.ids.remove(&removed.intent_id);
             }
         }
@@ -106,12 +118,39 @@ impl IntentBuffer {
     /// Drain all items from the buffer (for batch processing).
     pub fn drain_all(&mut self) -> Vec<Intent> {
         self.ids.clear();
+        self.seqs.clear();
+        self.next_seq = 0;
         self.items.drain(..).collect()
     }
 
     /// Get a reference to the buffer contents.
     pub fn as_slice(&self) -> &VecDeque<Intent> {
         &self.items
+    }
+
+    /// Sequence number of the oldest live item; equals `next_seq` when empty.
+    pub fn front_seq(&self) -> u64 {
+        self.seqs.front().copied().unwrap_or(self.next_seq)
+    }
+
+    /// Monotonic sequence that the next pushed item will receive.
+    pub fn next_seq(&self) -> u64 {
+        self.next_seq
+    }
+
+    /// Item at an absolute sequence number, if still buffered.
+    pub fn item_at_seq(&self, seq: u64) -> Option<&Intent> {
+        let front = self.seqs.front().copied()?;
+        if seq < front {
+            return None;
+        }
+        let index = usize::try_from(seq - front).ok()?;
+        self.items.get(index)
+    }
+
+    /// Iterate `(sequence, item)` in insertion order.
+    pub fn iter_seqs(&self) -> impl Iterator<Item = (u64, &Intent)> {
+        self.seqs.iter().copied().zip(self.items.iter())
     }
 }
 
@@ -130,6 +169,9 @@ impl Default for IntentBuffer {
 #[derive(Debug, Clone)]
 pub struct ActionBuffer {
     items: VecDeque<Action>,
+    /// Monotonic insertion sequence parallel to `items`.
+    seqs: VecDeque<u64>,
+    next_seq: u64,
     // Fast lookup: tracks which action IDs are currently buffered
     ids: HashSet<ActionId>,
     max_size: usize,
@@ -140,6 +182,8 @@ impl ActionBuffer {
     pub fn new() -> Self {
         Self {
             items: VecDeque::new(),
+            seqs: VecDeque::new(),
+            next_seq: 0,
             ids: HashSet::new(),
             max_size: DEFAULT_MAX_SIZE,
             ttl_ns: DEFAULT_TTL_NS,
@@ -150,6 +194,8 @@ impl ActionBuffer {
     pub fn with_config(max_size: usize, ttl_ns: u64) -> Self {
         Self {
             items: VecDeque::new(),
+            seqs: VecDeque::new(),
+            next_seq: 0,
             ids: HashSet::new(),
             max_size,
             ttl_ns,
@@ -167,6 +213,8 @@ impl ActionBuffer {
 
         self.ids.insert(action.action_id.clone());
         self.items.push_back(action);
+        self.seqs.push_back(self.next_seq);
+        self.next_seq += 1;
     }
 
     /// Evict all actions older than `now_ns - ttl_ns`.
@@ -175,6 +223,7 @@ impl ActionBuffer {
         while let Some(front) = self.items.front() {
             if front.timestamp_ns < cutoff {
                 let removed = self.items.pop_front().unwrap();
+                self.seqs.pop_front();
                 self.ids.remove(&removed.action_id);
             } else {
                 break;
@@ -186,6 +235,7 @@ impl ActionBuffer {
     fn evict_oldest_if_full(&mut self) {
         while self.items.len() >= self.max_size {
             if let Some(removed) = self.items.pop_front() {
+                self.seqs.pop_front();
                 self.ids.remove(&removed.action_id);
             }
         }
@@ -209,12 +259,39 @@ impl ActionBuffer {
     /// Drain all items from the buffer (for batch processing).
     pub fn drain_all(&mut self) -> Vec<Action> {
         self.ids.clear();
+        self.seqs.clear();
+        self.next_seq = 0;
         self.items.drain(..).collect()
     }
 
     /// Get a reference to the buffer contents.
     pub fn as_slice(&self) -> &VecDeque<Action> {
         &self.items
+    }
+
+    /// Sequence number of the oldest live item; equals `next_seq` when empty.
+    pub fn front_seq(&self) -> u64 {
+        self.seqs.front().copied().unwrap_or(self.next_seq)
+    }
+
+    /// Monotonic sequence that the next pushed item will receive.
+    pub fn next_seq(&self) -> u64 {
+        self.next_seq
+    }
+
+    /// Item at an absolute sequence number, if still buffered.
+    pub fn item_at_seq(&self, seq: u64) -> Option<&Action> {
+        let front = self.seqs.front().copied()?;
+        if seq < front {
+            return None;
+        }
+        let index = usize::try_from(seq - front).ok()?;
+        self.items.get(index)
+    }
+
+    /// Iterate `(sequence, item)` in insertion order.
+    pub fn iter_seqs(&self) -> impl Iterator<Item = (u64, &Action)> {
+        self.seqs.iter().copied().zip(self.items.iter())
     }
 }
 

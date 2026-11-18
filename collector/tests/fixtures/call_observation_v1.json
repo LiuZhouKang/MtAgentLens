@@ -1,0 +1,49 @@
+{
+  "schema": "mtagentlens.calls/v1",
+  "scope": "events_artifact",
+  "observations": [
+    {
+      "id": "run:1:0",
+      "timestamp_ns": "1700000000000000000",
+      "pid": 42,
+      "comm": "synthetic-agent",
+      "source": "http_parser",
+      "observation": {
+        "schema": "mtagentlens.call-observation/v1",
+        "protocol": "anthropic",
+        "kind": "llm_response",
+        "status": "completed",
+        "model": "synthetic-model",
+        "operation": "generate",
+        "response_id": "synthetic-response",
+        "rpc_id": null,
+        "input_tokens": 10,
+        "output_tokens": 2,
+        "cache_creation_input_tokens": null,
+        "cache_read_input_tokens": null,
+        "tool_names": [
+          "Read"
+        ],
+        "tool_calls": [
+          {
+            "id": "toolu_1",
+            "name": "Read",
+            "index": null,
+            "arguments_digest": "ef8caadddd0125d1b6730e1a83de06170c57977fa2e9f0ffbcba36e2d182241d"
+          }
+        ],
+        "arguments_digest": null,
+        "finish_reasons": [
+          "tool_use"
+        ],
+        "streaming": false,
+        "latency_ns": null,
+        "ttft_ns": null
+      }
+    }
+  ],
+  "total_observations": 1,
+  "omitted_observations": 0,
+  "incomplete_tail": false,
+  "rotated_logs_included": false
+}

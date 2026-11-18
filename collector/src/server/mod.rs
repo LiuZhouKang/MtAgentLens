@@ -6,9 +6,13 @@
 //! This module provides functionality to embed the Next.js frontend build artifacts
 //! directly into the Rust binary and serve them via HTTP.
 
+pub mod agents;
 pub mod api_types;
 pub mod assets;
+pub mod calls;
 pub mod live_sse;
+pub mod retention;
+pub mod telemetry;
 pub mod web;
 
 pub use web::WebServer;

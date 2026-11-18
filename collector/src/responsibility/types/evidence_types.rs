@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 pub enum NativeToolCallFormat {
     Anthropic,
     OpenAi,
+    Gemini,
+    OpenAiResponses,
 }
 
 impl NativeToolCallFormat {
@@ -20,6 +22,8 @@ impl NativeToolCallFormat {
         match self {
             Self::Anthropic => 0,
             Self::OpenAi => 1,
+            Self::Gemini => 2,
+            Self::OpenAiResponses => 3,
         }
     }
 }

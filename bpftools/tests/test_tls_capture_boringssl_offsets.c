@@ -56,6 +56,14 @@ static const unsigned char write_pat[] = {
     0x18, 0x41, 0x89, 0xd7, 0x49, 0x89, 0xf6, 0x48,
     0x89, 0xfb
 };
+static const unsigned char peek_pat[] = {
+    0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56,
+    0x41, 0x54, 0x53, 0x48, 0x83, 0xbf, 0x98, 0x00,
+    0x00, 0x00, 0x00, 0x0f, 0x85
+};
+static const unsigned char quic_rbx[] = {
+    0x48, 0x83, 0xbb, 0x98, 0x00, 0x00, 0x00, 0x00
+};
 
 #define TEST_CHUNK_SIZE BORINGSSL_SCAN_CHUNK /* place read across a chunk edge */
 #define HS_DELTA 0x6F0u
@@ -222,17 +230,60 @@ static void test_write_fallback_window(void)
     char path[256];
     size_t read_off = 4096;
     size_t wr_off = read_off + WR_FALLBACK_DELTA;
-    size_t size = wr_off + sizeof(write_pat) + 8;
+    size_t quic_off = wr_off + sizeof(write_pat);
+    size_t size = quic_off + sizeof(quic_rbx) + 8;
     struct placement p[] = {
         {read_off, read_pat, sizeof(read_pat)},
         {wr_off, write_pat, sizeof(write_pat)},
+        /* The fallback scan must prove this is the real SSL_write. */
+        {quic_off, quic_rbx, sizeof(quic_rbx)},
     };
 
-    if (make_fixture(path, sizeof(path), size, p, 2) != 0) {
+    if (make_fixture(path, sizeof(path), size, p, 3) != 0) {
         check(false, "write-fallback fixture: failed to create temp file");
         return;
     }
     expect_offsets("write-fallback", path, true, 0, read_off, wr_off);
+    unlink(path);
+}
+
+static void test_bun14_peek_offsets(void)
+{
+    char path[256];
+    size_t read_off = 0x4000;
+    size_t wr_off = read_off + 0xE60;
+    size_t size = wr_off + sizeof(write_pat) + 32;
+    struct placement p[] = {
+        {read_off, peek_pat, sizeof(peek_pat)},
+        {wr_off, write_pat, sizeof(write_pat)},
+    };
+
+    if (make_fixture(path, sizeof(path), size, p, 2) != 0) {
+        check(false, "bun1.4 fixture: failed to create temp file");
+        return;
+    }
+    expect_offsets("bun1.4-peek", path, true, 0, read_off, wr_off);
+    unlink(path);
+}
+
+static void test_peek_pattern_wins_over_legacy_read(void)
+{
+    char path[256];
+    size_t peek_off = 0x8000;
+    size_t legacy_off = 0x2000;
+    size_t wr_off = peek_off + 0xE60;
+    size_t size = wr_off + sizeof(write_pat) + 32;
+    struct placement p[] = {
+        {legacy_off, read_pat, sizeof(read_pat)},
+        {peek_off, peek_pat, sizeof(peek_pat)},
+        {wr_off, write_pat, sizeof(write_pat)},
+    };
+
+    if (make_fixture(path, sizeof(path), size, p, 3) != 0) {
+        check(false, "peek-preference fixture: failed to create temp file");
+        return;
+    }
+    expect_offsets("peek-preference", path, true, 0, peek_off, wr_off);
     unlink(path);
 }
 
@@ -249,8 +300,9 @@ static void test_missing_write_keeps_read(void)
         check(false, "missing-write fixture: failed to create temp file");
         return;
     }
-    /* Old logic reports found=false but still fills ssl_read. */
-    expect_offsets("missing-write", path, false, 0, read_off, 0);
+    /* A readable read entry is still useful: the snapshot is partial, not a
+     * failed detection, and the write side remains visibly unknown (0). */
+    expect_offsets("missing-write", path, true, 0, read_off, 0);
     unlink(path);
 }
 
@@ -374,6 +426,8 @@ static void run_synthetic_tests(void)
     test_optional_handshake_missing();
     test_handshake_fallback_search();
     test_write_fallback_window();
+    test_bun14_peek_offsets();
+    test_peek_pattern_wins_over_legacy_read();
     test_missing_write_keeps_read();
     test_read_errors_are_not_optional_handshake_absence();
     test_truncated_and_empty();

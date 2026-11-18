@@ -20,7 +20,7 @@ pub const APPLICATION_ID: i64 = 0x4D54_4C31;
 
 /// Highest schema version this binary can write. Bumped only together with the
 /// matching entry in [`MIGRATIONS`].
-pub const LATEST_SCHEMA_VERSION: i64 = 5;
+pub const LATEST_SCHEMA_VERSION: i64 = 8;
 
 /// Tables that only the retired causal schema has. Any hit means the file is a
 /// legacy causal database and must never receive live DDL.
@@ -943,6 +943,80 @@ fn migrate_to_v5(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// v6 — persist the additive CERS fields on attribution results.
+///
+/// `AttributionResult` started growing research-plane fields (roles,
+/// alternatives, missing evidence, coverage, certificate). They are stored as
+/// one JSON payload per (run, claim) so legacy readers keep working and the
+/// single schema stays a projection of the analysis plane, not a second model.
+fn migrate_to_v6(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS attribution_results (
+            run_id TEXT NOT NULL,
+            claim_id TEXT NOT NULL,
+            version INTEGER NOT NULL,
+            payload_json TEXT NOT NULL,
+            PRIMARY KEY(run_id, claim_id)
+        );",
+    )
+}
+
+/// v7 — persist WAM assessment revisions and CERS certificates.
+///
+/// WAM evidence references only grow; each row is one immutable assessment
+/// revision (`run_id, claim_key, revision`). CERS certificates are stored per
+/// anchor node. Typed columns exist for query/diagnostics; `payload_json` is
+/// the authoritative serialized record.
+fn migrate_to_v7(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS wam_assessments (
+            run_id TEXT NOT NULL,
+            claim_key TEXT NOT NULL,
+            revision INTEGER NOT NULL,
+            decision TEXT NOT NULL,
+            actionable INTEGER NOT NULL,
+            stages_json TEXT NOT NULL,
+            witnesses_json TEXT NOT NULL,
+            rules_json TEXT NOT NULL,
+            coverage_json TEXT NOT NULL,
+            supersedes_revision INTEGER,
+            refuted_by_json TEXT NOT NULL DEFAULT '[]',
+            scope_reduced INTEGER NOT NULL DEFAULT 0,
+            evicted INTEGER NOT NULL DEFAULT 0,
+            payload_json TEXT NOT NULL,
+            PRIMARY KEY(run_id, claim_key, revision)
+        );
+        CREATE TABLE IF NOT EXISTS cers_certificates (
+            run_id TEXT NOT NULL,
+            claim_key TEXT NOT NULL,
+            anchor_node TEXT NOT NULL,
+            result_code TEXT NOT NULL,
+            uniqueness INTEGER NOT NULL,
+            coverage_complete INTEGER NOT NULL,
+            payload_json TEXT NOT NULL,
+            PRIMARY KEY(run_id, claim_key, anchor_node)
+        );",
+    )
+}
+
+/// v8 — one index for the only query that reads `actions`.
+///
+/// `reader::get_actions` is `WHERE run_id = ? ORDER BY timestamp_ns`. The v1
+/// schema shipped three indexes and none of them covers that shape, so every
+/// read sorted the whole run through a temporary B-tree. On the write side
+/// each row paid for three extra B-trees, and `idx_actions_process` has no
+/// consumer anywhere in the tree. One composite index serves both filter and
+/// order and keeps inserts for the active run near the index tail
+/// (ADR-0029).
+fn migrate_to_v8(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "DROP INDEX IF EXISTS idx_actions_run;
+         DROP INDEX IF EXISTS idx_actions_ts;
+         DROP INDEX IF EXISTS idx_actions_process;
+         CREATE INDEX IF NOT EXISTS idx_actions_run_ts ON actions(run_id, timestamp_ns);",
+    )
+}
+
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
@@ -963,6 +1037,18 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 5,
         apply: migrate_to_v5,
+    },
+    Migration {
+        version: 6,
+        apply: migrate_to_v6,
+    },
+    Migration {
+        version: 7,
+        apply: migrate_to_v7,
+    },
+    Migration {
+        version: 8,
+        apply: migrate_to_v8,
     },
 ];
 
@@ -2369,5 +2455,44 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, rusqlite::Error::SqliteFailure(_, _)));
+    }
+}
+
+#[cfg(test)]
+mod write_locality_tests {
+    use super::*;
+
+    /// `actions` is the only high-volume append table, and exactly one query
+    /// reads it: `WHERE run_id = ? ORDER BY timestamp_ns` (`reader::get_actions`).
+    /// v8 therefore keeps one composite index and drops the three that either
+    /// no query uses (`idx_actions_process`) or only half-serve it
+    /// (`idx_actions_run`, `idx_actions_ts`) while costing an extra B-tree
+    /// write per row (ADR-0029).
+    #[test]
+    fn actions_keeps_only_the_run_timestamp_index() {
+        let conn = Connection::open_in_memory().unwrap();
+        run_migrations(&conn).unwrap();
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT name FROM sqlite_master
+                 WHERE type='index' AND tbl_name='actions' ORDER BY name",
+            )
+            .unwrap();
+        let names: Vec<String> = stmt
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+
+        assert_eq!(
+            names,
+            vec![
+                "idx_actions_run_ts".to_string(),
+                // The `action_id TEXT PRIMARY KEY` uniqueness index.
+                "sqlite_autoindex_actions_1".to_string(),
+            ],
+            "index churn on the hottest table must stay at one secondary index"
+        );
     }
 }

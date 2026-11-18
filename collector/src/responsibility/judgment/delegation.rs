@@ -177,18 +177,22 @@ impl DelegationTracker {
     }
 
     /// Check all pending spawns for a given agent assignment.
+    ///
+    /// The caller supplies lookups for exactly the child pids the tracker
+    /// holds, so the runtime never has to clone its whole identity map per
+    /// event. At 10M process events the previous `pid -> agent` map build was
+    /// O(identities) per event and dominated the run.
     pub fn drain_delegations(
         &mut self,
-        pid_agent_map: &HashMap<u32, String>,
+        mut agent_for_pid: impl FnMut(u32) -> Option<String>,
     ) -> Vec<DelegationObservation> {
         let pids: Vec<u32> = self.process_origins.keys().copied().collect();
         let mut records = Vec::new();
         for child_pid in pids {
-            if let Some(child_agent_id) = pid_agent_map.get(&child_pid) {
-                let child_agent_id = child_agent_id.clone();
-                if let Some(record) = self.try_delegation(child_pid, &child_agent_id) {
-                    records.push(record);
-                }
+            if let Some(child_agent_id) = agent_for_pid(child_pid)
+                && let Some(record) = self.try_delegation(child_pid, &child_agent_id)
+            {
+                records.push(record);
             }
         }
         // Bound `known_delegations` by agent-pair count rather than by pending
@@ -295,16 +299,14 @@ mod tests {
     /// origin was consumed, so a later spawn re-emitted the same pair.
     #[test]
     fn drain_does_not_reeemit_a_consumed_pair() {
-        use std::collections::HashMap;
-
         let mut tracker = DelegationTracker::new();
         tracker.record_spawn(spawn(100, 11, 200, 22, "agent-a", 1000, "claude"));
-        let map = HashMap::from([(200u32, "agent-b".to_string())]);
-        assert_eq!(tracker.drain_delegations(&map).len(), 1);
+        let lookup = |pid: u32| (pid == 200).then(|| "agent-b".to_string());
+        assert_eq!(tracker.drain_delegations(lookup).len(), 1);
 
         tracker.record_spawn(spawn(100, 11, 200, 22, "agent-a", 2000, "claude"));
         assert!(
-            tracker.drain_delegations(&map).is_empty(),
+            tracker.drain_delegations(lookup).is_empty(),
             "the same (from, to) pair must not be emitted twice"
         );
     }
@@ -315,12 +317,30 @@ mod tests {
         tracker.record_spawn(spawn(100, 11, 200, 22, "agent-a", 1000, "claude"));
         tracker.record_spawn(spawn(100, 11, 300, 33, "agent-a", 2000, "claude"));
 
-        let mut pid_map = HashMap::new();
-        pid_map.insert(200, "agent-b".to_string());
-        pid_map.insert(300, "agent-c".to_string());
-
-        let records = tracker.drain_delegations(&pid_map);
+        let records = tracker.drain_delegations(|pid| match pid {
+            200 => Some("agent-b".to_string()),
+            300 => Some("agent-c".to_string()),
+            _ => None,
+        });
         assert_eq!(records.len(), 2);
+    }
+
+    /// The lookup must be asked only about pending child pids: an eager
+    /// `pid -> agent` map clone per event was the 10M process bottleneck.
+    #[test]
+    fn drain_queries_only_pending_child_pids() {
+        let mut tracker = DelegationTracker::new();
+        tracker.record_spawn(spawn(100, 11, 200, 22, "agent-a", 1000, "claude"));
+
+        let mut asked = Vec::new();
+        let records = tracker.drain_delegations(|pid| {
+            asked.push(pid);
+            (pid == 200).then(|| "agent-b".to_string())
+        });
+
+        assert_eq!(asked, vec![200]);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].to_agent_id, "agent-b");
     }
 
     #[test]

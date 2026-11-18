@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { api } from './api';
+import { ApiError, api } from './api';
 import type {
   Action,
   AppState,
@@ -394,6 +394,28 @@ export const useAppStore = create<AppStore>((set, get) => ({
       });
     } catch (error) {
       if (!isCurrent()) return;
+      // A live capture can have an events artifact before the responsibility
+      // graph/alerts exist. That is an empty run, not a dashboard failure:
+      // keep the shell usable instead of blanking the workbench.
+      if (runId === 'live' && error instanceof ApiError && error.status === 404) {
+        set({
+          graph: { nodes: [], edges: [] },
+          graphMetrics: deriveGraphMetrics({ nodes: [], edges: [] }),
+          alerts: [],
+          evidence: [],
+          claims: [],
+          tracebacks: [],
+          intents: [],
+          actions: [],
+          overview: null,
+          monitoring: null,
+          liveSnapshotFrames: [],
+          dataLoading: false,
+          errorMessage: null,
+          appState: 'live',
+        });
+        return;
+      }
       const message = error instanceof Error ? error.message : String(error);
       // 数据源不可用也清空 monitoring，防错误态残留上一次导入的运行监控信号
       set({

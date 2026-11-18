@@ -35,6 +35,48 @@ struct {
 	__type(value, __u64);
 } dropped_events SEC(".maps");
 
+/* Connected-socket send metadata.
+ *
+ * send(2)/sendmsg(2) — and glibc's send() on a connected socket, which uses
+ * sendto(NULL) — carry no usable sockaddr. A kprobe on sock_sendmsg records
+ * the resolved family/peer for the current TID; the raw syscall exit turns a
+ * staged send-family event into NETWORK_SEND only when this metadata says the
+ * socket is AF_INET/AF_INET6. AF_UNIX and other local IPC stay filtered, so
+ * adding send coverage does not change the egress noise boundary. */
+struct send_meta {
+    __u16 family;
+    __u16 port;
+    __u32 addr;
+    __u8 addr6[16];
+    __u8 supported;
+    __u8 peer_source;
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 8192);
+    __type(key, __u32);
+    __type(value, struct send_meta);
+} send_meta_map SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 5);
+    __type(key, __u32);
+    __type(value, struct send_miss_sample);
+} send_miss_by_op SEC(".maps");
+
+/* Writable from userspace after load: true only when the sock_sendmsg kprobe
+ * attached. When false, send-family events are not staged at all and the
+ * userspace diagnostic names the coverage gap instead of silently dropping. */
+bool send_meta_ready = false;
+/* write(2)/writev(2) on connected sockets (Node/libuv, OpenSSL socket BIO). */
+bool socket_write_ready = false;
+/* Diagnostics: prove the kprobe is firing and the cache is written. */
+__u64 send_meta_probe_calls = 0;
+__u64 send_meta_probe_updates = 0;
+__u64 send_meta_miss_diag = 0;
+
 const volatile unsigned long long min_duration_ns = 0;
 /* nsfs device measured by the loader, never inferred from a PID number. */
 const volatile unsigned long long pid_namespace_device = 0;
@@ -271,6 +313,60 @@ int complete_syscall(struct trace_event_raw_sys_exit *ctx)
     e->syscall_completed = true;
     if (e->type == EVENT_TYPE_FILE_OPERATION && e->file_op.op == FILE_OP_OPEN)
         e->file_op.fd = ctx->ret >= 0 ? ctx->ret : -1;
+    /* send-family events have no sockaddr: resolve the socket family/peer
+     * from the sock_sendmsg kprobe metadata before deciding to emit. */
+    if (e->type == EVENT_TYPE_NETWORK_OPERATION &&
+        (e->net_op.op == NET_OP_SEND || e->net_op.op == NET_OP_SENDMSG ||
+         (e->net_op.op == NET_OP_SENDTO && e->net_op.family == 0))) {
+        struct send_meta *meta = bpf_map_lookup_elem(&send_meta_map, &tid);
+        if (meta) {
+            if (meta->family != MTL_AF_INET && meta->family != MTL_AF_INET6) {
+                /* AF_UNIX and other local IPC: filtered by design, not a
+                 * capture loss. */
+                bpf_map_delete_elem(&send_meta_map, &tid);
+                bpf_ringbuf_discard(e, 0);
+                bpf_map_delete_elem(&pending_syscalls, &tid);
+                return 0;
+            }
+            e->net_op.family = meta->family;
+            e->net_op.supported = meta->supported;
+            e->net_op.addr = meta->addr;
+            e->net_op.port = meta->port;
+            e->net_op.peer_source = meta->peer_source;
+            __builtin_memcpy(e->net_op.addr6, meta->addr6,
+                             sizeof(e->net_op.addr6));
+            bpf_map_delete_elem(&send_meta_map, &tid);
+        } else {
+            /* A successful send-family syscall that reached the socket layer
+             * must have metadata. Missing it is a measured loss, never an
+             * invented event. Failed syscalls (EBADF, ENOTSOCK, ...) never
+             * reach sock_sendmsg and are silently filtered. */
+            if (e->syscall_ret >= 0) {
+                __u32 op_key = e->net_op.op;
+                struct send_miss_sample *sample =
+                    bpf_map_lookup_elem(&send_miss_by_op, &op_key);
+
+                inc_dropped(DROP_SEND_META_MISSING);
+                send_meta_miss_diag++;
+                if (sample) {
+                    if (sample->count == 0) {
+                        sample->pid = e->pid;
+                        sample->op = e->net_op.op;
+                        bpf_get_current_comm(&sample->comm,
+                                             sizeof(sample->comm));
+                    }
+                    sample->count++;
+                }
+            }
+            bpf_ringbuf_discard(e, 0);
+            bpf_map_delete_elem(&pending_syscalls, &tid);
+            return 0;
+        }
+    }
+    if (e->type == EVENT_TYPE_NETWORK_OPERATION &&
+        (e->net_op.op == NET_OP_SEND || e->net_op.op == NET_OP_SENDMSG ||
+         e->net_op.op == NET_OP_SENDTO))
+        bpf_map_delete_elem(&send_meta_map, &tid);
     bpf_map_delete_elem(&pending_syscalls, &tid);
     bpf_ringbuf_submit(e, 0);
     return 0;
@@ -776,6 +872,202 @@ static __always_inline int trace_rename(struct trace_event_raw_sys_enter *ctx)
 	return trace_rename_paths((const char *)ctx->args[0], (const char *)ctx->args[1], (int)ctx->id);
 }
 
+/* Resolve the peer for a connected socket from struct sock. Only used when
+ * the syscall carried no sockaddr (send/sendmsg/connected sendto). A zero
+ * dport means the socket was never connected, so no peer is claimed. */
+static __always_inline void meta_peer_from_sk(struct send_meta *m,
+                                              struct sock *sk, __u16 family)
+{
+    __be16 dport = BPF_CORE_READ(sk, __sk_common.skc_dport);
+
+    if (dport == 0)
+        return;
+    if (family == MTL_AF_INET) {
+        __be32 daddr = BPF_CORE_READ(sk, __sk_common.skc_daddr);
+
+        m->port = bpf_ntohs(dport);
+        m->addr = daddr;
+        m->supported = 1;
+        m->peer_source = NET_PEER_SOCKET;
+    } else if (family == MTL_AF_INET6) {
+        struct in6_addr daddr6 = {};
+
+        BPF_CORE_READ_INTO(&daddr6, sk, __sk_common.skc_v6_daddr);
+        m->port = bpf_ntohs(dport);
+        __builtin_memcpy(m->addr6, &daddr6, sizeof(daddr6));
+        m->supported = 1;
+        m->peer_source = NET_PEER_SOCKET;
+    }
+}
+
+/* Explicit destination from msg_name (unconnected UDP sendmsg, explicit
+ * sendto). The user pointer may be NULL for connected sockets. */
+static __always_inline void meta_peer_from_sockaddr(struct send_meta *m,
+                                                    const void *addr,
+                                                    int addrlen, __u16 family)
+{
+    unsigned short name_family = 0;
+
+    if (!addr || addrlen < 2)
+        return;
+    if (bpf_probe_read_user(&name_family, sizeof(name_family), addr) < 0)
+        return;
+    if (name_family != family)
+        return;
+    if (family == MTL_AF_INET && addrlen >= 16) {
+        unsigned short port_be = 0;
+        unsigned int addr_v4 = 0;
+
+        if (bpf_probe_read_user(&port_be, sizeof(port_be),
+                                (const char *)addr + 2) == 0 &&
+            bpf_probe_read_user(&addr_v4, sizeof(addr_v4),
+                                (const char *)addr + 4) == 0) {
+            m->port = bpf_ntohs(port_be);
+            m->addr = addr_v4;
+            m->supported = 1;
+            m->peer_source = NET_PEER_SOCKADDR;
+        }
+    } else if (family == MTL_AF_INET6 && addrlen >= 24) {
+        unsigned short port_be = 0;
+
+        if (bpf_probe_read_user(&port_be, sizeof(port_be),
+                                (const char *)addr + 2) == 0 &&
+            bpf_probe_read_user(m->addr6, sizeof(m->addr6),
+                                (const char *)addr + 8) == 0) {
+            m->port = bpf_ntohs(port_be);
+            m->supported = 1;
+            m->peer_source = NET_PEER_SOCKADDR;
+        }
+    }
+}
+
+/* kprobe on the common kernel entry point of send/sendto/sendmsg. It supplies
+ * the socket family and peer that the syscall arguments do not carry. */
+SEC("kprobe")
+int BPF_KPROBE(probe_sock_sendmsg, struct socket *sock, struct msghdr *msg)
+{
+    __u32 tid = (__u32)bpf_get_current_pid_tgid();
+    struct sock *sk;
+    struct send_meta meta = {};
+
+    send_meta_probe_calls++;
+    if (!send_meta_ready)
+        return 0;
+    if (!sock)
+        return 0;
+    sk = BPF_CORE_READ(sock, sk);
+    if (!sk)
+        return 0;
+
+    meta.family = (__u16)BPF_CORE_READ(sk, __sk_common.skc_family);
+    meta.peer_source = NET_PEER_NONE;
+    if (msg) {
+        void *name = BPF_CORE_READ(msg, msg_name);
+        int namelen = BPF_CORE_READ(msg, msg_namelen);
+
+        meta_peer_from_sockaddr(&meta, name, namelen, meta.family);
+    }
+    if (!meta.supported)
+        meta_peer_from_sk(&meta, sk, meta.family);
+
+    if (bpf_map_update_elem(&send_meta_map, &tid, &meta, BPF_ANY) == 0)
+        send_meta_probe_updates++;
+    return 0;
+}
+
+/* Common NETWORK_OPERATION event allocation for connect and send-family. */
+static __always_inline struct event *network_event_begin(__u8 op)
+{
+    struct event *e;
+    pid_t pid = bpf_get_current_pid_tgid() >> 32;
+    struct task_struct *task;
+
+    e = bpf_ringbuf_reserve(&rb, sizeof(*e), 0);
+    if (!e) {
+        inc_dropped(DROP_RINGBUF_FULL);
+        return NULL;
+    }
+
+    __builtin_memset(e, 0, sizeof(*e));
+    e->type = EVENT_TYPE_NETWORK_OPERATION;
+    e->pid = pid;
+    e->ppid = 0;
+    e->exit_code = 0;
+    e->duration_ns = 0;
+    e->timestamp_ns = bpf_ktime_get_ns();
+    e->exit_event = false;
+    task = (struct task_struct *)bpf_get_current_task();
+    e->ppid = BPF_CORE_READ(task, real_parent, tgid);
+    e->start_time_ns = BPF_CORE_READ(task, group_leader, start_time);
+    e->parent_start_time_ns = BPF_CORE_READ(task, real_parent,
+                                            group_leader, start_time);
+    bpf_get_current_comm(&e->comm, sizeof(e->comm));
+    e->net_op.op = op;
+    e->net_op.sockfd = -1;
+    return e;
+}
+
+/*
+ * write(2)/writev(2) on a connected socket.
+ *
+ * send/sendto/sendmsg do not go through write_iter, so this hook cannot
+ * duplicate the send-family events above. It closes the egress gap for
+ * runtimes that write to a socket descriptor directly: libuv/Node streams and
+ * OpenSSL's BIO_s_socket (plaintext userspace TLS clients). AF_UNIX and file
+ * writes never reach sock_write_iter with an INET socket, so the egress noise
+ * boundary is unchanged.
+ */
+SEC("kprobe")
+int BPF_KPROBE(probe_sock_write_iter, struct kiocb *iocb,
+               struct iov_iter *from)
+{
+    struct file *file;
+    struct socket *sock;
+    struct sock *sk;
+    struct send_meta meta = {};
+    struct event *e;
+    pid_t pid = bpf_get_current_pid_tgid() >> 32;
+    __u64 count = 0;
+
+    if (!socket_write_ready || !pid || !iocb)
+        return 0;
+    file = BPF_CORE_READ(iocb, ki_filp);
+    if (!file)
+        return 0;
+    /* sock_write_iter is only installed on socket file_operations, so
+     * private_data is the struct socket. */
+    sock = BPF_CORE_READ(file, private_data);
+    if (!sock)
+        return 0;
+    sk = BPF_CORE_READ(sock, sk);
+    if (!sk)
+        return 0;
+    meta.family = (__u16)BPF_CORE_READ(sk, __sk_common.skc_family);
+    if (meta.family != MTL_AF_INET && meta.family != MTL_AF_INET6)
+        return 0;
+    meta.peer_source = NET_PEER_NONE;
+    meta_peer_from_sk(&meta, sk, meta.family);
+    if (from)
+        count = BPF_CORE_READ(from, count);
+
+    e = network_event_begin(NET_OP_SOCKET_WRITE);
+    if (!e)
+        return 0;
+    e->net_op.family = meta.family;
+    e->net_op.supported = meta.supported;
+    e->net_op.addr = meta.addr;
+    e->net_op.port = meta.port;
+    e->net_op.peer_source = meta.peer_source;
+    __builtin_memcpy(e->net_op.addr6, meta.addr6, sizeof(e->net_op.addr6));
+    e->net_op.len = count > 0xffffffffULL ? 0xffffffffU : (__u32)count;
+    /* The hook runs before the transfer, so no syscall return is known.
+     * Emitting outcome=unknown is honest; the consumer still gets pid/peer. */
+    e->syscall_completed = false;
+    bpf_ringbuf_submit(e, 0);
+    return 0;
+}
+
+
 /*
  * Network egress.
  *
@@ -794,10 +1086,13 @@ static __always_inline int trace_rename(struct trace_event_raw_sys_enter *ctx)
 static __always_inline int trace_network(const void *addr, __u32 addrlen, __u8 op, int syscall_id)
 {
 	struct event *e;
-	pid_t pid = bpf_get_current_pid_tgid() >> 32;
-	struct task_struct *task;
 	unsigned short family = 0;
 	struct net_op_data net = {};
+	__u32 tid = (__u32)bpf_get_current_pid_tgid();
+
+	/* A stale cache entry from this TID's previous send-family call must not
+	 * be attributed to this one if the current kprobe does not fire. */
+	bpf_map_delete_elem(&send_meta_map, &tid);
 
 	if (!addr || addrlen < 2)
 		return 0;
@@ -823,6 +1118,7 @@ static __always_inline int trace_network(const void *addr, __u32 addrlen, __u8 o
 
 	net.family = family;
 	net.op = op;
+	net.sockfd = -1;
 
 	if (family == MTL_AF_INET) {
 		/* struct sockaddr_in: sin_family @0, sin_port @2, sin_addr @4. */
@@ -851,26 +1147,9 @@ static __always_inline int trace_network(const void *addr, __u32 addrlen, __u8 o
 		}
 	}
 
-	e = bpf_ringbuf_reserve(&rb, sizeof(*e), 0);
-	if (!e) {
-		inc_dropped(DROP_RINGBUF_FULL);
+	e = network_event_begin(op);
+	if (!e)
 		return 0;
-	}
-
-	__builtin_memset(e, 0, sizeof(*e));
-
-	e->type = EVENT_TYPE_NETWORK_OPERATION;
-	e->pid = pid;
-	e->ppid = 0;
-	e->exit_code = 0;
-	e->duration_ns = 0;
-	e->timestamp_ns = bpf_ktime_get_ns();
-	e->exit_event = false;
-	task = (struct task_struct *)bpf_get_current_task();
-	e->ppid = BPF_CORE_READ(task, real_parent, tgid);
-	e->start_time_ns = BPF_CORE_READ(task, group_leader, start_time);
-	e->parent_start_time_ns = BPF_CORE_READ(task, real_parent, group_leader, start_time);
-	bpf_get_current_comm(&e->comm, sizeof(e->comm));
 	e->net_op = net;
 
 	return stage_syscall(e);
@@ -883,12 +1162,95 @@ static __always_inline int trace_connect(struct trace_event_raw_sys_enter *ctx)
 			     NET_OP_CONNECT, (int)ctx->id);
 }
 
+/* Sum iovec lengths for sendmsg(2) from the userspace msghdr (bounded to 8
+ * iovecs; a larger vectored write is clamped, never guessed). */
+static __always_inline __u32 sendmsg_total_len(const void *umsg)
+{
+    void *iov = NULL;
+    unsigned long iovlen = 0;
+    __u32 total = 0;
+    int i;
+
+    if (!umsg)
+        return 0;
+    if (bpf_probe_read_user(&iov, sizeof(iov),
+                            (const char *)umsg + 16) != 0)
+        return 0;
+    if (bpf_probe_read_user(&iovlen, sizeof(iovlen),
+                            (const char *)umsg + 24) != 0)
+        return 0;
+    if (!iov)
+        return 0;
+
+#pragma unroll
+    for (i = 0; i < 8; i++) {
+        __u64 len = 0;
+
+        if ((unsigned long)i >= iovlen)
+            break;
+        if (bpf_probe_read_user(&len, sizeof(len),
+                                (const char *)iov + i * 16 + 8) != 0)
+            break;
+        if (len > 0x7fffffffULL)
+            len = 0x7fffffffULL;
+        if (total > 0x7fffffffU - (__u32)len)
+            total = 0x7fffffffU;
+        else
+            total += (__u32)len;
+    }
+    return total;
+}
+
+/* Stage a send-family event whose family/peer is only known after the kernel
+ * socket layer runs (send(2), sendmsg(2), sendto(NULL)). The exit hook fills
+ * the peer from send_meta_map or drops the event (AF_UNIX / no metadata). */
+static __always_inline int stage_socket_send(__u8 op, int sockfd, __u32 len)
+{
+    __u32 tid = (__u32)bpf_get_current_pid_tgid();
+    struct event *e;
+
+    if (!send_meta_ready)
+        return 0;
+    bpf_map_delete_elem(&send_meta_map, &tid);
+    e = network_event_begin(op);
+    if (!e)
+        return 0;
+    e->net_op.op = op;
+    e->net_op.sockfd = sockfd;
+    e->net_op.len = len;
+    return stage_syscall(e);
+}
+
 static __always_inline int trace_sendto(struct trace_event_raw_sys_enter *ctx)
 {
 	/* sendto(int sockfd, const void *buf, size_t len, int flags,
-	 *        const struct sockaddr *dest_addr, socklen_t addrlen) */
-	return trace_network((const void *)ctx->args[4], (__u32)ctx->args[5],
-			     NET_OP_SENDTO, (int)ctx->id);
+	 *        const struct sockaddr *dest_addr, socklen_t addrlen)
+	 *
+	 * glibc implements send(2) on a connected socket as sendto(..., NULL, 0),
+	 * so a NULL dest_addr is not "nothing to capture": it is the most common
+	 * connected-socket send path (Python/Node/etc.). Resolve its peer from
+	 * the socket at exit instead of returning early. */
+	const void *addr = (const void *)ctx->args[4];
+	__u32 addrlen = (__u32)ctx->args[5];
+
+	if (addr && addrlen >= 2)
+		return trace_network(addr, addrlen, NET_OP_SENDTO, (int)ctx->id);
+	return stage_socket_send(NET_OP_SENDTO, (int)ctx->args[0],
+				 (__u32)ctx->args[2]);
+}
+
+static __always_inline int trace_send(struct trace_event_raw_sys_enter *ctx)
+{
+	/* send(int sockfd, const void *buf, size_t len, int flags) */
+	return stage_socket_send(NET_OP_SEND, (int)ctx->args[0],
+				 (__u32)ctx->args[2]);
+}
+
+static __always_inline int trace_sendmsg(struct trace_event_raw_sys_enter *ctx)
+{
+	/* sendmsg(int sockfd, const struct msghdr *msg, int flags) */
+	return stage_socket_send(NET_OP_SENDMSG, (int)ctx->args[0],
+				 sendmsg_total_len((const void *)ctx->args[1]));
 }
 
 /* One architecture-provided syscall-number dispatch keeps entry/exit on the
@@ -929,6 +1291,12 @@ int enter_syscall(struct trace_event_raw_sys_enter *ctx)
 #endif
 #ifdef __NR_sendto
     case __NR_sendto: return trace_sendto(ctx);
+#endif
+#ifdef __NR_send
+    case __NR_send: return trace_send(ctx);
+#endif
+#ifdef __NR_sendmsg
+    case __NR_sendmsg: return trace_sendmsg(ctx);
 #endif
     default: return 0;
     }

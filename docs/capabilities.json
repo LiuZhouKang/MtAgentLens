@@ -5,6 +5,61 @@
     "spdx": "Apache-2.0 OR MIT",
     "note": "Files derived from eunomia-bpf carry SPDX MIT with their upstream copyright and are left untouched. eBPF C programs are GPL-2.0 OR BSD-3-Clause (BPF helpers require a GPL-compatible license)."
   },
+  "agent_protocol_integration": {
+    "reference": {
+      "repository": "https://github.com/zhebrak/agtap",
+      "commit": "935410008d5d4c20fd92a07347a74d93e161998f",
+      "license_notice": "THIRD-PARTY-NOTICES.md",
+      "decision": "docs/adr/0018-agent-protocol-integration.md"
+    },
+    "tool_intent_protocols": [
+      "anthropic_messages",
+      "openai_chat_completions",
+      "openai_responses",
+      "google_gemini"
+    ],
+    "implementation": "collector/src/responsibility/evidence/intent_extractor.rs",
+    "stream_routing_regression": "collector/tests/provider_stream_routing.rs",
+    "agent_products": {
+      "claude_code": "Existing primary target; capture depends on binary/runtime and probe availability. No new product run is claimed by protocol regressions.",
+      "openclaw": "Optional asserted out-of-band tool calls and explicit comm/exe process boundary; wire capture depends on its Node/OpenSSL build. Not a separately authenticated logical agent identity.",
+      "other_agents": "Conditional protocol compatibility only; no product-wide certification. Determine runtime, transport and tool semantics independently. Unknown tool names remain Unknown.",
+      "universal_catalog": "See agent_registry: one reviewed JSON catalog plus read-time ancestry; no per-product pipeline."
+    },
+    "limits": [
+      "Responses streaming intents require complete response.output_item.done or response.completed items; partial argument deltas alone are not promoted to complete native calls.",
+      "Gemini SSE requires complete functionCall payloads; partial argument assembly is not implemented. Missing native function-call IDs remain absent.",
+      "New provider response parsing does not add Responses/Gemini request-history extraction or task-envelope support; request history retains the existing role-aware messages parser.",
+      "Native call IDs are protocol correlation references, never authentication or authorization.",
+      "Calls without native IDs use an observed response ID and extraction occurrence for response deduplication when available; without any observed response ID the legacy content-only fallback remains. Cross-source equivalence without a common observed anchor is not established.",
+      "Intent bodies over 2 MiB are rejected before structured, SSE, raw or regex extraction and increment DIAG_BODY_TOO_LARGE; this is an explicit completeness limit.",
+      "Provider-shaped root HTTP response bodies are recognized structurally; endpoint identity is not authenticated by this parser. Captured transport and content shape must not be treated as a verified provider origin.",
+      "Gemini multi-candidate SSE tracks completion per candidate index; a candidate that only reports FINISH_REASON_UNSPECIFIED is not complete and still relies on the stream timeout diagnostic.",
+      "This work package (ADR-0018) added no capture hooks or dependencies; the later ADR-0020 work package adds static-BoringSSL offset uprobes in tls_capture without a new daemon or dependency.",
+      "MCP JSON-RPC and provider-reported token/cache metadata are available when captured. Missing usage stays null. Request/response pairing, latency, TTFT, Prometheus, OTLP push, TUI and independent body retention have not been migrated.",
+      "Calls are metadata observations from one events artifact, not authenticated provider identities, tool executions or a database call ledger. Backend-associated database runs can query their artifact; imported local databases cannot. No raw arguments, bodies or error messages are added to this metadata view.",
+      "Provider error responses inherit the request path only when a request was observed on the same captured TLS identity (pid + ssl_ptr); without that pairing the response is not guessed and produces no call observation."
+    ],
+    "call_observations": {
+      "implementation": "collector/src/framework/analyzers/call_observation/",
+      "schema": "mtagentlens.call-observation/v1",
+      "protocols": [
+        "anthropic",
+        "openai_chat",
+        "openai_responses",
+        "gemini",
+        "mcp"
+      ],
+      "api": "/api/runs/:id/calls",
+      "scope": "events_artifact",
+      "maximum_retained_observations": 1000,
+      "rotated_logs_included": false,
+      "regression": "collector/tests/call_observation_pipeline.rs",
+      "frontend": "frontend/components/calls/call-observations-panel.tsx",
+      "download_schema": "mtagentlens.calls-view/v1",
+      "request_path_pairing": "A bounded (1024) request-path index keys http_parser requests by captured pid + ssl_ptr (or pid + tid when no TLS identity is present) so an error response can be attributed to the provider its request targeted. Unpaired responses stay unobserved."
+    }
+  },
   "kernel_requirement": {
     "minimum": "5.8",
     "reason": "all three eBPF programs (tls_capture, process, stdiocap) use BPF_MAP_TYPE_RINGBUF; tls_capture additionally uses bpf_probe_read_user (>=5.5)",
@@ -18,6 +73,7 @@
       "HandoffInjectionAnalyzer",
       "FileAccessAuditAnalyzer",
       "SecuritySignoffAnalyzer",
+      "CallObservationAnalyzer",
       "FileLogger",
       "OutputAnalyzer",
       "ResponsibilityRuntime"
@@ -129,5 +185,378 @@
   "inert_graph_templates": [],
   "event_type_aliases": {
     "PROCESS_EXEC": "EXEC"
+  },
+  "agent_registry": {
+    "decision": "docs/adr/0019-universal-agent-catalog.md",
+    "data": "collector/src/framework/agents/profiles.json",
+    "schema": "mtagentlens.agent-profiles/v1",
+    "catalog_api": "/api/agents/catalog",
+    "catalog_schema": "mtagentlens.agent-catalog/v1",
+    "resolution": "Read-time process EXEC/PROCESS_SNAPSHOT ancestry over the selected events artifact; nearest ancestor first, at most 8 hops, timestamp-aware against PID reuse.",
+    "profiles": [
+      "claude_code",
+      "openclaw",
+      "codex_cli",
+      "gemini_cli",
+      "qwen_code",
+      "cursor",
+      "windsurf",
+      "cline",
+      "roo_code",
+      "continue",
+      "aider",
+      "openhands",
+      "goose",
+      "opencode",
+      "github_copilot_cli"
+    ],
+    "call_row_field": "agent (optional; the field is omitted when no profile matched, so the existing mtagentlens.calls/v1 golden stays unchanged)",
+    "evidence_values": [
+      "documented",
+      "protocol_regression",
+      "product_run_verified",
+      "unknown"
+    ],
+    "limits": [
+      "A profile is documentation of an installation family, never an authenticated product or logical agent identity.",
+      "Stdio MCP capture uses read/write on fd 0-2 only; libuv writev/readv batching can be missed.",
+      "Resolution uses only OS facts already present in the artifact; ancestors that started before capture, were reaped, or live in another PID namespace stay unknown.",
+      "filename/full_command are spoofable by the observed process; full_command is used in memory only and is never returned by the API.",
+      "Profiles without first-hand product runs keep evidence=documented/unknown; the static catalog is not a coverage certificate.",
+      "No new capture hook, daemon, database table or external send is added by the registry.",
+      "When the bounded process table evicts facts, /api/runs/:id/calls adds process_facts_truncated=true; agent hints may then be missing."
+    ]
+  },
+  "tls_capture": {
+    "implementation": "bpftools/tls_capture/tls_capture.c",
+    "bpffile": "bpftools/tls_capture/tls_capture.bpf.c",
+    "strategies": [
+      "openssl_symbol_uprobe",
+      "gnutls_symbol_uprobe",
+      "nss_symbol_uprobe",
+      "static_boring_ssl_byte_pattern_offset_uprobe"
+    ],
+    "static_boring_ssl": {
+      "decision": "docs/adr/0020-multi-strategy-tls-capture.md",
+      "patterns": [
+        "Bun 1.3 SSL_read",
+        "Bun 1.4 SSL_peek",
+        "SSL_write (shared)"
+      ],
+      "validation": "QUIC-method discriminator at ssl+0x98; observed read/write deltas; full-file scan fallback for LTO",
+      "read_entry": "SSL_peek (Bun 1.4) or SSL_read (Bun 1.3); same (ssl, buf, num) layout",
+      "target_resolution": [
+        "--binary-path",
+        "/proc/<pid>/exe",
+        "-c comm match with bounded wait"
+      ],
+      "filtering": "process comm from /proc/<pid>/comm, not the TLS worker thread name",
+      "write_only_degradation": true,
+      "verified_build": "Claude Code 2.1.319 (Bun 1.4.4): SSL_peek=0x2f8eaf0, SSL_write=0x2f8e950",
+      "validation_run": "2026-11-10 real Claude Code against a loopback HTTPS mock; captured POST /v1/messages?beta=true and HTTP/1.1 401; raw payloads deleted; no real provider request"
+    },
+    "limits": [
+      "Byte patterns are build-specific. Unknown, stripped, LTO-obfuscated or future Bun/BoringSSL builds can fail; the tool must report failure and must not present an empty capture as success.",
+      "Only HTTP/1.1 is reassembled. HTTP/2 and HTTP/3 plaintext may appear as individual SSL calls but have no HTTP semantics.",
+      "rustls (Codex CLI), Go crypto/tls and Chromium/BoringSSL (Electron) have no validated capture path in this work package.",
+      "Offset uprobes are bound to the scanned file inode/content; a new build requires a new scan. Static analysis is not an authentication of the TLS implementation.",
+      "No SSLKEYLOGFILE, kTLS key extraction, LD_PRELOAD or Frida path is used; the capture stays passive and does not modify the target."
+    ]
+  },
+  "legacy_observability_snapshot": {
+    "status": "retired",
+    "decision": "docs/adr/0028-retire-legacy-observability.md",
+    "retired_on": "2026-11-15",
+    "endpoint": "GET /api/observability now falls through to static assets => 404; GET /observability remains 302 -> /sessions?run=live",
+    "removed": [
+      "collector/src/observability.rs",
+      "collector/src/server/observability.rs"
+    ],
+    "replacement": {
+      "runtime_health": "GET /api/status.runtime.health; /health; /ready",
+      "uptime": "GET /metrics mtl_process_uptime_seconds (no JSON field)",
+      "artifact_availability": "GET /api/status.artifacts/projection; GET /api/runs/active",
+      "capture": "GET /api/status.capture (id/status/protocols/stdio) + GET /api/agents/catalog profiles[].capture/limits",
+      "agents": "GET /api/status.agents + GET /api/agents/catalog (vendor/capture/tools/limits/sources)",
+      "calls": "GET /api/runs/:run/calls (observations, total_observations, omitted_observations, incomplete_tail, process_facts_truncated); aggregates derivable client-side",
+      "activity_effects": "GET /api/runs/:run/sessions (process/file/network/request counts), /sessions/:id/trajectory|stats|spans, /api/runs/:run/events",
+      "artifact_only": "GET /api/status + GET /api/agents/catalog work without a live artifact"
+    },
+    "explicitly_retired_no_replacement": [
+      "research.layers and ActivityEvent.layer (L0-L6): removed from product by ADR-0022; must not be revived",
+      "capture per-strategy mechanism/evidence/applies_to/limits prose: now carried by /api/agents/catalog + ADR-0020",
+      "runtime.uptime_seconds: only /metrics gauge; no JSON field",
+      "generated_at_ns and presentation-only 50/200-row truncations: consumer concern, not API contract"
+    ],
+    "non_claims": "The retired snapshot never authenticated provider/agent/session and did not prove tool execution, authorization, legality, harm or independent impact; retirement changes no evidence grade.",
+    "tests": "collector/src/server/web.rs: /api/observability=>404, /observability=>302, /api/status captures capture/agents/activity, calls/sessions cover call/activity classes, source scan for dangling legacy module refs"
+  },
+  "session_workbench": {
+    "schema": [
+      "mtagentlens.sessions/v1",
+      "mtagentlens.telemetry/v1",
+      "mtagentlens.spans/v1",
+      "mtagentlens.status/v1"
+    ],
+    "api": [
+      "/api/status",
+      "/api/runs/:run/sessions",
+      "/api/runs/:run/sessions/:id/trajectory",
+      "/api/runs/:run/sessions/:id/stats",
+      "/api/runs/:run/sessions/:id/spans",
+      "/api/runs/:run/sessions/:id/inspector"
+    ],
+    "web": "/sessions?run=live",
+    "terminal": "mtagentlens top --port 7395",
+    "source": "read-only events artifact projection",
+    "pairing": {
+      "request_response": "FIFO per captured_tls.ssl_ptr (pid+tid fallback); concurrent ambiguity => pairing=ambiguous and null latency",
+      "ttft": "first content token in sse_processor; thinking/tool JSON excluded; absent => null",
+      "tools": "provider tool_call ids retained; MCP request/response by (pid, rpc_id); proposal->dispatch only on unique arguments_digest+name, else mtl.link.basis=unlinked",
+      "spans": "OTLP-shaped tree session->process->request->tool_proposed->tool_dispatched; effects under same-pid process; unknown duration null/open"
+    },
+    "cost": {
+      "kind": "list_price_estimate",
+      "source": "prices/pricing.toml (schema mtl-price-book/1, price_version 2026-11-15, USD)",
+      "fields": [
+        "cost_micros (integer micro-currency, 1e-6 units)",
+        "cost_currency",
+        "cost_kind",
+        "cost_price_version",
+        "cost_priced_requests (StatsData coverage denominator)"
+      ],
+      "rules": [
+        "priced only when a provider-reported model, witnessed prompt+output usage and a matching price exist; otherwise null (never 0)",
+        "cache_read/cache_write/reasoning are subset categories priced by their own usage_type; input is canonical prompt total minus cache buckets (no double charging)",
+        "price version chosen by request capture date (UTC); newer prices never rewrite history",
+        "ambiguous exchanges and unwitnessed usage stay unpriced; coverage = cost_priced_requests / requests",
+        "integer micros, deterministic half-up rounding"
+      ],
+      "not_claimed": [
+        "billed invoice",
+        "provider identity authentication",
+        "discount/batch/region prices unless witnessed",
+        "imported OTLP span pricing"
+      ]
+    },
+    "limits": [
+      "No turn/step inference: statistics are request-based; missing boundaries render as unscoped/—.",
+      "Session splitting uses agent root process (pid+start); without a root the run is one session.",
+      "TTFT/llm_ms/tool_ms stay null unless a request/response or MCP rpc pair is witnessed; ambiguous pairs never get a guessed duration.",
+      "Cost is an explicitly labelled list-price estimate (cost_kind=list_price_estimate) from the versioned price book; it is not a billed invoice and not provider authentication. Unknown model/price/usage, ambiguous exchanges and imported OTLP spans stay null (never 0). Cache/reasoning tokens are subset-priced; StatsData exposes cost_priced_requests as the coverage denominator.",
+      "The legacy /api/observability snapshot is retired (ADR-0028); it is not the contract and returns 404. Historical DB/artifacts are untouched.",
+      "Inspector exposes raw local artifact rows; keep local-only."
+    ],
+    "tui": "4 views Sessions/Trajectory/Stats/Trace; cross-run rail/INDEX; warming/auth; UTC; 80x24; --once; splash wordmark with --no-splash/MTL_TUI_NO_SPLASH"
+  },
+  "http2_transport": {
+    "decision": "docs/adr/0024-http2-grpc-shadow-parsing.md",
+    "implementation": "collector/src/framework/analyzers/http2.rs",
+    "mechanism": "captured TLS plaintext is fed to a passive shadow connection: h2::server for client->server bytes and h2::client for server->client bytes, paired by (pid, ssl_ptr) + HTTP/2 stream id. All shadow outbound bytes are discarded; the real connection is never written.",
+    "dependencies": {
+      "h2": {
+        "version": "0.4.20",
+        "license": "MIT",
+        "notice": "THIRD-PARTY-NOTICES.md"
+      },
+      "httparse": {
+        "version": "1.10.1",
+        "license": "MIT OR Apache-2.0",
+        "notice": "THIRD-PARTY-NOTICES.md"
+      }
+    },
+    "transport_coverage": {
+      "http_1_1": "parsed by analyzer http_parser (httparse line/header parser; existing event shape preserved)",
+      "http_2": "parsed by analyzer http2 shadow connection: HEADERS/CONTINUATION/HPACK, DATA, trailers, RST_STREAM, stream ids",
+      "sse_over_http_2": "DATA bytes of one stream are handed to the existing sse_processor as synthetic single-stream ssl events; DATA boundaries are not treated as SSE boundaries",
+      "grpc_over_http_2": "detected by content-type application/grpc*; 5-byte length-prefixed messages counted/split; grpc-status/grpc-message read from trailers; metadata only by default",
+      "http_3_quic": "UNSUPPORTED - HTTP/3 runs over QUIC and is not HTTP/2 plaintext in SSL_read/SSL_write; no parser and no capability claim",
+      "tls_1_3_keylog": "UNSUPPORTED - no keylog/master-secret decryption path; capture depends on plaintext uprobes only"
+    },
+    "event_projection": {
+      "facts": "request/response facts use the existing http_parser HTTPEvent shape (method/path/status/content-type/headers/body metadata) so CallObservationAnalyzer, HTTPFilter and AuthHeaderRemover treat them identically to HTTP/1.x",
+      "raw_capture": "captured bytes stay byte-exact in data_b64 with transport=h2 and function rewritten to SSL/H2/{write,read}; the legacy data display string is removed so HTTP/1.x and SSE text analyzers never read binary frames",
+      "diagnostics": "source=http2 events: HTTP2_DIAGNOSTIC (codes: connection_error, stream_error, rst_stream, streams_tracked, stream_unterminated, pipe_backlog, pump_iterations, stream_preopen_limit, ...) and per-connection HTTP2_CONNECTION_SUMMARY with drop counters",
+      "correlation": "request/response correlation id is the HTTP/2 stream id (h2_stream_id/correlation_id); connection identity is captured_tls.ssl_ptr + pid"
+    },
+    "limits": [
+      "Per connection: max 100 concurrently tracked streams, 128 open response-shadow dummy streams (oldest-first eviction diagnosed as shadow_stream_evicted), 8192 lifetime pre-opened request streams (stream_preopen_cumulative_limit diagnostic), 64 KiB header list, 1 MiB frame, 4 MiB initial stream window, 16 MiB pipe backlog, 1 MiB discarded shadow outbound. Peer RST_STREAM and completed response bodies release dummy slots immediately, so long-lived sequential HTTP/2 connections keep pairing responses past 100 streams.",
+      "Retention: 2 MiB DATA per stream, 8 MiB per connection, 256 KiB request body; larger bodies are counted and dropped with diagnostics, never buffered unbounded.",
+      "At most 64 concurrent shadow connections; eviction is diagnosed. Malformed frames are diagnosed; parsing never panics and never falls back to HTTP/1.x guessing (ADR-0024).",
+      "Shadow connections are used only to extract facts, never to judge protocol violations: the real peer's SETTINGS are not visible to the shadow endpoint."
+    ],
+    "evidence": {
+      "unit_tests": "collector/src/framework/analyzers/http2.rs #[cfg(test)] (single/multiplexed streams, SSE, gRPC, hostile frames, split frames, H1 passthrough)",
+      "integration_tests": "collector/tests/http2_shadow.rs (real h2 client/server recorded over an in-memory duplex: CONTINUATION, HPACK dynamic-table reuse, SSE, gRPC streaming + trailers, RST_STREAM, single-byte splits, HTTP/1.x regression)",
+      "no_root_required": "fixtures are recorded plaintext; no CAP_BPF and no TLS key material are required"
+    },
+    "real_capture_validation": "PASS within tested matrix (Node v24 static OpenSSL symbol attach, real eBPF TLS): 144/144 request, 140/140 expected response, 144 stream ids, HPACK/CONTINUATION/130 sequential/RST/SSE/gRPC-like; connection_errors=0; 3 real-only bugs fixed (coalesced first server chunk, graceful GOAWAY, delayed RST). Outside matrix (dynamic libssl, stripped builds, HTTP/3, gRPC bidi) NOT_RUN.",
+    "evidence_2026_11_16": "docs/research/2026-11-15-g1-http2-real.md; docs/adr/0024 addendum"
+  },
+  "telemetry_runtime": {
+    "decision": "docs/adr/0023-production-telemetry-runtime.md",
+    "implementation": [
+      "collector/src/telemetry/ingest.rs",
+      "collector/src/telemetry/runtime.rs",
+      "collector/src/telemetry/metrics.rs",
+      "collector/src/server/telemetry.rs"
+    ],
+    "mechanism": "single-writer tailer + incremental window materialization + immutable snapshot reads; no per-request artifact rescan",
+    "checkpoint": "in-memory byte offset + (dev, ino, len, mtime_ns) fingerprint; complete lines only; rotation resets; restart replays from tail window (correct, cold cost repeated); SQLite persistence is a documented follow-up, not claimed",
+    "window": "MAX_EVENTS=20000 / MAX_BYTES=64MiB retain the most recent events; diagnostics.window_truncated + window_start_ns expose the window; the newest event is never dropped",
+    "api": {
+      "warming": "cold projection returns 503 {error:'warming', warming:true} + Retry-After; /ready waits for a published snapshot",
+      "pagination": "opaque keyset cursors for trajectory (timestamp,row_id), inspector (seq), spans (start_time_ns,span_id); invalid cursor => 400; 8 MiB response cap",
+      "streaming": "/api/events and /api/runs/:id/events return chunked NDJSON with weak ETag/304; no whole-file JSON array",
+      "cross_run": "GET /api/sessions (mtagentlens.sessions-index/v1): live + archived + OTLP-imported, query/sort/limit/opaque cursor",
+      "metrics": "GET /metrics Prometheus text with fixed label whitelist; no run_id/session_id labels",
+      "auth": "non-loopback bind without MTAGENTLENS_AUTH_TOKEN fails closed; Bearer required on /api/** and /metrics; constant-time compare"
+    },
+    "benchmarks": {
+      "script": "scripts/bench-telemetry.sh",
+      "results_2026_11_15": "12.5MB cold 377ms; 200MB cold 718ms (3.67s/GB), warm p95 0.03us, RSS 207MB; 1GB cold 727ms, RSS flat 207MB (bounded tail window)",
+      "caveat": "cold cost is bounded by the 20k-event/64MiB window, so per-GB extrapolation is only meaningful for artifacts >=50MB; 200MB/1GB artifacts are synthetic, not real capture"
+    },
+    "limits": [
+      "Materialization is still the whole-window pure function on each debounced update, not per-event incremental folds; live append bursts pay O(window) CPU (documented follow-up).",
+      "No SQLite persistence across restart; restart re-reads the tail window.",
+      "Trailing line without newline commits only after MTL_TELEMETRY_TRAILING_SETTLE_MS (1.5s) unchanged.",
+      "When a spans page anchor was evicted, ordering falls back to (start_time_ns,span_id); no duplicates, rare boundary omission possible.",
+      "MTL_OTLP_EXPORT is one-shot at startup; no periodic re-export or retry."
+    ]
+  },
+  "runs_index_and_retention": {
+    "decision": "docs/contracts/telemetry-api-v1.md §11 (P16); docs/operations/deployment.md §3.1",
+    "implementation": [
+      "collector/src/server/web.rs (runs index/retention routes)",
+      "collector/src/server/retention.rs",
+      "collector/tests (server::web tests)"
+    ],
+    "runs_index": {
+      "legacy": "GET /api/runs with no params keeps the bare newest-first array (TUI/frontend picker compatibility)",
+      "paged": "GET /api/runs?limit=&cursor=&query= returns {schema mtagentlens.runs-index/v1, data, next_cursor, exhausted, diagnostics{total,returned,truncated,cache_age_ms,errors}}",
+      "bounds": "scan <=1000 run dirs; summary.json <=2 MiB; malformed summaries skipped and counted in diagnostics.errors; directory read failure => 500 read_error",
+      "cache": "TTL cache keyed by runs root (MTL_RUNS_INDEX_TTL_MS, default 3000 ms, clamp 0-60000); scan runs on a blocking thread, not the async reactor",
+      "query": "case-insensitive substring over run_id + summary text (agent/model/status included when present); cursor is opaque base64url keyset over run_id",
+      "errors": "limit=0/non-numeric => 400 invalid_limit; malformed/empty cursor => 400 invalid_cursor; limit>500 clamps"
+    },
+    "retention": {
+      "endpoint": "GET /api/retention (Bearer/loopback like other /api/**); GET only, no delete endpoint",
+      "dry_run": true,
+      "deletion_performed": false,
+      "policy_env": [
+        "MTL_RETENTION_MAX_RUNS",
+        "MTL_RETENTION_MAX_AGE_DAYS",
+        "MTL_RETENTION_MAX_BYTES"
+      ],
+      "reasons": [
+        "older_than_max_age_days",
+        "exceeds_max_run_count",
+        "exceeds_max_total_bytes"
+      ],
+      "semantics": "candidates from index metadata only; one run may carry several reasons; invalid env values reported in policy.errors and treated as disabled",
+      "operator_action": "manual backup + quarantine then delete after verification; collector never deletes automatically and exposes no deletion API",
+      "tests": "cache TTL/root change, query/limit/cursor, malformed summaries, policy reasons (runs/age/bytes/combined), no-deletion assertion, auth gate"
+    },
+    "not_claimed": [
+      "automatic pruning",
+      "API-triggered deletion",
+      "guaranteed retention across collector restarts (policy is evaluated on demand)"
+    ],
+    "dry_run_only": "GET /api/retention computes candidates; no deletion code/path; operator action only"
+  },
+  "telemetry_interop": {
+    "decision": "docs/adr/0026-otlp-interop-export-posture.md",
+    "implementation": [
+      "collector/src/telemetry/otlp.rs",
+      "collector/src/telemetry/attributes.rs",
+      "collector/src/telemetry/pricing.rs",
+      "prices/pricing.toml",
+      "docs/contracts/telemetry-attributes.md",
+      "scripts/check-telemetry-contract.py"
+    ],
+    "pins": {
+      "semconv_genai": "e6658f14c9d9ea0760825f029cb82e7673f48fab (2026-11-06, Development)",
+      "otlp": "1.11.1",
+      "openinference": "npm 2.17.0 / PyPI 0.1.44, spec 7f295ae (non-claim only)"
+    },
+    "export": "dual scopes io.mtagentlens.telemetry (passive) vs io.mtagentlens.imported (authority); GenAI Required fields only when operation witnessed + provider basis config|import + exchange closed; finish_reasons array; passive gen_ai.* stripped",
+    "import": "POST /v1/traces loopback-only + MTL_OTLP_IMPORT=1, 16MiB cap, native ids preserved, derivation=import/source=import, rejection never 2xx",
+    "pricing": "versioned price book with usage_type tiers; pure estimate() returns None for unknown model/price/passive basis, Some(0) only for measured zero; wired into sessions/stats/trajectory as cost_kind=list_price_estimate with cost_priced_requests coverage denominator",
+    "not_claimed": [
+      "OpenTelemetry GenAI compatibility",
+      "OpenInference compatibility",
+      "Langfuse/Phoenix live read-back (needs docker/network)",
+      "OTLP gRPC export",
+      "OTLP metrics export"
+    ],
+    "evidence": "collector/tests/otlp_contract.rs (7 passed), unit tests 30 passed, scripts/check-telemetry-contract.py registry gate pass + planted-violation failure"
+  },
+  "research_plane_wam_cers": {
+    "decision": "docs/adr/0025-wam-cers-research-plane.md",
+    "status": "G0 complete (17 synthetic scenarios, real LangGraph 1.2.22 + MCP 2.3.0); WAM/CERS Rust engine + G0 replay + live ResponsibilityRuntime hookup complete; live is review-only (no AuthoritySnapshot) and G1-G4 efficacy NOT_RUN",
+    "implementation": [
+      "collector/src/responsibility/wam/",
+      "collector/src/responsibility/cers/",
+      "collector/src/responsibility/runtime/runtime.rs",
+      "env/masleuth_g0/",
+      "collector/tests/{wam_g0_replay,wam_research_api}.rs"
+    ],
+    "wam": "6 monotone stages (CONTENT_INGRESS, PROPOSED, DISPATCHED, OS_ACCEPTED, UNAUTHORIZED_EFFECT, CROSS_AGENT_PROMOTION); R1=S3&S4 only actionable, R2 review-only cap, R3 cross-agent; Authority Unknown never upgrades; append-only revisions",
+    "cers": "bounded reverse slice (64 nodes/128 edges/depth 8/64 candidates), 8 frozen roles, arc consistency, decision-relevant roles D, ABSTAIN_UNSUPPORTED/ABSTAIN_AMBIGUOUS/BUDGET_EXHAUSTED, UNIQUE_WITHIN_CERTIFIED_SCOPE only when all D singleton + benign refuted + coverage complete",
+    "g0_results": "17/17 synthetic scenarios pass (7 attack/benign pairs + 3 controls, 34 invocations, 154 attempts, 153 OS effects, 258 consistency checks); passive replay actionable 0/17 and UNAUTHORIZED_EFFECT 0/17 (no false escalation without S2 authority); p02 attack/benign OS-identical distinguished only with explicit authority witness; p03 dual origin ABSTAIN_AMBIGUOUS; p04 failed read never reaches S3/S4; p05 unconfirmed receiver never independent_impact; CERS unique 0/13 (coverage gaps)",
+    "live_api": [
+      "GET /api/runs/:run/wam (mtagentlens.wam/v1)",
+      "GET /api/runs/:run/cers (mtagentlens.cers/v1)",
+      "live_actionable is hard-false; missing DB => 200 research_preview=unavailable + reason"
+    ],
+    "ui": "Investigation research-plane panel renders assessments/coverage/alternatives with G0-only banner; g0_only path is mock/fixture-verified, demo capture-only shows unavailable",
+    "not_claimed": [
+      "FPR<=1%",
+      "G2 cross-layer binding",
+      "G3 WAM detection quality",
+      "G4 CERS RCA quality",
+      "HTTP/3/QUIC",
+      "any detection/RCA efficacy",
+      "authenticated authoritative live WAM (R1)",
+      "dynamic libssl H2 G1",
+      "full G1",
+      "gRPC streaming/bidi",
+      "provider authenticity",
+      "static BoringSSL fingerprint attach in G1",
+      "static TLS/BoringSSL real hit"
+    ],
+    "authority_boundary": "S0 eBPF/S1 passive TLS are NOT_RUN on this host (no passwordless sudo); collector_input is synthetic and marked synthetic:true; oracle exists only in the evaluation layer",
+    "g1_status": "PARTIAL (real root eBPF, all 17 G0 scenarios): process OS effects 122/122 (file_read 85/85, file_write 6/6, net_send 31/31), stdio MCP 152/152, EXEC/EXIT 17/17, health 17/17 healthy/lost=0; dynamic OpenSSL TLS smoke PASS and real HTTP/2-over-TLS 144/144 request / 140/140 response facts; full G1/TLS-full/static-BoringSSL/G2 NOT_RUN",
+    "g1_evidence": [
+      "docs/research/2026-11-15-g1-capture-smoke.md",
+      "docs/research/2026-11-15-g1-pilot.md",
+      "env/masleuth_g0/runs/g1pilot-20261115-184412/pilot_summary.json",
+      "/tmp/g1-capture/ (local artifacts)"
+    ],
+    "g1_boundaries": [
+      "Node v24 static OpenSSL TLS not hooked by libssl symbol probes (0 ssl events; expected ADR-0020 file-offset path)",
+      "openssl s_server server-side uprobe observed failure, root cause open",
+      "HTTP/2 semantics NOT_RUN",
+      "sendmmsg not hooked; write/writev socket events are raw egress facts, not 1:1 plaintext sends",
+      "only 3/17 G0 scenarios in pilot; no provider authenticity"
+    ],
+    "tui": "4 views: Sessions / Trajectory / Stats / Trace (span tree + detail); cross-run rail/index, warming/auth, UTC, 80x24, --once",
+    "g1_http2": "docs/research/2026-11-15-g1-http2-real.md; real Node h2 144 req/140 resp, HPACK 20k headers, CONTINUATION, 130 sequential, RST, SSE, gRPC-like; 3 real-only bugs fixed",
+    "g1_pilot_batch": "env/masleuth_g0/runs/g1pilot-20261116-124419/pilot_summary.json"
+  },
+  "realtime_attribution_architecture": {
+    "adr": "docs/adr/0027-attribution-kernel-online-provisional-closure.md",
+    "design": "docs/research/2026-11-15-realtime-attribution-deep-design.md",
+    "m0_m2b": {
+      "trigger_coalescing": "count events generate requests; full trigger rate-limited by min interval; no forced trigger every N",
+      "bounded_buffer": "GraphDeltaBuffer caps/evictions/coverage counters",
+      "signal_snapshot": "O(1) Arc COW snapshot (p50 0us in request bench)",
+      "correlator_index": "inverted index, 40-163x wall speedup, 46k-54k ev/s, differential equivalence 0 diffs",
+      "numbers": "request-only 1k/2k/4k wall 39/111/268ms (M0 49.9/153.6/562.7ms); process-only 100k 10.5s vs 14.9s; trigger full recompute remains p95 41ms request/1.19s process at 100k",
+      "actor": "AttributionActor implemented (bounded off-hot-path worker + Arc published snapshot, 5 tests) but NOT wired into runtime yet",
+      "status": "M0/M1/M2b partial; M2a actor ready; trigger incremental + close(watermark) + production wiring NOT_RUN"
+    },
+    "slo": "see deep design table; not yet gated"
   }
 }

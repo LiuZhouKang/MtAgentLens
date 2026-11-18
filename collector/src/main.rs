@@ -19,13 +19,15 @@ use tokio::sync::broadcast;
 use mtagentlens::framework::analyzers::file_access_audit::FileAccessAuditAnalyzer;
 use mtagentlens::framework::analyzers::file_access_audit_contract::FileAccessAuditConfig;
 
+mod tui;
+
 use mtagentlens::framework::{
     analyzers::{
-        AuthHeaderRemover, ConnectionBuffer, FileLogger, HTTPFilter, HTTPParser,
-        HandoffInjectionAnalyzer, MultiAgentAnomalyAnalyzer, OutputAnalyzer, RawSecretRedactor,
-        SSEProcessor, SSLFilter, SecuritySignoffAnalyzer, SecuritySignoffConfig,
-        StdioSecretRedactor, TimestampNormalizer, print_global_http_filter_metrics,
-        print_global_ssl_filter_metrics,
+        AuthHeaderRemover, CallObservationAnalyzer, ConnectionBuffer, FileLogger, HTTPFilter,
+        HTTPParser, HandoffInjectionAnalyzer, Http2Parser, MultiAgentAnomalyAnalyzer,
+        OutputAnalyzer, RawSecretRedactor, SSEProcessor, SSLFilter, SecuritySignoffAnalyzer,
+        SecuritySignoffConfig, StdioSecretRedactor, TimestampNormalizer,
+        print_global_http_filter_metrics, print_global_ssl_filter_metrics,
     },
     binary_extractor::BinaryExtractor,
     runners::{
@@ -432,6 +434,21 @@ enum Commands {
         #[arg(long)]
         binary_path: Option<String>,
     },
+    /// Live terminal observability dashboard (reads a running collector's HTTP API)
+    Top {
+        /// Collector HTTP port
+        #[arg(long, default_value = "7395")]
+        port: u16,
+        /// Refresh interval in seconds
+        #[arg(long, default_value = "2")]
+        interval: u64,
+        /// Print one snapshot and exit (useful for scripts)
+        #[arg(long)]
+        once: bool,
+        /// Skip the interactive splash screen (automation/recording)
+        #[arg(long)]
+        no_splash: bool,
+    },
 }
 
 /// Extend a process-probe `comm` filter with `MTAGENTLENS_AGENT_COMMS`.
@@ -505,6 +522,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         } else {
             0
         });
+    }
+
+    if let Commands::Top {
+        port,
+        interval,
+        once,
+        no_splash,
+    } = &cli.command
+    {
+        tui::run(*port, *interval, *once, *no_splash)?;
+        return Ok(());
     }
 
     // Commands with no eBPF component run before the extractor exists: they
@@ -830,6 +858,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }
         // Handled before the extractor is created.
         Commands::Doctor { .. } => unreachable!("doctor is handled before dispatch"),
+        Commands::Top { .. } => unreachable!("top is handled before dispatch"),
     }
 
     Ok(())
@@ -1253,6 +1282,12 @@ async fn run_raw_ssl(
     // Add TimestampNormalizer first to convert nanoseconds since boot to milliseconds since epoch
     ssl_runner = ssl_runner.add_analyzer(Box::new(TimestampNormalizer::new()));
 
+    // ADR-0024: HTTP/2 plaintext is parsed by a passive shadow connection
+    // before the HTTP/1.x reassembly stages see it. Raw frame events are
+    // marked `transport: h2` and pass through untouched; projected facts use
+    // the existing `http_parser`/`ssl` event shapes.
+    ssl_runner = ssl_runner.add_analyzer(Box::new(Http2Parser::new()));
+
     // Decode complete HTTPS responses before any filter sees them. The chunked
     // terminator is its own `0\r\n\r\n` event and the ssl filter can drop it.
     ssl_runner = ssl_runner.add_analyzer(Box::new(
@@ -1340,6 +1375,7 @@ async fn run_raw_ssl(
         );
     }
 
+    ssl_runner = ssl_runner.add_analyzer(Box::new(CallObservationAnalyzer::new()));
     ssl_runner = ssl_runner.add_analyzer(Box::new(if rotate_logs {
         FileLogger::with_max_size(log_file, max_log_size).unwrap()
     } else {
@@ -1522,6 +1558,8 @@ async fn run_raw_stdio(
     // captured payload itself is not modified; the event records what changed.
     stdio_runner = stdio_runner.add_analyzer(Box::new(StdioSecretRedactor::new()));
 
+    stdio_runner = stdio_runner.add_analyzer(Box::new(CallObservationAnalyzer::new()));
+
     if !quiet {
         stdio_runner = stdio_runner.add_analyzer(Box::new(OutputAnalyzer::new()));
     }
@@ -1604,6 +1642,8 @@ fn build_trace_runtime(
     let persistence_writer = PersistenceWriter::new(persistence_config)
         .map_err(|e| RunnerError::from(format!("failed to create persistence writer: {e}")))?;
 
+    let authority = mtagentlens::responsibility::wam::authority_import::load_authority_from_env()
+        .map_err(RunnerError::from)?;
     let runtime_config = RuntimeConfig {
         debounce_ms: 5000,
         trigger_every_n: 100,
@@ -1615,6 +1655,7 @@ fn build_trace_runtime(
             .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true")),
         scenario_id: options.scenario_id.map(str::to_string),
         run_mode: options.run_mode.map(str::to_string),
+        authority,
     };
 
     // Observer LLM — only load provider config when the Observer is enabled.
@@ -1751,6 +1792,10 @@ async fn run_trace(
             }
 
             ssl_runner = ssl_runner.add_analyzer(Box::new(TimestampNormalizer::new()));
+
+            // ADR-0024: passive HTTP/2 shadow parsing runs before the HTTP/1.x
+            // response assembler so h2 frames are never treated as H1 lines.
+            ssl_runner = ssl_runner.add_analyzer(Box::new(Http2Parser::new()));
 
             // Must run before SSLFilter: the chunked terminator is its own
             // `0\r\n\r\n` event, and the record SSL preset matches exactly
@@ -1976,6 +2021,7 @@ async fn run_trace(
         }
     }
 
+    agent = agent.add_global_analyzer(Box::new(CallObservationAnalyzer::new()));
     agent = agent.add_global_analyzer(Box::new(if rotate_logs {
         FileLogger::with_max_size(log_file, max_log_size).unwrap()
     } else {
@@ -2007,6 +2053,7 @@ async fn run_trace(
         mtagentlens::server::web::HealthState::new(std::collections::HashMap::new())
             .with_terminal(terminal_health.clone()),
     ));
+    let responsibility_runtime_wired = runtime.is_some();
     if let Some(mut runtime) = runtime.take() {
         if enable_server {
             runtime = runtime
@@ -2032,7 +2079,7 @@ async fn run_trace(
         Some(log_file),
         event_sender.clone(),
         Some(alert_tx.clone()),
-        Some(health_state),
+        responsibility_runtime_wired.then_some(health_state),
     )
     .await
     .map_err(|e| RunnerError::from(format!("Failed to start server: {}", e)))?;
@@ -2274,6 +2321,26 @@ mod cli_tests {
         match cli.command {
             Commands::Record { comm, .. } => assert_eq!(comm, "claude"),
             _ => panic!("expected the Record subcommand"),
+        }
+    }
+
+    #[test]
+    fn top_parses_port_interval_and_once() {
+        let cli = Cli::try_parse_from(["mtagentlens", "top", "--port", "7400", "--once"])
+            .expect("top should parse");
+        match cli.command {
+            Commands::Top {
+                port,
+                interval,
+                once,
+                no_splash,
+            } => {
+                assert_eq!(port, 7400);
+                assert_eq!(interval, 2);
+                assert!(once);
+                assert!(!no_splash);
+            }
+            _ => panic!("expected the Top subcommand"),
         }
     }
 

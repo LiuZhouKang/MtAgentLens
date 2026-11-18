@@ -60,6 +60,10 @@ pub struct SSEProcessorEvent {
     pub message_id: Option<String>,
     pub start_time: u64,
     pub end_time: u64,
+    /// Capture time of the first **content** token (text only: thinking,
+    /// tool JSON and metadata frames never set it). `None` means no content
+    /// token was witnessed; it is never inferred from the stream end.
+    pub first_content_time: Option<u64>,
     pub duration_ns: u64,
     pub original_source: String,
     pub function: String,
@@ -95,6 +99,7 @@ impl SSEProcessorEvent {
             message_id,
             start_time,
             end_time,
+            first_content_time: None,
             duration_ns,
             original_source,
             function,
@@ -106,6 +111,13 @@ impl SSEProcessorEvent {
             has_message_start,
             sse_events,
         }
+    }
+
+    /// Attach the first-content-token capture time. Kept as a builder so the
+    /// frozen `new` signature stays source-compatible for existing callers.
+    pub fn with_first_content_time(mut self, first_content_time: Option<u64>) -> Self {
+        self.first_content_time = first_content_time;
+        self
     }
 
     pub fn to_event(&self, original_event: &Event) -> Event {

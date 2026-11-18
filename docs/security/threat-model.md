@@ -32,6 +32,13 @@ MtAgentLens 以较高权限观察不可信进程，处理可能包含秘密的�
 
 [最终裁决](../../collector/src/responsibility/classification/final_decision.rs) 区分硬动作证据、按候选绑定的语义复核和未解决状态。分诊高分不是违规证明，Safe 也不是所有行为安全的保证。缺失、截断和来源丢失会限制结论，不能用重放或推断补成真实捕获事实。
 
+## 导出、导入与时间窗
+
+- **OTLP 导出默认关闭**，显式 `MTL_OTLP_EXPORT` 才写入文件或向本机/显式 endpoint POST；导出内容只含已注册属性与 witness 字段，默认不含 prompt/response 正文。任何把捕获数据送出本机的路径必须同步本文件与 ADR-0008/ADR-0026。
+- **OTLP 导入**只允许回环 peer + 显式 `MTL_OTLP_IMPORT=1`，限制 16 MiB/50k spans；导入数据标 `derivation=import`、`source=import`、`synthetic_ids=false`，与被动采集的身份/来源不混同。导入 payload 不执行、不解释为授权。
+- **投影窗口**：`MAX_EVENTS/MAX_BYTES` 保留最近窗口；窗口截断通过 `diagnostics.window_truncated` 与 `window_start_ns` 显式暴露。UI 不得把窗口内统计当作全量统计；超出窗口的事实仍然只在 artifact 中，不能说成"没有发生"。
+- **保留**：artifact/DB/导出文件的生命周期由部署方控制；删除投影缓存不删除原始证据。日志轮转可能使旧事件离开实时窗口，需要长期保留时另行归档。
+
 ## 磁盘与回放
 
 [数据库入口](../../collector/src/responsibility/persistence/schema.rs) 先分类库类型再配置写入；拒绝未知、异类或未来版本，迁移以事务执行，可写文件收紧为 `0600`。这只限制不同 Unix 用户，不能隔离同 uid、root 或已获得文件访问权的进程；也不代表目录、所有日志和导出都具有相同权限。
@@ -45,7 +52,9 @@ MtAgentLens 以较高权限观察不可信进程，处理可能包含秘密的�
 | TLS 原始事件 | [RawSecretRedactor](../../collector/src/framework/analyzers/raw_secret_redactor.rs) 在后续输出前重写可识别的敏感头，附脱敏诊断 | 内核捕获本身仍有原字节；正文不是通用脱敏对象 |
 | stdio | [StdioSecretRedactor](../../collector/src/framework/analyzers/stdio_secret_redactor.rs) 对已知凭据形状及敏感键做结构化脱敏 | 未识别随机串、跨事件拆分值和其他进程元数据可能保留 |
 | GenAI 导出 | [ExportPolicy](../../collector/src/export/genai.rs) 默认控制内容输出；显式 include-content 仍经过既有脱敏 | 不构成匿名化，也不控制 Observer 请求 |
-| Web | 默认回环绑定，未启用通配 CORS | 无内置鉴权；同机进程可直接请求 API，回环不等于私有会话 |
+| Web | 默认回环绑定，未启用通配 CORS | 回环请求默认无 Bearer 鉴权；同机进程可直接请求 API，回环不等于私有会话。非回环绑定强制 Bearer token（ADR-0023） |
+| 调用观测 | 新增记录只含协议、模型、计数、工具名、状态和捕获标识符；`/api/runs/:id/calls` 仅读取日志中的版本化注解，不复制正文、参数、头或错误消息 | 元数据本身仍可能敏感，且来自可伪造的协议内容；不认证 provider、Agent 或执行结果；本机访问者仍可读取原始日志/API |
+| Agent 提示 | 目录是静态文档；解析只读 artifact 中 process `EXEC` 的 pid/ppid/filename/full_command，在内存中匹配，不新增表、不上送；`agent` 是推断提示，不是认证身份或授权主体 | 进程可伪造 filename/argv；采集前已存在的祖先、容器 PID 命名空间或进程表清理会导致缺失/误配；full_command 可能含秘密，但不会出现在 API |
 
 链的实际顺序见 [main.rs](../../collector/src/main.rs)。脱敏仅作用于接入该 analyzer 的路径，不能推广到直接运行 helper、历史原始记录或其他离线副本。`fd_target`、`comm`、argv 等自由文本也可能泄露秘密；跨 TLS 记录或 stdio read/write 拆分的内容没有完整脱敏保证。
 
@@ -53,7 +62,15 @@ TLS 头脱敏覆盖 Authorization、Proxy-Authorization、Cookie、Set-Cookie �
 stdio 的 JSON 模式保留结构，对敏感键和值应用既有规则；未识别的随机串及用 JSON unicode
 转义表示的敏感键可能保留。GenAI 导出默认仅含标识符、枚举、计数与时间戳。
 
-服务默认绑定 `127.0.0.1:7395`，`MTAGENTLENS_BIND` 可改变地址，源码会提示非回环绑定。远程访问需要部署方提供认证、加密及访问控制；不要直接公开原始事件或运行库接口。
+服务默认绑定 `127.0.0.1:7395`。`MTAGENTLENS_BIND` 可改变地址；自 ADR-0023 起，非回环绑定在未设置 `MTAGENTLENS_AUTH_TOKEN` 时 **fail-closed 拒绝启动**，设置后 `/api/**` 与 `/metrics` 必须携带 `Authorization: Bearer <token>`。token 只从环境/文件读取，不写入日志、URL 或指标标签。Bearer token 是单租户共享密钥，不是用户身份或多租户隔离；远程部署仍应在其前面加 TLS 反向代理和网络访问控制。不要把原始事件、数据库或导出目录直接公开。
+
+`GET /metrics` 只暴露固定白名单的低基数指标，不允许 `run_id`/`session_id` 等标识进入 label；`/health` 与 `/ready` 不包含捕获明文。
+
+调用查询限制单个日志文件为 64 MiB、单行为 4 MiB，最多返回最近 1000 条观测并报告遗漏。live 读取可能看到尚未写完的最后一行，这种情况单独标记，不把坏中间行吞掉。stdio 协议解帧有单流、流数、总缓存与超时边界；截断、copy_failed 和生命周期变更不能被拼成完整调用。上述限制不替代原始数据脱敏，也不保证高负载下无丢失。调用面板和本地下载不会启动远端遥测发送。
+
+## 研究平面与成本接口
+
+`GET /api/runs/:run/wam` 与 `/cers` 返回的是 typed research 预览：assessment 的 stage/witness id/evidence ref/coverage gap、CERS 的 role/alternatives/missing evidence，不含原始消息正文、工具参数或文件内容；证书只是"在已认证 coverage 内唯一"的声明，live 没有认证 AuthoritySnapshot 时 `live_actionable=false`、不产生 actionable。接口沿用与 `/api/**` 相同的回环/Bearer 门；无 DB 时显式 `research_preview=unavailable`，不以 0 结论冒充。成本字段是 price-book list-price estimate（`cost_kind=list_price_estimate`），不是账单、不是 provider 身份认证，也不包含原始 usage 之外的敏感内容。新增研究字段/证据链接时仍需重新检查是否可能把本地 artifact 路径、token 或正文带出。
 
 ## Observer 的外发通路
 

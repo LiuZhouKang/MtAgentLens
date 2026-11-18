@@ -26,6 +26,9 @@
 use crate::responsibility::evidence::argument_matcher::{ArgMatch, match_args_detailed};
 use crate::responsibility::evidence::buffer::{ActionBuffer, IntentBuffer};
 use crate::responsibility::evidence::confidence::compute_confidence;
+use crate::responsibility::evidence::correlator_index::{
+    SideIndex, action_arg_keys, intent_arg_keys, query_keys,
+};
 use crate::responsibility::evidence::non_link_diagnostic;
 use crate::responsibility::evidence::quality::passes_quality_gate;
 use crate::responsibility::signals::SignalSnapshot;
@@ -34,9 +37,9 @@ use crate::responsibility::signals::signal_snapshot::ProcessExecInfo;
 use crate::responsibility::types::{
     Action, ActionId, CandidateDerivationMode, CorrelationEvidence, EvidenceId, EvidenceRefinement,
     EvidenceRefinementType, Intent, IntentId, MatchLevel, NonLinkDiagnostic, NormalizedArg,
-    NormalizedArgs, PhaseIndicator,
+    NormalizedArgs, PhaseIndicator, ProcessId,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Minimum confidence to form a correlation link for L1-L3 matches.
 const CONFIDENCE_CUTOFF: f32 = 0.25;
@@ -98,7 +101,7 @@ fn matched_fields_from(arg_match: &ArgMatch) -> NormalizedArgs {
 }
 
 /// Whether the intent starts a program that can perform further actions.
-fn intent_spawns_process(intent: &Intent) -> bool {
+pub(super) fn intent_spawns_process(intent: &Intent) -> bool {
     matches!(
         intent.tool_name.as_str(),
         "Bash" | "Shell" | "Exec" | "Terminal" | "Run"
@@ -223,6 +226,9 @@ pub const MAX_BELOW_CUTOFF_PER_INTENT: u32 = 4;
 pub struct EvidenceCorrelator {
     intent_buffer: IntentBuffer,
     action_buffer: ActionBuffer,
+    /// Inverted indexes (M2b): candidate buckets replace O(buffer) scans.
+    intent_index: SideIndex,
+    action_index: SideIndex,
     /// Deduplication set: (IntentId, ActionId) pairs already linked.
     linked_pairs: HashSet<(String, String)>,
     linked_evidence: std::collections::HashMap<(String, String), CorrelationEvidence>,
@@ -236,6 +242,10 @@ pub struct EvidenceCorrelator {
     below_cutoff_per_intent: std::collections::HashMap<String, u32>,
     /// Count of correlations produced so far (used for refinement tracking).
     correlation_count: u64,
+    /// Test-only oracle: run the original full-buffer scan so differential
+    /// tests can compare it against the indexed path on identical inputs.
+    #[cfg(test)]
+    oracle_mode: bool,
 }
 
 impl EvidenceCorrelator {
@@ -244,11 +254,15 @@ impl EvidenceCorrelator {
         Self {
             intent_buffer: IntentBuffer::new(),
             action_buffer: ActionBuffer::new(),
+            intent_index: SideIndex::new(),
+            action_index: SideIndex::new(),
             linked_pairs: HashSet::new(),
             linked_evidence: std::collections::HashMap::new(),
             diagnostics: Vec::new(),
             below_cutoff_per_intent: std::collections::HashMap::new(),
             correlation_count: 0,
+            #[cfg(test)]
+            oracle_mode: false,
         }
     }
 
@@ -257,11 +271,15 @@ impl EvidenceCorrelator {
         Self {
             intent_buffer: IntentBuffer::with_config(buffer_max_size, buffer_ttl_ns),
             action_buffer: ActionBuffer::with_config(buffer_max_size, buffer_ttl_ns),
+            intent_index: SideIndex::new(),
+            action_index: SideIndex::new(),
             linked_pairs: HashSet::new(),
             linked_evidence: std::collections::HashMap::new(),
             diagnostics: Vec::new(),
             below_cutoff_per_intent: std::collections::HashMap::new(),
             correlation_count: 0,
+            #[cfg(test)]
+            oracle_mode: false,
         }
     }
 
@@ -277,12 +295,16 @@ impl EvidenceCorrelator {
         intent: Intent,
         snapshot: &SignalSnapshot,
     ) -> Vec<CorrelationEvidence> {
-        let mut results = Vec::new();
+        #[cfg(test)]
+        if self.oracle_mode {
+            return self.on_intent_scan(intent, snapshot);
+        }
         let now_ns = intent.timestamp_ns;
 
-        // Evict expired items
+        // Evict expired items, then bring the inverted indexes up to date.
         self.intent_buffer.evict_expired(now_ns);
         self.action_buffer.evict_expired(now_ns);
+        self.refresh_indexes();
 
         if !intent.primary_matching_eligible {
             // Non-primary intents (regex fallback) get a diagnostic but
@@ -294,10 +316,39 @@ impl EvidenceCorrelator {
                 ));
         }
 
-        let mut matched = false;
+        // Exact process eligibility: the action must be a descendant-or-same
+        // process. The distinct buffered pids are few, so this is O(#pids).
+        let eligible: HashSet<crate::responsibility::types::ProcessId> = self
+            .action_index
+            .pids()
+            .filter(|pid| snapshot.is_descendant_or_same(*pid, intent.process_id))
+            .collect();
+        let spawns = intent_spawns_process(&intent);
+        // Lineage has no argument: every action in a strict descendant pids is
+        // a candidate when this intent spawns a process.
+        let lineage_all: Vec<crate::responsibility::types::ProcessId> = if spawns {
+            eligible
+                .iter()
+                .copied()
+                .filter(|pid| *pid != intent.process_id)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let query = query_keys(&intent.tool_args);
+        let min_seq = self.action_buffer.front_seq();
+        let candidate_seqs =
+            self.action_index
+                .candidates(&query, &eligible, &lineage_all, &[], min_seq);
+        // Clone only the candidates (they are few); the old code cloned the
+        // whole buffer on every event.
+        let actions: Vec<Action> = candidate_seqs
+            .iter()
+            .filter_map(|seq| self.action_buffer.item_at_seq(*seq).cloned())
+            .collect();
 
-        // Clone actions to avoid borrow conflict with try_correlate(&mut self)
-        let actions: Vec<Action> = self.action_buffer.iter().cloned().collect();
+        let mut results = Vec::new();
+        let mut matched = false;
         for action in &actions {
             if let Some(evidence) = self.try_correlate(
                 &intent,
@@ -313,12 +364,7 @@ impl EvidenceCorrelator {
         }
 
         if !matched {
-            // Check if there were any eligible actions at all
-            let has_eligible = self
-                .action_buffer
-                .iter()
-                .any(|a| snapshot.can_correlate(intent.process_id, a.process_id));
-
+            let has_eligible = self.action_index.has_live_for(&eligible, min_seq);
             if has_eligible {
                 self.diagnostics
                     .push(non_link_diagnostic::no_argument_match(
@@ -334,8 +380,17 @@ impl EvidenceCorrelator {
             }
         }
 
-        // Always buffer the intent for future action matching
+        // Always buffer the intent for future action matching, and index it.
+        let seq = self.intent_buffer.next_seq();
+        let keys = intent_arg_keys(&intent);
+        let process_id = intent.process_id;
         self.intent_buffer.push(intent);
+        // The push itself may evict when the ring is full: sync before insert
+        // so `live_items` never counts an evicted item.
+        let front = self.intent_buffer.front_seq();
+        self.intent_index.observe_front(front);
+        self.intent_index
+            .insert(seq, process_id, &keys, keys.spawns);
 
         results
     }
@@ -350,17 +405,42 @@ impl EvidenceCorrelator {
         action: Action,
         snapshot: &SignalSnapshot,
     ) -> Vec<CorrelationEvidence> {
-        let mut results = Vec::new();
+        #[cfg(test)]
+        if self.oracle_mode {
+            return self.on_action_scan(action, snapshot);
+        }
         let now_ns = action.timestamp_ns;
 
-        // Evict expired items
+        // Evict expired items, then bring the inverted indexes up to date.
         self.intent_buffer.evict_expired(now_ns);
         self.action_buffer.evict_expired(now_ns);
+        self.refresh_indexes();
 
+        // Exact process eligibility: the intent must be an ancestor-or-same
+        // process of the action.
+        let eligible: HashSet<crate::responsibility::types::ProcessId> = self
+            .intent_index
+            .pids()
+            .filter(|pid| snapshot.is_descendant_or_same(action.process_id, *pid))
+            .collect();
+        // Lineage may match a spawn-capable intent without any argument key.
+        let lineage_spawn: Vec<crate::responsibility::types::ProcessId> = eligible
+            .iter()
+            .copied()
+            .filter(|pid| *pid != action.process_id)
+            .collect();
+        let query = query_keys(&action.normalized_args);
+        let min_seq = self.intent_buffer.front_seq();
+        let candidate_seqs =
+            self.intent_index
+                .candidates(&query, &eligible, &[], &lineage_spawn, min_seq);
+        let intents: Vec<Intent> = candidate_seqs
+            .iter()
+            .filter_map(|seq| self.intent_buffer.item_at_seq(*seq).cloned())
+            .collect();
+
+        let mut results = Vec::new();
         let mut matched = false;
-
-        // Clone intents to avoid borrow conflict with try_correlate(&mut self)
-        let intents: Vec<Intent> = self.intent_buffer.iter().cloned().collect();
         for intent in &intents {
             if let Some(evidence) = self.try_correlate(
                 intent,
@@ -376,11 +456,7 @@ impl EvidenceCorrelator {
         }
 
         if !matched {
-            let has_eligible = self
-                .intent_buffer
-                .iter()
-                .any(|i| snapshot.can_correlate(i.process_id, action.process_id));
-
+            let has_eligible = self.intent_index.has_live_for(&eligible, min_seq);
             if has_eligible {
                 self.diagnostics
                     .push(non_link_diagnostic::no_argument_match(
@@ -394,8 +470,14 @@ impl EvidenceCorrelator {
             // as they may be matched later when their intent arrives
         }
 
-        // Always buffer the action for future intent matching
+        // Always buffer the action for future intent matching, and index it.
+        let seq = self.action_buffer.next_seq();
+        let keys = action_arg_keys(&action);
+        let process_id = action.process_id;
         self.action_buffer.push(action);
+        let front = self.action_buffer.front_seq();
+        self.action_index.observe_front(front);
+        self.action_index.insert(seq, process_id, &keys, false);
 
         results
     }
@@ -435,6 +517,175 @@ impl EvidenceCorrelator {
     /// Drain all accumulated diagnostics.
     pub fn drain_diagnostics(&mut self) -> Vec<NonLinkDiagnostic> {
         std::mem::take(&mut self.diagnostics)
+    }
+
+    // ── Inverted-index maintenance (M2b) ────────────────────────────
+
+    /// Bring both indexes in sync with buffer evictions and rebuild when dead
+    /// entries dominate (amortized O(keys) per event, no O(buffer) scan).
+    fn refresh_indexes(&mut self) {
+        let intent_front = self.intent_buffer.front_seq();
+        let action_front = self.action_buffer.front_seq();
+        self.intent_index.observe_front(intent_front);
+        self.action_index.observe_front(action_front);
+        if self.intent_index.should_rebuild() {
+            self.rebuild_intent_index();
+        }
+        if self.action_index.should_rebuild() {
+            self.rebuild_action_index();
+        }
+    }
+
+    fn rebuild_intent_index(&mut self) {
+        self.intent_index.clear();
+        self.intent_index.mark_rebuilt();
+        let front = self.intent_buffer.front_seq();
+        self.intent_index.reset_front(front);
+        for (seq, intent) in self.intent_buffer.iter_seqs() {
+            let keys = intent_arg_keys(intent);
+            self.intent_index
+                .insert(seq, intent.process_id, &keys, keys.spawns);
+        }
+    }
+
+    fn rebuild_action_index(&mut self) {
+        self.action_index.clear();
+        self.action_index.mark_rebuilt();
+        let front = self.action_buffer.front_seq();
+        self.action_index.reset_front(front);
+        for (seq, action) in self.action_buffer.iter_seqs() {
+            let keys = action_arg_keys(action);
+            self.action_index
+                .insert(seq, action.process_id, &keys, false);
+        }
+    }
+
+    /// Explicit index counters/coverage (no silent truncation).
+    pub fn index_diagnostics(&self) -> serde_json::Value {
+        serde_json::json!({
+            "schema": "mtagentlens.correlator-index/v1",
+            "intent_buffer": self.intent_buffer.len(),
+            "action_buffer": self.action_buffer.len(),
+            "intents": self.intent_index.diagnostics(),
+            "actions": self.action_index.diagnostics(),
+        })
+    }
+
+    /// Test-only oracle switch: `true` routes the next calls through the
+    /// original full-buffer scan (differential equivalence tests).
+    #[cfg(test)]
+    pub(crate) fn set_oracle_mode(&mut self, enabled: bool) {
+        self.oracle_mode = enabled;
+    }
+
+    /// Original full-buffer scan (test oracle). Kept byte-for-byte identical to
+    /// the pre-M2b implementation so differential tests compare semantics, not
+    /// reimplementations.
+    #[cfg(test)]
+    fn on_intent_scan(
+        &mut self,
+        intent: Intent,
+        snapshot: &SignalSnapshot,
+    ) -> Vec<CorrelationEvidence> {
+        let mut results = Vec::new();
+        let now_ns = intent.timestamp_ns;
+
+        self.intent_buffer.evict_expired(now_ns);
+        self.action_buffer.evict_expired(now_ns);
+
+        if !intent.primary_matching_eligible {
+            self.diagnostics
+                .push(non_link_diagnostic::intent_not_primary_eligible(
+                    intent.intent_id.clone(),
+                    now_ns,
+                ));
+        }
+
+        let mut matched = false;
+        let actions: Vec<Action> = self.action_buffer.iter().cloned().collect();
+        for action in &actions {
+            if let Some(evidence) = self.try_correlate(
+                &intent,
+                action,
+                snapshot,
+                PhaseIndicator::Provisional {
+                    timestamp_ns: now_ns,
+                },
+            ) {
+                results.push(evidence);
+                matched = true;
+            }
+        }
+
+        if !matched {
+            let has_eligible = self
+                .action_buffer
+                .iter()
+                .any(|a| snapshot.can_correlate(intent.process_id, a.process_id));
+            if has_eligible {
+                self.diagnostics
+                    .push(non_link_diagnostic::no_argument_match(
+                        intent.intent_id.clone(),
+                        now_ns,
+                    ));
+            } else {
+                self.diagnostics
+                    .push(non_link_diagnostic::candidate_not_available(
+                        intent.intent_id.clone(),
+                        now_ns,
+                    ));
+            }
+        }
+
+        self.intent_buffer.push(intent);
+        results
+    }
+
+    /// Original full-buffer action scan (test oracle).
+    #[cfg(test)]
+    fn on_action_scan(
+        &mut self,
+        action: Action,
+        snapshot: &SignalSnapshot,
+    ) -> Vec<CorrelationEvidence> {
+        let mut results = Vec::new();
+        let now_ns = action.timestamp_ns;
+
+        self.intent_buffer.evict_expired(now_ns);
+        self.action_buffer.evict_expired(now_ns);
+
+        let mut matched = false;
+        let intents: Vec<Intent> = self.intent_buffer.iter().cloned().collect();
+        for intent in &intents {
+            if let Some(evidence) = self.try_correlate(
+                intent,
+                &action,
+                snapshot,
+                PhaseIndicator::Provisional {
+                    timestamp_ns: now_ns,
+                },
+            ) {
+                results.push(evidence);
+                matched = true;
+            }
+        }
+
+        if !matched {
+            let has_eligible = self
+                .intent_buffer
+                .iter()
+                .any(|i| snapshot.can_correlate(i.process_id, action.process_id));
+            if has_eligible {
+                self.diagnostics
+                    .push(non_link_diagnostic::no_argument_match(
+                        IntentId::from(format!("action-diag-{}", action.action_id.as_str())),
+                        now_ns,
+                    ));
+            }
+        }
+
+        self.action_buffer.push(action);
+        results
     }
 
     // ── Phase 2: Batch ──────────────────────────────────────────────
@@ -480,14 +731,32 @@ impl EvidenceCorrelator {
             (0..actions.len()).map(|_| None).collect();
         let mut accepted = 0u64;
 
+        // Group actions by owning process. Phase-2 correlation used to call
+        // `can_correlate` for every (intent, action) pair; on a 1M mixed run
+        // that is O(intents × actions) even when all actions belong to a
+        // handful of processes. Check process-tree eligibility once per
+        // process group, then only visit eligible actions.
+        let mut actions_by_process: HashMap<ProcessId, Vec<usize>> = HashMap::new();
+        for (index, action) in actions.iter().enumerate() {
+            actions_by_process
+                .entry(action.process_id)
+                .or_default()
+                .push(index);
+        }
+        let process_groups: Vec<(ProcessId, Vec<usize>)> = actions_by_process.into_iter().collect();
+
         // First pass: find the best valid match per action in traversal order.
+        let mut candidate_actions: Vec<usize> = Vec::new();
         for (i_idx, intent) in intents.iter().enumerate() {
-            for (a_idx, action) in actions.iter().enumerate() {
-                // Process-tree eligibility cannot change the result, so check it
-                // before the more expensive argument matching.
-                if !snapshot.can_correlate(intent.process_id, action.process_id) {
-                    continue;
+            candidate_actions.clear();
+            for (process_id, indices) in &process_groups {
+                if snapshot.can_correlate(intent.process_id, *process_id) {
+                    candidate_actions.extend_from_slice(indices);
                 }
+            }
+            candidate_actions.sort_unstable();
+            for &a_idx in &candidate_actions {
+                let action = &actions[a_idx];
                 let argument = match_args_detailed(&intent.tool_args, &action.normalized_args);
                 let lineage = if argument.is_none() {
                     lineage_match(intent, action)
@@ -1819,5 +2088,432 @@ mod tests {
 
         let d = compute_tree_distance(p, c2, &snap);
         assert_eq!(d, 2);
+    }
+
+    // ── M2b inverted-index equivalence (oracle = pre-M2b full scan) ──
+
+    fn evidence_key(evidence: &CorrelationEvidence) -> serde_json::Value {
+        let mut value = serde_json::to_value(evidence).unwrap();
+        value.as_object_mut().unwrap().remove("evidence_id");
+        value
+    }
+
+    fn diagnostic_key(diagnostic: &NonLinkDiagnostic) -> serde_json::Value {
+        let mut value = serde_json::to_value(diagnostic).unwrap();
+        value.as_object_mut().unwrap().remove("diagnostic_id");
+        value
+    }
+
+    fn oracle_pair() -> (EvidenceCorrelator, EvidenceCorrelator) {
+        let mut oracle = EvidenceCorrelator::with_buffer_config(64, 120_000_000_000);
+        oracle.set_oracle_mode(true);
+        let indexed = EvidenceCorrelator::with_buffer_config(64, 120_000_000_000);
+        (oracle, indexed)
+    }
+
+    /// Deterministic differential property test: the indexed path and the
+    /// original full-buffer scan must return identical evidence, diagnostics
+    /// and correlation counts on the same randomized event stream.
+    #[test]
+    fn indexed_path_matches_full_scan_oracle_on_randomized_streams() {
+        let procs = [
+            pid(100, 1),
+            pid(101, 2),
+            pid(102, 3),
+            pid(103, 4),
+            pid(104, 5),
+        ];
+        let paths = [
+            "/etc/hosts",
+            "/etc/hosts ",
+            "./etc/hosts",
+            "/tmp/x",
+            "/tmp/x/y",
+            "~/secrets",
+            "/root/secrets",
+            "/a",
+            "/b/a",
+            "/tmp/a",
+            "a",
+            "a/b",
+            "/tmp/",
+            "",
+            "/var/log/app.log",
+        ];
+        let commands = [
+            "ls",
+            "ls -la",
+            "make build",
+            "python3",
+            "/usr/bin/python3",
+            "a",
+            "",
+            "curl https://api.example.com/x",
+            "cat /etc/hosts",
+        ];
+        let urls = [
+            ("api.example.com", Some(443)),
+            ("API.EXAMPLE.COM", Some(443)),
+            ("example.com", None),
+            ("a", Some(80)),
+            ("", None),
+            ("unknown", Some(443)),
+        ];
+
+        let mut rng: u64 = 0x5eed_1234_abcd_ef01;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let (mut oracle, mut indexed) = oracle_pair();
+        let (graph, root_snapshot) = build_snapshot(&[
+            (procs[1], procs[0]),
+            (procs[2], procs[1]),
+            (procs[3], pid(1, 0)),
+            (procs[4], pid(1, 0)),
+        ]);
+        let _ = &graph;
+        let current = root_snapshot;
+        for step in 0..240u64 {
+            let ts = 1_000_000 + step * 1_000;
+            let process = procs[(next() % procs.len() as u64) as usize];
+            let make_args = |next: &mut dyn FnMut() -> u64| -> Vec<NormalizedArg> {
+                match next() % 6 {
+                    0 => vec![NormalizedArg::Path(
+                        paths[(next() % paths.len() as u64) as usize].to_string(),
+                    )],
+                    1 => vec![NormalizedArg::Command(
+                        commands[(next() % commands.len() as u64) as usize].to_string(),
+                    )],
+                    2 => {
+                        let (host, port) = urls[(next() % urls.len() as u64) as usize];
+                        vec![NormalizedArg::Url {
+                            host: host.to_string(),
+                            port,
+                        }]
+                    }
+                    3 => vec![
+                        NormalizedArg::Path(
+                            paths[(next() % paths.len() as u64) as usize].to_string(),
+                        ),
+                        NormalizedArg::Command(
+                            commands[(next() % commands.len() as u64) as usize].to_string(),
+                        ),
+                    ],
+                    4 => vec![NormalizedArg::Content("secret".into())],
+                    _ => vec![NormalizedArg::OpenFlags(1)],
+                }
+            };
+            let is_intent = next() % 2 == 0;
+            if is_intent {
+                let mut intent = make_intent(
+                    process,
+                    if next() % 2 == 0 { "Read" } else { "Bash" },
+                    make_args(&mut next),
+                    ts,
+                );
+                intent.primary_matching_eligible = next() % 7 != 0;
+                let left = oracle.on_intent(intent.clone(), &current);
+                let right = indexed.on_intent(intent, &current);
+                assert_eq!(
+                    left.iter().map(evidence_key).collect::<Vec<_>>(),
+                    right.iter().map(evidence_key).collect::<Vec<_>>(),
+                    "evidence mismatch at step {step}"
+                );
+            } else {
+                let action = make_action(
+                    process,
+                    ActionCandidateType::FileRead,
+                    make_args(&mut next),
+                    ts,
+                );
+                let left = oracle.on_action(action.clone(), &current);
+                let right = indexed.on_action(action, &current);
+                assert_eq!(
+                    left.iter().map(evidence_key).collect::<Vec<_>>(),
+                    right.iter().map(evidence_key).collect::<Vec<_>>(),
+                    "evidence mismatch at step {step}"
+                );
+            }
+            let left_diag = oracle
+                .drain_diagnostics()
+                .iter()
+                .map(diagnostic_key)
+                .collect::<Vec<_>>();
+            let right_diag = indexed
+                .drain_diagnostics()
+                .iter()
+                .map(diagnostic_key)
+                .collect::<Vec<_>>();
+            assert_eq!(left_diag, right_diag, "diagnostics mismatch at step {step}");
+            assert_eq!(
+                oracle.correlation_count(),
+                indexed.correlation_count(),
+                "correlation count mismatch at step {step}"
+            );
+            assert_eq!(oracle.intent_buffer_len(), indexed.intent_buffer_len());
+            assert_eq!(oracle.action_buffer_len(), indexed.action_buffer_len());
+        }
+        let index_json = indexed.index_diagnostics();
+        assert_eq!(index_json["schema"], "mtagentlens.correlator-index/v1");
+        assert_eq!(
+            index_json["intents"]["live_items"],
+            indexed.intent_buffer_len() as u64
+        );
+        assert_eq!(
+            index_json["actions"]["live_items"],
+            indexed.action_buffer_len() as u64
+        );
+    }
+
+    /// TTL/size eviction must not leave stale index entries that change
+    /// results, and the rebuild path must keep parity with the oracle.
+    #[test]
+    fn index_eviction_and_rebuild_preserve_scan_semantics() {
+        let process = pid(200, 1);
+        let (mut graph, root_snapshot) = build_snapshot(&[(process, pid(1, 0))]);
+        let mut current = root_snapshot;
+        let mut oracle = EvidenceCorrelator::with_buffer_config(8, 50_000);
+        oracle.set_oracle_mode(true);
+        let mut indexed = EvidenceCorrelator::with_buffer_config(8, 50_000);
+        for step in 0..120u64 {
+            let ts = 1_000 + step * 1_000;
+            let args = vec![NormalizedArg::Path(format!("/tmp/evict-{}.txt", step % 12))];
+            if step % 2 == 0 {
+                let intent = make_intent(process, "Read", args, ts);
+                let left = oracle.on_intent(intent.clone(), &current);
+                let right = indexed.on_intent(intent, &current);
+                assert_eq!(
+                    left.iter().map(evidence_key).collect::<Vec<_>>(),
+                    right.iter().map(evidence_key).collect::<Vec<_>>(),
+                    "intent mismatch step {step}"
+                );
+            } else {
+                let action = make_action(process, ActionCandidateType::FileRead, args, ts);
+                let left = oracle.on_action(action.clone(), &current);
+                let right = indexed.on_action(action, &current);
+                assert_eq!(
+                    left.iter().map(evidence_key).collect::<Vec<_>>(),
+                    right.iter().map(evidence_key).collect::<Vec<_>>(),
+                    "action mismatch step {step}"
+                );
+            }
+            let left_diag = oracle
+                .drain_diagnostics()
+                .iter()
+                .map(diagnostic_key)
+                .collect::<Vec<_>>();
+            let right_diag = indexed
+                .drain_diagnostics()
+                .iter()
+                .map(diagnostic_key)
+                .collect::<Vec<_>>();
+            assert_eq!(left_diag, right_diag, "diagnostics mismatch step {step}");
+        }
+        assert_eq!(oracle.correlation_count(), indexed.correlation_count());
+        let json = indexed.index_diagnostics();
+        assert!(json["actions"]["dead_items"].as_u64().unwrap() > 0);
+        let _ = &mut graph;
+        let _ = &mut current;
+    }
+
+    /// Short arguments are outside the 3-gram index; the fallback path must
+    /// still reproduce every oracle match and report itself in the counters.
+    #[test]
+    fn short_argument_fallback_matches_oracle_and_is_counted() {
+        let process = pid(300, 1);
+        let (_graph, snapshot) = build_snapshot(&[(process, pid(1, 0))]);
+        let (mut oracle, mut indexed) = oracle_pair();
+        let mut step = 0u64;
+        let mut next_ts = || {
+            step += 1;
+            1_000 + step * 1_000
+        };
+        // Command "py" (2 chars) is contained in the path basename "py"; this
+        // match is only reachable through the fallback bucket.
+        let intent = make_intent(
+            process,
+            "Bash",
+            vec![NormalizedArg::Command("py".into())],
+            next_ts(),
+        );
+        assert_eq!(
+            oracle
+                .on_intent(intent.clone(), &snapshot)
+                .iter()
+                .map(evidence_key)
+                .collect::<Vec<_>>(),
+            indexed
+                .on_intent(intent, &snapshot)
+                .iter()
+                .map(evidence_key)
+                .collect::<Vec<_>>()
+        );
+        let action = make_action(
+            process,
+            ActionCandidateType::FileRead,
+            vec![NormalizedArg::Path("/x/py".into())],
+            next_ts(),
+        );
+        let left = oracle.on_action(action.clone(), &snapshot);
+        let right = indexed.on_action(action, &snapshot);
+        assert_eq!(left.len(), 1, "short-arg fallback must link the pair");
+        assert_eq!(
+            left.iter().map(evidence_key).collect::<Vec<_>>(),
+            right.iter().map(evidence_key).collect::<Vec<_>>()
+        );
+        let json = indexed.index_diagnostics();
+        assert!(
+            json["intents"]["fallback_items"].as_u64().unwrap()
+                + json["actions"]["fallback_items"].as_u64().unwrap()
+                > 0,
+            "fallback usage must be visible in diagnostics: {json}"
+        );
+    }
+
+    // ── M2b benchmark (env-gated: before=oracle scan, after=indexed) ──
+
+    fn bench_mix(mut value: u64) -> u64 {
+        value = value.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = value;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn bench_path(session: u64, index: u64) -> String {
+        // Short common prefix: 8-gram windows carry 5 random hex chars, so L5
+        // collisions stay negligible and the measurement is scan cost.
+        // Unique first component + 32 hex chars: realistic per-session
+        // workspaces, no shared component prefix or 8-gram between paths.
+        let _ = session;
+        format!(
+            "/w{:016x}/{:016x}{:016x}.bin",
+            bench_mix(index ^ 0x1357_9BDF_2468_ACE0),
+            bench_mix(index ^ 0xABCD_EF01_2345_6789),
+            bench_mix(index.wrapping_mul(0xD1B5_4A32_D192_ED03))
+        )
+    }
+
+    fn percentile(sorted: &[u64], p: f64) -> u64 {
+        if sorted.is_empty() {
+            return 0;
+        }
+        let rank = ((sorted.len() - 1) as f64 * p).round() as usize;
+        sorted[rank.min(sorted.len() - 1)]
+    }
+
+    fn bench_summary(mut samples: Vec<u64>) -> serde_json::Value {
+        samples.sort_unstable();
+        serde_json::json!({
+            "count": samples.len(),
+            "p50_ns": percentile(&samples, 0.50),
+            "p95_ns": percentile(&samples, 0.95),
+            "p99_ns": percentile(&samples, 0.99),
+            "max_ns": *samples.last().unwrap_or(&0),
+        })
+    }
+
+    fn rss_peak_kb() -> u64 {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|status| {
+                status.lines().find_map(|line| {
+                    let rest = line.strip_prefix("VmHWM:")?;
+                    rest.split_whitespace().next()?.parse().ok()
+                })
+            })
+            .unwrap_or(0)
+    }
+
+    fn run_bench(oracle_mode: bool, events: u64) -> serde_json::Value {
+        let (graph, _root_snapshot) = build_snapshot(&[
+            (pid(5_010, 2), pid(1, 0)),
+            (pid(5_020, 3), pid(1, 0)),
+            (pid(5_030, 4), pid(1, 0)),
+            (pid(5_040, 5), pid(1, 0)),
+            (pid(5_050, 6), pid(1, 0)),
+            (pid(5_060, 7), pid(1, 0)),
+            (pid(5_070, 8), pid(1, 0)),
+            (pid(5_080, 9), pid(1, 0)),
+        ]);
+        let snapshot = graph.snapshot();
+        let mut correlator = EvidenceCorrelator::with_buffer_config(10_000, 120_000_000_000);
+        if oracle_mode {
+            correlator.set_oracle_mode(true);
+        }
+        let procs = [
+            pid(5_010, 2),
+            pid(5_020, 3),
+            pid(5_030, 4),
+            pid(5_040, 5),
+            pid(5_050, 6),
+            pid(5_060, 7),
+            pid(5_070, 8),
+            pid(5_080, 9),
+        ];
+        let mut samples = Vec::with_capacity(events as usize);
+        let started = std::time::Instant::now();
+        for index in 0..events {
+            let ts = 1_700_000_000_000_000_000 + index * 2_000_000;
+            let session = (index / 4_000) % 8;
+            let process = procs[session as usize];
+            let call = std::time::Instant::now();
+            if index % 2 == 0 {
+                let intent = make_intent(
+                    process,
+                    if index % 3 == 0 { "Read" } else { "Write" },
+                    vec![NormalizedArg::Path(bench_path(session, index))],
+                    ts,
+                );
+                correlator.on_intent(intent, &snapshot);
+            } else {
+                let action = make_action(
+                    process,
+                    ActionCandidateType::FileRead,
+                    vec![NormalizedArg::Path(bench_path(session, index - 1))],
+                    ts,
+                );
+                correlator.on_action(action, &snapshot);
+            }
+            samples.push(call.elapsed().as_nanos() as u64);
+        }
+        let wall = started.elapsed();
+        let summary = bench_summary(samples);
+        let rss = rss_peak_kb();
+        let index = correlator.index_diagnostics();
+        serde_json::json!({
+            "events": events,
+            "wall_ms": wall.as_secs_f64() * 1_000.0,
+            "events_per_sec": events as f64 / wall.as_secs_f64().max(1e-9),
+            "latency": summary,
+            "correlation_count": correlator.correlation_count(),
+            "peak_rss_mb": rss as f64 / 1024.0,
+            "index": index,
+        })
+    }
+
+    #[test]
+    fn m2b_correlator_bench() {
+        let Ok(raw) = std::env::var("MTL_CORRELATOR_BENCH_EVENTS") else {
+            eprintln!("M2B_BENCH_SKIP: set MTL_CORRELATOR_BENCH_EVENTS to run");
+            return;
+        };
+        let events: u64 = raw.trim().parse().expect("events must be an integer");
+        assert!(events > 0);
+        let before = run_bench(true, events);
+        let after = run_bench(false, events);
+        println!(
+            "M2B_BENCH {}",
+            serde_json::json!({
+                "schema": "mtagentlens.correlator-m2b-bench/v1",
+                "events": events,
+                "before_scan": before,
+                "after_index": after,
+            })
+        );
     }
 }

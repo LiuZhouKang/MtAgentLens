@@ -25,8 +25,11 @@ macro_rules! newtype_id {
         pub struct $name(pub String);
 
         impl $name {
+            /// Time-ordered UUIDv7: the millisecond prefix keeps inserts into
+            /// append-only telemetry tables near the B-tree tail. A random v4
+            /// key costs about 6µs per row at 1GB (ADR-0029).
             pub fn new() -> Self {
-                Self(uuid::Uuid::new_v4().to_string())
+                Self(uuid::Uuid::now_v7().to_string())
             }
             pub fn from(s: impl Into<String>) -> Self {
                 Self(s.into())
@@ -68,9 +71,9 @@ newtype_id!(TracebackId);
 pub struct ClaimId(pub String);
 
 impl ClaimId {
-    /// Random ClaimId for cases where determinism isn't needed.
+    /// Time-ordered ClaimId for cases where determinism isn't needed.
     pub fn new() -> Self {
-        Self(uuid::Uuid::new_v4().to_string())
+        Self(uuid::Uuid::now_v7().to_string())
     }
     /// Deterministic ClaimId from the logical composite key.
     /// Same (subject, policy, boundary, claim_type) → same id every time.
@@ -107,3 +110,48 @@ newtype_id!(PolicyId);
 newtype_id!(IntentId);
 newtype_id!(ActionId);
 newtype_id!(BoundaryId);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// IDs are persisted as the primary key of append-only telemetry tables,
+    /// so their ordering decides B-tree write locality. A random UUIDv4 key
+    /// costs about 6µs per row at 1GB; UUIDv7 keeps the same 128-bit identity
+    /// format but sorts by creation time (ADR-0029).
+    #[test]
+    fn new_ids_are_time_ordered_uuid_v7() {
+        let first = ActionId::new();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let second = ActionId::new();
+
+        let parsed = uuid::Uuid::parse_str(first.as_str()).expect("id must remain a UUID string");
+        assert_eq!(parsed.get_version_num(), 7, "new ids must be UUIDv7");
+        assert!(
+            first.as_str() < second.as_str(),
+            "ids created later must sort later: {first} !< {second}"
+        );
+    }
+
+    #[test]
+    fn claim_ids_without_a_key_are_also_ordered() {
+        let parsed = uuid::Uuid::parse_str(ClaimId::new().as_str()).unwrap();
+        assert_eq!(parsed.get_version_num(), 7);
+    }
+
+    /// Explicit ids keep working: replay and fixtures supply DB values, and
+    /// `from_key` must stay deterministic.
+    #[test]
+    fn explicit_and_derived_ids_are_unchanged() {
+        assert_eq!(ActionId::from("abc").as_str(), "abc");
+        assert_eq!(
+            ClaimId::from_key(&["a", "b"]).as_str(),
+            ClaimId::from_key(&["a", "b"]).as_str()
+        );
+        assert!(
+            ClaimId::from_key(&["a", "b"])
+                .as_str()
+                .starts_with("claim:")
+        );
+    }
+}

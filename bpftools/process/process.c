@@ -570,6 +570,82 @@ static void attach_bash_readline(struct process_bpf *skel)
 	fprintf(stderr, "process: bash readline probe attached to %s\n", bash);
 }
 
+/*
+ * send(2)/sendmsg(2) need socket family/peer metadata that the syscall args do
+ * not carry. Attach a kprobe on the common kernel send hook(s) explicitly
+ * (best-effort) so a missing symbol cannot break the exec/open probes, and
+ * report the coverage state in the capture diagnostics.
+ */
+static struct bpf_link *send_meta_links[2];
+static size_t send_meta_link_count;
+
+static void attach_send_meta(struct process_bpf *skel)
+{
+	/* Which wrapper is on the syscall path depends on the kernel: the LSM
+	 * hook fires on most kernels (including this 7.0.0 kernel), while
+	 * sock_sendmsg exists as a symbol on older kernels but may be inlined
+	 * away. Attach every symbol that exists; the cache update is idempotent
+	 * because it is keyed by TID, so two live hooks cannot duplicate an
+	 * event. */
+	static const char *const symbols[] = {
+		"security_socket_sendmsg",
+		"sock_sendmsg",
+	};
+	bool attached = false;
+
+	for (size_t i = 0; i < sizeof(symbols) / sizeof(symbols[0]); i++) {
+		struct bpf_link *link;
+
+		if (send_meta_link_count >=
+		    sizeof(send_meta_links) / sizeof(send_meta_links[0]))
+			break;
+		link = bpf_program__attach_kprobe(
+			skel->progs.probe_sock_sendmsg, false, symbols[i]);
+		if (libbpf_get_error(link)) {
+			if (env.verbose)
+				fprintf(stderr,
+					"send_meta: kprobe %s not attached\n",
+					symbols[i]);
+			continue;
+		}
+		send_meta_links[send_meta_link_count++] = link;
+		attached = true;
+	}
+	if (attached) {
+		skel->bss->send_meta_ready = true;
+		fprintf(stderr,
+			"{\"event\":\"PROCESS_SEND_COVERAGE\",\"send_meta_attached\":true,"
+			"\"hooks\":%zu,\"covers\":[\"send\",\"sendmsg\",\"connected_sendto\"]}\n",
+			send_meta_link_count);
+		return;
+	}
+	fprintf(stderr,
+		"{\"event\":\"PROCESS_SEND_COVERAGE\",\"send_meta_attached\":false,"
+		"\"effect\":\"send/sendmsg/connected-sendto egress not captured\"}\n");
+}
+
+/* write(2)/writev(2) on connected sockets (libuv/Node, OpenSSL BIO). */
+static struct bpf_link *socket_write_link;
+
+static void attach_socket_write(struct process_bpf *skel)
+{
+	socket_write_link = bpf_program__attach_kprobe(
+		skel->progs.probe_sock_write_iter, false, "sock_write_iter");
+	if (libbpf_get_error(socket_write_link)) {
+		socket_write_link = NULL;
+		fprintf(stderr,
+			"{\"event\":\"PROCESS_SOCKET_WRITE_COVERAGE\","
+			"\"socket_write_attached\":false,"
+			"\"effect\":\"write/writev socket egress not captured\"}\n");
+		return;
+	}
+	skel->bss->socket_write_ready = true;
+	fprintf(stderr,
+		"{\"event\":\"PROCESS_SOCKET_WRITE_COVERAGE\","
+		"\"socket_write_attached\":true,\"symbol\":\"sock_write_iter\","
+		"\"covers\":[\"write\",\"writev\"]}\n");
+}
+
 /* A notice is a measured failure, not an action. Use the same selection rules
  * as the live tracker: tracked identity, the -p root, a tracked parent with a
  * matching start time, or a command-filter match. */
@@ -657,15 +733,17 @@ void print_loss_stats(const uint64_t reasons[DROP_REASON_MAX])
 	uint64_t ringbuf_dropped = reasons[DROP_RINGBUF_FULL];
 	uint64_t pending_dropped = reasons[DROP_PENDING_TABLE_FULL];
 	uint64_t global_user_read = reasons[DROP_USER_READ_FAILED];
+	uint64_t send_meta_dropped = reasons[DROP_SEND_META_MISSING];
 	uint64_t observed = user_read_target + user_read_outside +
 			    user_read_unresolved;
 	uint64_t missing = global_user_read > observed ?
 			   global_user_read - observed : 0;
 	uint64_t scoped = scoped_user_read_drops(global_user_read);
 	uint64_t unattributed = user_read_unresolved + missing;
-	uint64_t dropped = ringbuf_dropped + pending_dropped + scoped + tracker_stale_events;
+	uint64_t dropped = ringbuf_dropped + pending_dropped + scoped +
+			   tracker_stale_events + send_meta_dropped;
 	uint64_t raw_dropped = ringbuf_dropped + pending_dropped +
-			       global_user_read;
+			       global_user_read + send_meta_dropped;
 
 	fprintf(stderr, "{\"event\":\"PROCESS_RINGBUF_STATS\","
 		"\"dropped_events\":%llu,\"global_dropped_events\":%llu,"
@@ -676,6 +754,7 @@ void print_loss_stats(const uint64_t reasons[DROP_REASON_MAX])
 		"\"user_read_unresolved\":%llu,\"user_read_unattributed\":%llu,"
 		"\"user_read_scope_consistent\":%s,"
 		"\"tracker_stale_events\":%llu,"
+		"\"send_meta_dropped\":%llu,"
 		"\"rate_limit_drops\":%llu,\"aggregation_table_full\":%llu}\n",
 		(unsigned long long)dropped,
 		(unsigned long long)raw_dropped,
@@ -689,6 +768,7 @@ void print_loss_stats(const uint64_t reasons[DROP_REASON_MAX])
 		(unsigned long long)unattributed,
 		user_read_scope_consistent ? "true" : "false",
 		(unsigned long long)tracker_stale_events,
+		(unsigned long long)send_meta_dropped,
 		(unsigned long long)rate_limit_drops,
 		(unsigned long long)aggregation_table_full);
 }
@@ -1020,6 +1100,8 @@ int main(int argc, char **argv)
 	 * it. It is attached explicitly, and best-effort, after the others.
 	 */
 	bpf_program__set_autoattach(skel->progs.bash_readline, false);
+	bpf_program__set_autoattach(skel->progs.probe_sock_sendmsg, false);
+	bpf_program__set_autoattach(skel->progs.probe_sock_write_iter, false);
     snapshot_supported = libbpf_find_vmlinux_btf_id("task", BPF_TRACE_ITER) > 0;
     bpf_program__set_autoload(skel->progs.snapshot_tasks, snapshot_supported);
     bpf_program__set_autoattach(skel->progs.snapshot_tasks, false);
@@ -1040,6 +1122,10 @@ int main(int argc, char **argv)
 
 	/* Best-effort: a missing bash must not disable the probes above. */
 	attach_bash_readline(skel);
+	/* Best-effort: send/sendmsg coverage needs kernel send metadata. */
+	attach_send_meta(skel);
+	/* Best-effort: write/writev-on-socket egress (Node/libuv, OpenSSL BIO). */
+	attach_socket_write(skel);
 
 	/* Set up ring buffer polling with pid_tracker as context */
 	rb = ring_buffer__new(bpf_map__fd(skel->maps.rb), handle_event, &pid_tracker, NULL);
@@ -1070,7 +1156,50 @@ int main(int argc, char **argv)
 		}
 	}
 
+	fprintf(stderr,
+		"{\"event\":\"PROCESS_SEND_META_STATS\",\"kprobe_calls\":%llu,"
+		"\"map_updates\":%llu,\"miss_diag\":%llu,\"ready\":%s",
+		(unsigned long long)skel->bss->send_meta_probe_calls,
+		(unsigned long long)skel->bss->send_meta_probe_updates,
+		(unsigned long long)skel->bss->send_meta_miss_diag,
+		skel->bss->send_meta_ready ? "true" : "false");
+	{
+		int miss_fd = bpf_map__fd(skel->maps.send_miss_by_op);
+
+		fprintf(stderr, ",\"missing_by_op\":[");
+		for (__u32 key = 0; miss_fd >= 0 && key < 5; key++) {
+			struct send_miss_sample sample = {};
+
+			if (bpf_map_lookup_elem(miss_fd, &key, &sample) != 0)
+				continue;
+			if (key)
+				fputc(',', stderr);
+			fprintf(stderr,
+				"{\"op\":%u,\"count\":%llu,\"pid\":%u,\"comm\":\"%s\"}",
+				sample.op, (unsigned long long)sample.count,
+				sample.pid, sample.comm);
+		}
+		fprintf(stderr, "]}\n");
+	}
+
 cleanup:
+    /* Stop staging new send/write events before tearing links down. During
+     * process_bpf__detach() the raw tracepoints are still live but the
+     * send-metadata kprobes are already gone, so teardown-time sends would be
+     * recorded as missing-metadata losses. */
+    if (skel) {
+        skel->bss->send_meta_ready = false;
+        skel->bss->socket_write_ready = false;
+    }
+    for (size_t i = 0; i < send_meta_link_count; i++) {
+        bpf_link__destroy(send_meta_links[i]);
+        send_meta_links[i] = NULL;
+    }
+    send_meta_link_count = 0;
+    if (socket_write_link) {
+        bpf_link__destroy(socket_write_link);
+        socket_write_link = NULL;
+    }
     if (rb) {
         process_bpf__detach(skel);
         ring_buffer__consume(rb);

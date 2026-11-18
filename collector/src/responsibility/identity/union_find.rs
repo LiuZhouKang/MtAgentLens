@@ -1109,7 +1109,7 @@ pub(crate) fn run_authoritative_resolution_with_policy(
         for pid in comp {
             for tls in snapshot.tls_sessions_for_process(*pid) {
                 if tls_seen.insert(tls.as_str().to_string()) {
-                    tls_sessions.push(tls);
+                    tls_sessions.push(tls.clone());
                 }
             }
             for msg in snapshot.messages_for_process(*pid) {

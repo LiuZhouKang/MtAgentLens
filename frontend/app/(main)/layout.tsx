@@ -48,6 +48,7 @@ function decisionLabel(d: ResponsibilityAlert['decision']) {
 
 const TABS = [
   { href: '/console', label: '态势' },
+  { href: '/sessions', label: '会话' },
   { href: '/overview', label: '仪表盘' },
   { href: '/investigations', label: '告警' },
   { href: '/traces', label: '追踪' },
@@ -63,7 +64,7 @@ function PageTab({ href, label, active }: { href: string; label: string; active:
         borderRadius: 5,
         fontSize: 11,
         fontWeight: active ? 500 : 400,
-        color: active ? '#fafafa' : 'rgba(255,255,255,0.45)',
+        color: active ? '#fafafa' : 'rgba(255,255,255,0.62)',
         background: active ? 'rgba(255,255,255,0.08)' : 'transparent',
         textDecoration: 'none',
         letterSpacing: '-0.01em',
@@ -331,7 +332,7 @@ function MainShell({ children }: { children: React.ReactNode }) {
             background: 'none',
             fontSize: 9,
             fontFamily: 'var(--ln-mono, monospace)',
-            color: 'rgba(255,255,255,0.25)',
+            color: 'rgba(255,255,255,0.58)',
             lineHeight: '16px',
             flexShrink: 0,
             cursor: 'pointer',

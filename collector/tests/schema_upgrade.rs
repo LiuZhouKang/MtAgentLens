@@ -183,6 +183,10 @@ fn adopting_a_v1_database_stamps_the_header_and_preserves_data() {
     let after = (table_row_counts(&conn), identity_multiset(&conn));
     let mut expected_counts = before.0;
     expected_counts.push(("analysis_checkpoints".into(), 0));
+    // v6/v7 add empty research-plane tables; adoption must not populate them.
+    expected_counts.push(("attribution_results".into(), 0));
+    expected_counts.push(("wam_assessments".into(), 0));
+    expected_counts.push(("cers_certificates".into(), 0));
     expected_counts.sort();
     assert_eq!(
         expected_counts, after.0,

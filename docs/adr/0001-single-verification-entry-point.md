@@ -46,8 +46,9 @@ unconditional from the start because they were green once fixed: rustfmt, and
 module reachability (orphan `.rs` files). A further rule applies to every gate: it
 must first assert that what it inspects **exists and is non-empty**, or it will
 pass while checking nothing — see
-`collector/tests/responsibility_naming_guards.rs`, which inspects a directory that
-no longer exists and has been passing for months.
+`collector/tests/responsibility_naming_guards.rs` (deleted in the 2026-11-17
+cleanup and kept here as the cautionary example), which inspected a directory
+that no longer existed and had been passing for months.
 
 ## Confirmation
 

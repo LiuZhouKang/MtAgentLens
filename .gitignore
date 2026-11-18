@@ -3,9 +3,12 @@
 frontend/out/*
 !frontend/out/.gitkeep
 collector/build/
-agentsight
+/agentsight/
 .next/
 test-results/
+playwright-report/
+.lighthouseci/
+coverage/
 
 # GitHub Actions（本平台为 GitLab，不使用 GitHub CI）
 .github/
@@ -119,6 +122,7 @@ env/config/vendors/*/observer.toml
 
 # Logs
 *.log
+*.err
 record.log
 record.log.*
 save.log
@@ -149,7 +153,8 @@ compare/scripts/perf/bench_targets/file_loop
 compare/scripts/perf/bench_targets/ssl_loop
 compare/models/
 
-# Archived tests
+# G0 collector replay local build target
+env/masleuth_g0/tools/g0_collector_replay/target/
 
 # Collector local models
 collector/models/

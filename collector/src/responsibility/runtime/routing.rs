@@ -14,7 +14,7 @@
 use crate::framework::Event;
 use crate::responsibility::evidence::action_classifier::ActionClassifier;
 use crate::responsibility::evidence::correlator::EvidenceCorrelator;
-use crate::responsibility::evidence::intent_extractor::IntentExtractor;
+use crate::responsibility::evidence::intent_extractor::{IntentExtractor, MAX_JSON_PARSE_BYTES};
 use crate::responsibility::identity::resolver::IdentityResolver;
 use crate::responsibility::runtime::buffer::GraphDeltaBuffer;
 use crate::responsibility::signals::SignalGraph;
@@ -320,8 +320,14 @@ pub fn dispatch_event(
                     // map, which never matches ProcessId(pid,real_start)
                     // from the EXEC event. This breaks process-tree queries
                     // and downstream identity resolution (union-find).
-                    let snapshot = signal_graph.snapshot();
-                    let resolved_pid = resolve_process_id(process_id, &snapshot);
+                    let resolved_pid = {
+                        // Resolve against a transient snapshot, then drop it
+                        // *before* mutating the graph. Holding an old snapshot
+                        // across observe_tls() forces Arc::make_mut to clone
+                        // the entire COW state on every TLS event.
+                        let snapshot = signal_graph.snapshot();
+                        resolve_process_id(process_id, &snapshot)
+                    };
                     let tls_id = captured_tls.unwrap_or_else(|| resolve_tls_session_id(event));
                     signal_graph.observe_tls(resolved_pid, tls_id, event.timestamp);
                 }
@@ -393,8 +399,12 @@ pub fn dispatch_event(
     {
         DIAG_EVIDENCE_ATTEMPTED.fetch_add(1, Ordering::Relaxed);
 
-        let snapshot = signal_graph.snapshot();
-        let process_id = resolve_process_id(extract_or_default_process_id(event), &snapshot);
+        let process_id = {
+            // Same COW rule as above: never hold a snapshot while mutating
+            // the signal graph below.
+            let snapshot = signal_graph.snapshot();
+            resolve_process_id(extract_or_default_process_id(event), &snapshot)
+        };
 
         let message_id = event
             .data
@@ -473,6 +483,7 @@ pub fn dispatch_event(
             // event may only carry a display-stream id. Preserve its direct
             // process association without inventing a TLS owner.
             let tls_session_id = explicit_tls_session_id(event).filter(|tls_sid| {
+                let snapshot = signal_graph.snapshot();
                 snapshot
                     .process_for_tls(tls_sid)
                     .is_some_and(|owner| owner == process_id)
@@ -497,13 +508,22 @@ pub fn dispatch_event(
             });
         }
 
-        for mut intent in intents.into_iter().chain(user_prompt_intents) {
+        let response_scope = if total_intents > 0 {
+            response_dedup_scope(event, body, authority_source)
+        } else {
+            None
+        };
+        // Take the correlator snapshot only after observe_native_tool_call /
+        // observe_message have mutated the graph. The loop below no longer
+        // mutates the graph, so this snapshot can safely live across it.
+        let snapshot = signal_graph.snapshot();
+        for (call_index, mut intent) in intents.into_iter().chain(user_prompt_intents).enumerate() {
             // The request body carries the full conversation history, so the
             // same tool call reappears in every later turn. Accept each
             // distinct intent once; otherwise evidence, claims and alerts are
             // all multiplied by the number of subsequent requests.
             intent.declared_conversation_id = declared_conversation_id.clone();
-            if !buffer.accept_intent_once(&intent) {
+            if !buffer.accept_response_intent_once(&intent, response_scope.as_deref(), call_index) {
                 DIAG_INTENTS_DEDUPED.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
@@ -599,6 +619,50 @@ pub fn dispatch_event(
     }
 
     result
+}
+
+/// Only observed response identifiers scope id-less response deduplication.
+/// Request-history observations must retain their cross-turn content key.
+fn response_dedup_scope(
+    event: &Event,
+    body: &str,
+    source: IntentAuthoritySource,
+) -> Option<String> {
+    if !matches!(
+        source,
+        IntentAuthoritySource::SseResponseToolUse | IntentAuthoritySource::HttpResponseToolUse
+    ) {
+        return None;
+    }
+    if let Some(id) = event
+        .data
+        .get("message_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+    {
+        return Some(id.to_owned());
+    }
+    // Gemini does not require a function-call id, but its responseId can
+    // distinguish two actual invocations of the same tool and arguments.
+    if body.len() > MAX_JSON_PARSE_BYTES {
+        return None;
+    }
+    let response: Value = serde_json::from_str(strip_http_headers(body)).ok()?;
+    response
+        .get("responseId")
+        .or_else(|| {
+            if ["output", "choices", "content"]
+                .iter()
+                .any(|key| response.get(*key).is_some_and(Value::is_array))
+            {
+                response.get("id")
+            } else {
+                None
+            }
+        })
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .map(str::to_owned)
 }
 
 // ─── Event Classification ─────────────────────────────────────────────
@@ -830,15 +894,10 @@ pub fn resolve_process_id(
     if pid.start_time_ns != 0 {
         return pid;
     }
-    // Find the real start_time_ns from the snapshot. Intent events from HTTP
-    // layer have start_time_ns=0. The snapshot's process HashMap is keyed by
-    // ProcessId(pid, real_start) — we need to find by PID alone.
-    for proc_id in snapshot.processes.keys() {
-        if proc_id.pid == pid.pid {
-            return *proc_id;
-        }
-    }
-    pid
+    // The snapshot is ordered by (pid, start_time_ns), so the newest
+    // incarnation of this pid is one range query — not a scan of every process
+    // in the graph (which made bare-pid events quadratic on long runs).
+    snapshot.latest_process_id(pid.pid).unwrap_or(pid)
 }
 
 /// The raw body of an event that might carry an LLM request.
@@ -1178,14 +1237,12 @@ fn extract_request_user_messages(
     let messages = root
         .get("messages")
         .and_then(|m| m.as_array())
-        .cloned()
-        .unwrap_or_else(|| root.as_array().cloned().unwrap_or_default());
-    if messages.is_empty() {
+        .or_else(|| root.as_array());
+    let Some(messages) = messages else {
         return Vec::new();
-    }
-    let messages_str = serde_json::to_string(&messages).unwrap_or_default();
-    IntentExtractor::extract_from_request(
-        &messages_str,
+    };
+    IntentExtractor::extract_from_request_messages(
+        messages,
         process_id,
         message_id.clone(),
         timestamp_ns,
@@ -1243,6 +1300,39 @@ fn map_openclaw_args(args: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bare_pid_resolves_to_newest_incarnation_and_full_ids_pass_through() {
+        let mut graph = SignalGraph::new();
+        for start in [7u64, 9] {
+            graph.observe_exec(
+                ProcessId::new(4242, start),
+                ProcessId::new(1, 0),
+                ProcessExecInfo {
+                    comm: "claude".into(),
+                    ..Default::default()
+                },
+                None,
+                start,
+            );
+        }
+        let snapshot = graph.snapshot();
+
+        assert_eq!(
+            resolve_process_id(ProcessId::new(4242, 0), &snapshot),
+            ProcessId::new(4242, 9)
+        );
+        // An event that already carries the incarnation is never rewritten.
+        assert_eq!(
+            resolve_process_id(ProcessId::new(4242, 7), &snapshot),
+            ProcessId::new(4242, 7)
+        );
+        // An unknown pid keeps the unresolved id instead of inventing one.
+        assert_eq!(
+            resolve_process_id(ProcessId::new(9999, 0), &snapshot),
+            ProcessId::new(9999, 0)
+        );
+    }
 
     #[test]
     fn kernel_snapshot_discovers_process_without_fabricating_execution_or_actions() {
@@ -2042,6 +2132,38 @@ mod tests {
     }
 
     #[test]
+    fn routing_drops_transient_snapshots_before_mutating_the_signal_graph() {
+        let (mut graph, _process, _other, source) = graph_with_two_sessions();
+        let before = graph.state_ptr();
+        let event = Event::new_with_timestamp(
+            20,
+            "sse_processor".into(),
+            42,
+            "claude".into(),
+            serde_json::json!({
+                "connection_id": source.as_str(),
+                "message_id": "msg-cow-regression",
+                "body": conversation_body(),
+            }),
+        );
+        let mut identity = IdentityResolver::new();
+        let mut correlator = EvidenceCorrelator::new();
+        let mut buffer = GraphDeltaBuffer::new();
+        let _ = dispatch_event(
+            &event,
+            &mut graph,
+            &mut identity,
+            &mut correlator,
+            &mut buffer,
+        );
+        assert_eq!(
+            graph.state_ptr(),
+            before,
+            "routing retained a snapshot across SignalGraph mutation; Arc::make_mut cloned the whole COW state (M2b regression)"
+        );
+    }
+
+    #[test]
     fn message_binds_to_the_explicit_source_connection_not_a_process_session() {
         let (mut graph, process, other, source) = graph_with_two_sessions();
         let event = Event::new_with_timestamp(
@@ -2565,5 +2687,118 @@ mod tests {
         assert!(snapshot.native_tool_call_observations().is_empty());
         assert!(snapshot.message_conversations().is_empty());
         assert_eq!(snapshot.conversation_ids().count(), 0);
+    }
+
+    #[test]
+    fn distinct_observed_gemini_responses_keep_identical_idless_calls() {
+        let mut graph = SignalGraph::new();
+        let mut identity = IdentityResolver::new();
+        let mut correlator = EvidenceCorrelator::new();
+        let mut buffer = GraphDeltaBuffer::new();
+        for response_id in ["response-1", "response-2", "response-2"] {
+            let body = serde_json::json!({
+                "responseId": response_id,
+                "candidates": [{"content": {"parts": [{"functionCall": {
+                    "name": "Bash", "args": {"command": "ls /tmp"}
+                }}]}}]
+            });
+            let event = Event::new_with_timestamp(
+                100,
+                "http_parser".into(),
+                42,
+                "agent".into(),
+                serde_json::json!({"message_type": "response", "body": body.to_string()}),
+            );
+            dispatch_event(
+                &event,
+                &mut graph,
+                &mut identity,
+                &mut correlator,
+                &mut buffer,
+            );
+        }
+        assert_eq!(
+            buffer.intents.len(),
+            2,
+            "a repeated response is deduped, a new response is retained"
+        );
+        assert!(
+            buffer
+                .intents
+                .iter()
+                .all(|intent| intent.native_tool_call.is_none())
+        );
+    }
+
+    #[test]
+    fn request_history_cannot_supply_a_response_dedup_scope() {
+        let event = Event::new_with_timestamp(
+            100,
+            "http_parser".into(),
+            42,
+            "agent".into(),
+            serde_json::json!({"message_id": "observed-id"}),
+        );
+        assert!(
+            response_dedup_scope(
+                &event,
+                r#"{"responseId":"body-id"}"#,
+                IntentAuthoritySource::RequestHistoryAssistantToolUse,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn non_streaming_responses_observe_response_id_without_inventing_a_call_id() {
+        let event = Event::new_with_timestamp(
+            100,
+            "http_parser".into(),
+            42,
+            "agent".into(),
+            serde_json::json!({}),
+        );
+        let body = r#"{"id":"resp-http-1","output":[{"type":"function_call","name":"Read","arguments":"{}"}]}"#;
+        assert_eq!(
+            response_dedup_scope(&event, body, IntentAuthoritySource::HttpResponseToolUse,)
+                .as_deref(),
+            Some("resp-http-1")
+        );
+    }
+
+    #[test]
+    fn identical_idless_calls_in_one_response_keep_their_occurrences() {
+        let call = serde_json::json!({"functionCall": {
+            "name": "Bash", "args": {"command": "ls /tmp"}
+        }});
+        let body = serde_json::json!({
+            "responseId": "response-with-two-calls",
+            "candidates": [{"content": {"parts": [call.clone(), call]}}]
+        });
+        let event = Event::new_with_timestamp(
+            100,
+            "http_parser".into(),
+            42,
+            "agent".into(),
+            serde_json::json!({"message_type": "response", "body": body.to_string()}),
+        );
+        let mut graph = SignalGraph::new();
+        let mut identity = IdentityResolver::new();
+        let mut correlator = EvidenceCorrelator::new();
+        let mut buffer = GraphDeltaBuffer::new();
+        for _ in 0..2 {
+            dispatch_event(
+                &event,
+                &mut graph,
+                &mut identity,
+                &mut correlator,
+                &mut buffer,
+            );
+        }
+        assert_eq!(
+            buffer.intents.len(),
+            2,
+            "retain two occurrences, suppress the repeated response"
+        );
     }
 }

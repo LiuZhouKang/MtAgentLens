@@ -5,6 +5,11 @@ edition = "2024"
 license = "Apache-2.0 OR MIT"
 rust-version = "1.85"
 
+[features]
+default = []
+# Optional low-fragmentation allocator for long runs; A/B via `--features mimalloc`.
+mimalloc = ["dep:mimalloc", "dep:libmimalloc-sys"]
+
 [dependencies]
 async-stream = "0.3"
 async-trait = "0.1"
@@ -18,7 +23,9 @@ tempfile = "3.10"
 filetime = "0.2"
 tokio = { version = "1.0", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
-uuid = { version = "1.0", features = ["v4"] }
+uuid = { version = "1.0", features = ["v4", "v7"] }
+mimalloc = { version = "0.1", optional = true }
+libmimalloc-sys = { version = "0.1", optional = true, features = ["extended"] }
 log = "0.4"
 env_logger = "0.10"
 chunked_transfer = "1.5"
@@ -29,6 +36,23 @@ regex-lite = "0.1"
 unicode-normalization = "0.1"
 anyhow = "1"
 toml = "0.8"
+
+# Terminal dashboard. Layout, styling and input are ratatui/crossterm's job;
+# `top` no longer hand-writes ANSI frames. The HTTP snapshot client stays on
+# std `TcpStream` (no async HTTP client is pulled in for one loopback endpoint).
+ratatui = "0.29"
+crossterm = "0.28"
+# Crisp 8x8 pixel wordmark for the launch splash (MIT OR Apache-2.0).
+tui-big-text = "0.7.1"
+
+# Passive HTTP/2 + gRPC shadow parsing over captured TLS plaintext (ADR-0024).
+# `h2` is the same frame/HPACK implementation hyper uses; the captured bytes are
+# fed through a private in-memory duplex so nothing is written to the real
+# connection. `httparse` replaces the hand-rolled HTTP/1.x line splitter.
+h2 = "0.4.20"
+httparse = "1.10.1"
+http = "1"
+bytes = "1"
 
 # Web server dependencies
 hyper = { version = "1.0", features = ["full"] }
@@ -89,3 +113,10 @@ result_large_err = "allow"
 should_implement_trait = "allow"
 too_many_arguments = "allow"
 type_complexity = "allow"
+
+# Test targets are compiled at opt-level 1: the database and runtime tests do
+# enough real work that debug builds spend most of a verification run in
+# unoptimized code. Incremental rebuild time is unchanged, while the suite runs
+# roughly 25% faster. Debug assertions and overflow checks stay enabled.
+[profile.test]
+opt-level = 1

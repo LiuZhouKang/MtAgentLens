@@ -8,6 +8,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::responsibility::cers::{
+    CersCertificate, Explanation as CersExplanation, RoleAssignment as CersRoleAssignment,
+};
 use crate::responsibility::claims::traceback::MAX_CHAIN_NODES;
 use crate::responsibility::identity::{IdentityCondition, IdentityView};
 use crate::responsibility::provenance::labels::ProvenanceTag;
@@ -16,6 +19,7 @@ use crate::responsibility::replay::checkpoint::{AnalysisCheckpoint, identity_vie
 use crate::responsibility::runtime::context_witness::{
     CapturedContextWitness, CapturedRequestContext, normalized_args_sha256,
 };
+use crate::responsibility::types::alert_types::CoverageCertificate;
 use crate::responsibility::types::{
     Action, ActionCandidateType, CorrelationEvidence, Intent, IntentAuthoritySource,
     NativeToolCallRef, NormalizedArg, ProcessId, ResponsibilityClaim,
@@ -49,6 +53,61 @@ pub struct AttributionResult {
     pub abstentions: Vec<AttributionAbstention>,
     pub limitations: Vec<String>,
     pub truncated: bool,
+    // ── CERS additive fields (schema v7) ──────────────────────────────────
+    // Empty/None for legacy producers and for claims CERS was not run on; a
+    // reader must not treat absence as "no ambiguity".
+    /// Per-role candidate sets and resolved values from CERS (8 frozen roles).
+    #[serde(default)]
+    pub roles: Vec<CersRoleAssignment>,
+    /// Competing plausible explanations considered by CERS.
+    #[serde(default)]
+    pub alternatives: Vec<CersExplanation>,
+    /// Witnesses that would discriminate the competing explanations.
+    #[serde(default)]
+    pub missing_evidence: Vec<String>,
+    /// Coverage certificate; `None` when CERS did not run.
+    #[serde(default)]
+    pub coverage: Option<CoverageCertificate>,
+    /// Full CERS certificate (roles/alternatives/abstention/budget).
+    #[serde(default)]
+    pub certificate: Option<CersCertificate>,
+}
+
+impl AttributionResult {
+    /// An empty result for `(run, claim)`. All research-plane fields start
+    /// empty: "CERS did not run" is not "no ambiguity".
+    pub fn empty(run_id: &str, claim_id: &str) -> Self {
+        Self {
+            schema: ATTRIBUTION_SCHEMA.to_string(),
+            run_id: run_id.to_string(),
+            claim_id: claim_id.to_string(),
+            traceback_ref: None,
+            executors: Vec::new(),
+            occurrences: Vec::new(),
+            edges: Vec::new(),
+            source_entry_candidates: Vec::new(),
+            unique_entry: None,
+            root_groups: Vec::new(),
+            ranked_agents: None,
+            abstentions: Vec::new(),
+            limitations: Vec::new(),
+            truncated: false,
+            roles: Vec::new(),
+            alternatives: Vec::new(),
+            missing_evidence: Vec::new(),
+            coverage: None,
+            certificate: None,
+        }
+    }
+
+    /// Attach a CERS certificate additively. Existing fields are untouched.
+    pub fn apply_cers(&mut self, certificate: &CersCertificate) {
+        self.roles = certificate.roles.clone();
+        self.alternatives = certificate.alternatives.clone();
+        self.missing_evidence = certificate.missing_evidence.clone();
+        self.coverage = Some(certificate.coverage.clone());
+        self.certificate = Some(certificate.clone());
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,41 +195,83 @@ impl AttributionBuilder {
         checkpoint: &AnalysisCheckpoint,
         claims: &[ResponsibilityClaim],
     ) -> AttributionResults {
+        // Identity view construction is expensive (units/partitions over the
+        // whole identity input). With no claims there is nothing to attribute;
+        // building it anyway raised finalize HWM by >100MB on runs that emitted
+        // no claims.
+        if claims.is_empty() {
+            return AttributionResults {
+                schema: ATTRIBUTION_SCHEMA.to_string(),
+                run_id: checkpoint.run_id.clone(),
+                claims: Vec::new(),
+            };
+        }
         let view = identity_view_for_checkpoint(checkpoint, IdentityCondition::Full).ok();
+        // Index once. `build_claim` used to scan all evidence/intents/actions
+        // for every claim, which is O(claims × evidence) and was the finalize
+        // peak on a 1M run.
+        let mut contexts_by_process: std::collections::HashMap<
+            crate::responsibility::types::ProcessId,
+            Vec<&crate::responsibility::runtime::context_witness::CapturedRequestContext>,
+        > = std::collections::HashMap::new();
+        for context in checkpoint
+            .captured_request_contexts
+            .as_deref()
+            .unwrap_or(&[])
+        {
+            contexts_by_process
+                .entry(context.process)
+                .or_default()
+                .push(context);
+        }
+        let index = AttributionIndex {
+            contexts_by_process,
+            evidence: checkpoint
+                .evidence
+                .iter()
+                .map(|evidence| (evidence.evidence_id.as_str(), evidence))
+                .collect(),
+            intents: checkpoint
+                .intents
+                .iter()
+                .map(|intent| (intent.intent_id.as_str(), intent))
+                .collect(),
+            actions: checkpoint
+                .actions
+                .iter()
+                .map(|action| (action.action_id.as_str(), action))
+                .collect(),
+        };
         AttributionResults {
             schema: ATTRIBUTION_SCHEMA.to_string(),
             run_id: checkpoint.run_id.clone(),
             claims: claims
                 .iter()
-                .map(|claim| build_claim(checkpoint, claim, view.as_ref()))
+                .map(|claim| build_claim(checkpoint, claim, view.as_ref(), &index))
                 .collect(),
         }
     }
 }
 
+struct AttributionIndex<'a> {
+    contexts_by_process: std::collections::HashMap<
+        crate::responsibility::types::ProcessId,
+        Vec<&'a crate::responsibility::runtime::context_witness::CapturedRequestContext>,
+    >,
+    evidence: std::collections::HashMap<&'a str, &'a CorrelationEvidence>,
+    intents: std::collections::HashMap<&'a str, &'a Intent>,
+    actions: std::collections::HashMap<&'a str, &'a Action>,
+}
+
 fn empty_result(checkpoint: &AnalysisCheckpoint) -> AttributionResult {
-    AttributionResult {
-        schema: ATTRIBUTION_SCHEMA.to_string(),
-        run_id: checkpoint.run_id.clone(),
-        claim_id: String::new(),
-        traceback_ref: None,
-        executors: Vec::new(),
-        occurrences: Vec::new(),
-        edges: Vec::new(),
-        source_entry_candidates: Vec::new(),
-        unique_entry: None,
-        root_groups: Vec::new(),
-        ranked_agents: None,
-        abstentions: Vec::new(),
-        limitations: Vec::new(),
-        truncated: false,
-    }
+    AttributionResult::empty(&checkpoint.run_id, "")
 }
 
 fn build_claim(
     checkpoint: &AnalysisCheckpoint,
     claim: &ResponsibilityClaim,
     view: Option<&IdentityView>,
+    index: &AttributionIndex<'_>,
 ) -> AttributionResult {
     let mut result = empty_result(checkpoint);
     result.claim_id = claim.claim_id.as_str().to_string();
@@ -201,15 +302,11 @@ fn build_claim(
     // ── Only evidence the claim actually cites, with both real endpoints ──
     let mut target_intents: Vec<Intent> = Vec::new();
     let mut dangling = false;
-    for evidence in &checkpoint.evidence {
-        if !claim.evidence_refs.contains(&evidence.evidence_id) {
+    for evidence_ref in &claim.evidence_refs {
+        let Some(evidence) = index.evidence.get(evidence_ref.as_str()).copied() else {
             continue;
-        }
-        let Some(intent) = checkpoint
-            .intents
-            .iter()
-            .find(|intent| intent.intent_id == evidence.intent_id)
-        else {
+        };
+        let Some(intent) = index.intents.get(evidence.intent_id.as_str()).copied() else {
             dangling = true;
             record_abstention(
                 &mut abstentions,
@@ -222,11 +319,7 @@ fn build_claim(
             );
             continue;
         };
-        let Some(action) = checkpoint
-            .actions
-            .iter()
-            .find(|action| action.action_id == evidence.action_id)
-        else {
+        let Some(action) = index.actions.get(evidence.action_id.as_str()).copied() else {
             dangling = true;
             record_abstention(
                 &mut abstentions,
@@ -295,10 +388,12 @@ fn build_claim(
             continue;
         }
         let mut matched_context = false;
-        for context in contexts.unwrap_or(&[]) {
-            if context.process != target.process_id {
-                continue;
-            }
+        for context in index
+            .contexts_by_process
+            .get(&target.process_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+        {
             if context.message_id != target.message_id && view.is_none() {
                 continue;
             }

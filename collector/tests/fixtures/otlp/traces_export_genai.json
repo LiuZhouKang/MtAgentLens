@@ -1,0 +1,616 @@
+{
+  "resourceSpans": [
+    {
+      "resource": {
+        "attributes": [
+          {
+            "key": "service.name",
+            "value": {
+              "stringValue": "mtagentlens"
+            }
+          },
+          {
+            "key": "service.version",
+            "value": {
+              "stringValue": "0.1.0"
+            }
+          },
+          {
+            "key": "telemetry.sdk.name",
+            "value": {
+              "stringValue": "mtagentlens"
+            }
+          },
+          {
+            "key": "telemetry.sdk.language",
+            "value": {
+              "stringValue": "rust"
+            }
+          },
+          {
+            "key": "telemetry.sdk.version",
+            "value": {
+              "stringValue": "0.1.0"
+            }
+          },
+          {
+            "key": "mtl.run.id",
+            "value": {
+              "stringValue": "run-1"
+            }
+          },
+          {
+            "key": "mtl.capability",
+            "value": {
+              "stringValue": "imported"
+            }
+          },
+          {
+            "key": "mtl.schema.version",
+            "value": {
+              "stringValue": "mtl-telemetry/1"
+            }
+          },
+          {
+            "key": "mtl.export.posture",
+            "value": {
+              "stringValue": "genai_scope"
+            }
+          },
+          {
+            "key": "mtl.source",
+            "value": {
+              "stringValue": "artifact"
+            }
+          },
+          {
+            "key": "mtl.synthetic_ids",
+            "value": {
+              "boolValue": true
+            }
+          },
+          {
+            "key": "mtl.trace.origin",
+            "value": {
+              "stringValue": "synthetic"
+            }
+          }
+        ]
+      },
+      "scopeSpans": [
+        {
+          "scope": {
+            "name": "io.mtagentlens.telemetry",
+            "version": "v1"
+          },
+          "spans": [
+            {
+              "attributes": [
+                {
+                  "key": "mtl.trace.origin",
+                  "value": {
+                    "stringValue": "synthetic"
+                  }
+                },
+                {
+                  "key": "mtl.span.kind",
+                  "value": {
+                    "stringValue": "session"
+                  }
+                },
+                {
+                  "key": "mtl.run.id",
+                  "value": {
+                    "stringValue": "run-1"
+                  }
+                },
+                {
+                  "key": "mtl.session.id",
+                  "value": {
+                    "stringValue": "s-100-1000"
+                  }
+                },
+                {
+                  "key": "mtl.profile",
+                  "value": {
+                    "stringValue": "S1"
+                  }
+                },
+                {
+                  "key": "mtl.synthetic_ids",
+                  "value": {
+                    "boolValue": true
+                  }
+                },
+                {
+                  "key": "mtl.session.derivation",
+                  "value": {
+                    "stringValue": "agent_root"
+                  }
+                },
+                {
+                  "key": "mtl.provider.basis",
+                  "value": {
+                    "stringValue": "none"
+                  }
+                },
+                {
+                  "key": "mtl.observation_id",
+                  "value": {
+                    "stringValue": "obs-1-0"
+                  }
+                }
+              ],
+              "endTimeUnixNano": "2000",
+              "events": [],
+              "kind": 1,
+              "name": "mtl.session",
+              "spanId": "9999999999999999",
+              "startTimeUnixNano": "1000",
+              "status": {
+                "code": 1
+              },
+              "traceId": "0123456789abcdef0123456789abcdef"
+            },
+            {
+              "attributes": [
+                {
+                  "key": "mtl.trace.origin",
+                  "value": {
+                    "stringValue": "synthetic"
+                  }
+                },
+                {
+                  "key": "mtl.span.kind",
+                  "value": {
+                    "stringValue": "process"
+                  }
+                },
+                {
+                  "key": "mtl.run.id",
+                  "value": {
+                    "stringValue": "run-1"
+                  }
+                },
+                {
+                  "key": "mtl.session.id",
+                  "value": {
+                    "stringValue": "s-100-1000"
+                  }
+                },
+                {
+                  "key": "mtl.profile",
+                  "value": {
+                    "stringValue": "S1"
+                  }
+                },
+                {
+                  "key": "mtl.synthetic_ids",
+                  "value": {
+                    "boolValue": true
+                  }
+                },
+                {
+                  "key": "process.pid",
+                  "value": {
+                    "intValue": "4001"
+                  }
+                },
+                {
+                  "key": "process.executable.name",
+                  "value": {
+                    "stringValue": "claude"
+                  }
+                },
+                {
+                  "key": "mtl.link.basis",
+                  "value": {
+                    "stringValue": "pid_ancestry"
+                  }
+                },
+                {
+                  "key": "mtl.provider.basis",
+                  "value": {
+                    "stringValue": "none"
+                  }
+                },
+                {
+                  "key": "mtl.observation_id",
+                  "value": {
+                    "stringValue": "obs-1-0"
+                  }
+                }
+              ],
+              "events": [],
+              "kind": 3,
+              "name": "mtl.process",
+              "parentSpanId": "9999999999999999",
+              "spanId": "2222222222222222",
+              "startTimeUnixNano": "1000",
+              "status": {
+                "code": 0
+              },
+              "traceId": "0123456789abcdef0123456789abcdef"
+            },
+            {
+              "attributes": [
+                {
+                  "key": "mtl.trace.origin",
+                  "value": {
+                    "stringValue": "synthetic"
+                  }
+                },
+                {
+                  "key": "mtl.span.kind",
+                  "value": {
+                    "stringValue": "tool_proposed"
+                  }
+                },
+                {
+                  "key": "mtl.run.id",
+                  "value": {
+                    "stringValue": "run-1"
+                  }
+                },
+                {
+                  "key": "mtl.session.id",
+                  "value": {
+                    "stringValue": "s-100-1000"
+                  }
+                },
+                {
+                  "key": "mtl.profile",
+                  "value": {
+                    "stringValue": "S1"
+                  }
+                },
+                {
+                  "key": "mtl.synthetic_ids",
+                  "value": {
+                    "boolValue": true
+                  }
+                },
+                {
+                  "key": "mtl.link.basis",
+                  "value": {
+                    "stringValue": "request_paired"
+                  }
+                },
+                {
+                  "key": "mtl.tool.call.id",
+                  "value": {
+                    "stringValue": "toolu_fixture"
+                  }
+                },
+                {
+                  "key": "mtl.tool.name",
+                  "value": {
+                    "stringValue": "Bash"
+                  }
+                },
+                {
+                  "key": "mtl.provider.basis",
+                  "value": {
+                    "stringValue": "none"
+                  }
+                },
+                {
+                  "key": "mtl.observation_id",
+                  "value": {
+                    "stringValue": "obs-1-0"
+                  }
+                }
+              ],
+              "events": [],
+              "kind": 3,
+              "name": "mtl.tool_proposed",
+              "parentSpanId": "3333333333333333",
+              "spanId": "4444444444444444",
+              "startTimeUnixNano": "1000",
+              "status": {
+                "code": 0
+              },
+              "traceId": "0123456789abcdef0123456789abcdef"
+            }
+          ]
+        },
+        {
+          "scope": {
+            "name": "io.mtagentlens.imported",
+            "version": "v1"
+          },
+          "spans": [
+            {
+              "attributes": [
+                {
+                  "key": "mtl.trace.origin",
+                  "value": {
+                    "stringValue": "synthetic"
+                  }
+                },
+                {
+                  "key": "mtl.provider.basis",
+                  "value": {
+                    "stringValue": "import"
+                  }
+                },
+                {
+                  "key": "mtl.span.kind",
+                  "value": {
+                    "stringValue": "request"
+                  }
+                },
+                {
+                  "key": "gen_ai.operation.name",
+                  "value": {
+                    "stringValue": "chat"
+                  }
+                },
+                {
+                  "key": "gen_ai.provider.name",
+                  "value": {
+                    "stringValue": "anthropic"
+                  }
+                },
+                {
+                  "key": "mtl.run.id",
+                  "value": {
+                    "stringValue": "run-1"
+                  }
+                },
+                {
+                  "key": "mtl.session.id",
+                  "value": {
+                    "stringValue": "s-100-1000"
+                  }
+                },
+                {
+                  "key": "mtl.profile",
+                  "value": {
+                    "stringValue": "S1"
+                  }
+                },
+                {
+                  "key": "mtl.synthetic_ids",
+                  "value": {
+                    "boolValue": true
+                  }
+                },
+                {
+                  "key": "mtl.protocol.family",
+                  "value": {
+                    "stringValue": "anthropic"
+                  }
+                },
+                {
+                  "key": "gen_ai.request.model",
+                  "value": {
+                    "stringValue": "claude-opus-5-5"
+                  }
+                },
+                {
+                  "key": "gen_ai.response.model",
+                  "value": {
+                    "stringValue": "claude-opus-5-5"
+                  }
+                },
+                {
+                  "key": "gen_ai.response.id",
+                  "value": {
+                    "stringValue": "msg-1"
+                  }
+                },
+                {
+                  "key": "gen_ai.response.finish_reasons",
+                  "value": {
+                    "arrayValue": {
+                      "values": [
+                        {
+                          "stringValue": "end_turn"
+                        }
+                      ]
+                    }
+                  }
+                },
+                {
+                  "key": "mtl.usage.provider.input_tokens",
+                  "value": {
+                    "intValue": "1200"
+                  }
+                },
+                {
+                  "key": "mtl.usage.provider.output_tokens",
+                  "value": {
+                    "intValue": "340"
+                  }
+                },
+                {
+                  "key": "mtl.usage.canonical.input_tokens",
+                  "value": {
+                    "intValue": "1400"
+                  }
+                },
+                {
+                  "key": "mtl.usage.canonical.output_tokens",
+                  "value": {
+                    "intValue": "340"
+                  }
+                },
+                {
+                  "key": "mtl.usage.cache_read.input_tokens",
+                  "value": {
+                    "intValue": "200"
+                  }
+                },
+                {
+                  "key": "mtl.link.basis",
+                  "value": {
+                    "stringValue": "pid_process"
+                  }
+                },
+                {
+                  "key": "mtl.pairing",
+                  "value": {
+                    "stringValue": "paired"
+                  }
+                },
+                {
+                  "key": "gen_ai.usage.input_tokens",
+                  "value": {
+                    "intValue": "1400"
+                  }
+                },
+                {
+                  "key": "gen_ai.usage.output_tokens",
+                  "value": {
+                    "intValue": "340"
+                  }
+                },
+                {
+                  "key": "gen_ai.usage.cache_read.input_tokens",
+                  "value": {
+                    "intValue": "200"
+                  }
+                },
+                {
+                  "key": "mtl.observation_id",
+                  "value": {
+                    "stringValue": "obs-3-0"
+                  }
+                }
+              ],
+              "endTimeUnixNano": "2000",
+              "events": [],
+              "kind": 3,
+              "name": "chat claude-opus-5-5",
+              "parentSpanId": "2222222222222222",
+              "spanId": "3333333333333333",
+              "startTimeUnixNano": "1000",
+              "status": {
+                "code": 1
+              },
+              "traceId": "0123456789abcdef0123456789abcdef"
+            },
+            {
+              "attributes": [
+                {
+                  "key": "mtl.trace.origin",
+                  "value": {
+                    "stringValue": "synthetic"
+                  }
+                },
+                {
+                  "key": "mtl.provider.basis",
+                  "value": {
+                    "stringValue": "import"
+                  }
+                },
+                {
+                  "key": "mtl.span.kind",
+                  "value": {
+                    "stringValue": "tool_dispatched"
+                  }
+                },
+                {
+                  "key": "gen_ai.operation.name",
+                  "value": {
+                    "stringValue": "execute_tool"
+                  }
+                },
+                {
+                  "key": "gen_ai.provider.name",
+                  "value": {
+                    "stringValue": "anthropic"
+                  }
+                },
+                {
+                  "key": "mtl.run.id",
+                  "value": {
+                    "stringValue": "run-1"
+                  }
+                },
+                {
+                  "key": "mtl.session.id",
+                  "value": {
+                    "stringValue": "s-100-1000"
+                  }
+                },
+                {
+                  "key": "mtl.profile",
+                  "value": {
+                    "stringValue": "S1"
+                  }
+                },
+                {
+                  "key": "mtl.synthetic_ids",
+                  "value": {
+                    "boolValue": true
+                  }
+                },
+                {
+                  "key": "mtl.protocol.family",
+                  "value": {
+                    "stringValue": "mcp"
+                  }
+                },
+                {
+                  "key": "gen_ai.tool.name",
+                  "value": {
+                    "stringValue": "Bash"
+                  }
+                },
+                {
+                  "key": "mcp.method.name",
+                  "value": {
+                    "stringValue": "tools/call"
+                  }
+                },
+                {
+                  "key": "jsonrpc.request.id",
+                  "value": {
+                    "stringValue": "7"
+                  }
+                },
+                {
+                  "key": "rpc.jsonrpc.request_id",
+                  "value": {
+                    "stringValue": "7"
+                  }
+                },
+                {
+                  "key": "mtl.link.basis",
+                  "value": {
+                    "stringValue": "args_digest"
+                  }
+                },
+                {
+                  "key": "mtl.link.tool_pairing",
+                  "value": {
+                    "stringValue": "args_digest"
+                  }
+                },
+                {
+                  "key": "mtl.observation_id",
+                  "value": {
+                    "stringValue": "obs-1-0"
+                  }
+                }
+              ],
+              "endTimeUnixNano": "2000",
+              "events": [],
+              "kind": 1,
+              "name": "execute_tool Bash",
+              "parentSpanId": "4444444444444444",
+              "spanId": "1111111111111111",
+              "startTimeUnixNano": "1000",
+              "status": {
+                "code": 1
+              },
+              "traceId": "0123456789abcdef0123456789abcdef"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

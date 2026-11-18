@@ -125,10 +125,12 @@ use crate::responsibility::classification::pattern_matcher::{
 };
 use crate::responsibility::classification::types::Route as ClassRoute;
 use crate::responsibility::evidence::correlator::EvidenceCorrelator;
+use crate::responsibility::graph::config::GraphConfig;
 use crate::responsibility::graph::graph_builder::GraphBuilder;
 use crate::responsibility::identity::resolver::{IdentityProvider, IdentityResolver};
 use crate::responsibility::identity::union_find::AuthoritativeIdentityProvider;
 use crate::responsibility::judgment::delegation::DelegationTracker;
+use crate::responsibility::kernel::{KernelClose, KernelSnapshot};
 use crate::responsibility::observer::ObserverProvider;
 use crate::responsibility::observer::cache::ObserverCache;
 use crate::responsibility::observer::types::{CacheKey, ObservedTaskContext};
@@ -138,6 +140,9 @@ use crate::responsibility::persistence::{
 };
 use crate::responsibility::replay::checkpoint::{
     FROZEN_GRAPH_INPUTS_VERSION, FrozenGraphInputs, FrozenIntentProvenance, FrozenTaskEnvelope,
+};
+use crate::responsibility::runtime::actor::{
+    ActorConfig, ActorMetrics, AttributionActor, PushOutcome,
 };
 use crate::responsibility::runtime::buffer::GraphDeltaBuffer;
 use crate::responsibility::runtime::context_witness::CapturedRequestContext;
@@ -149,22 +154,46 @@ use crate::responsibility::runtime::routing::{
 };
 use crate::responsibility::scoring::progressive::DimIndex;
 use crate::responsibility::signals::SignalGraph;
+use crate::responsibility::types::RecentSet;
 use crate::responsibility::types::alert_types::{
     BehaviorTimeline, BehaviorTimelineEntry, ResponsibilityAlert,
 };
+use crate::responsibility::types::evidence_types::{Action, CorrelationEvidence, Intent};
 use crate::responsibility::types::graph_types::{
     GraphSnapshot, ResponsibilityEdgeType as NewEdgeType, ResponsibilityNodeType as NewNodeType,
 };
 use crate::responsibility::types::ids::{
     ActionId, AgentId, AlertId, ClaimId, EdgeId, IntentId, ProcessId,
 };
+use crate::responsibility::wam::collector_adapter::{
+    CapturedSpan, McpProtocolFrame, captured_span, facts_from_action, facts_from_intent,
+    ingress_fact, invocation_claim_key, mcp_protocol_frames, protocol_content_span,
+    span_matches_arguments, span_matches_intent,
+};
+use crate::responsibility::wam::{Assessment, CaptureProfile, FactKind, WamFact};
 use futures::StreamExt;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Global shutdown signal. Set by the SIGINT handler in main.rs.
 /// The runtime polls this in its event loop to trigger Phase 2 finalization.
 pub static RUNTIME_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+/// ADR-0027 M2b global slow-path counter: full trigger recomputes executed.
+/// Exposed for diagnostics/tests; per-runtime counts live in `m0_metrics`.
+pub static TRIGGER_SLOW_PATH_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// ADR-0027 M2b global skip counter: triggers skipped because the changed set
+/// and the delta buffer were both empty.
+pub static TRIGGER_SKIPPED_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+pub fn trigger_slow_path_total() -> u64 {
+    TRIGGER_SLOW_PATH_TOTAL.load(Ordering::Relaxed)
+}
+
+pub fn trigger_skipped_total() -> u64 {
+    TRIGGER_SKIPPED_TOTAL.load(Ordering::Relaxed)
+}
 
 // ─── Runtime Configuration ────────────────────────────────────────────
 
@@ -192,6 +221,9 @@ pub struct RuntimeConfig {
     pub scenario_id: Option<String>,
     /// Scenario execution mode recorded in `runs.mode`.
     pub run_mode: Option<String>,
+    /// Optional S2 authority snapshot supplied by an authenticated runtime.
+    /// Presence sets `capture.authenticated_runtime = true`.
+    pub authority: Option<crate::responsibility::wam::AuthoritySnapshot>,
 }
 
 impl Default for RuntimeConfig {
@@ -206,6 +238,7 @@ impl Default for RuntimeConfig {
             disable_delegation: false,
             scenario_id: None,
             run_mode: None,
+            authority: None,
         }
     }
 }
@@ -227,6 +260,16 @@ impl Default for RuntimeConfig {
 ///
 /// Per spec §2.1 hard rule: the runtime only wires — it contains no
 /// business logic. All analysis is delegated to the submodules.
+/// Recent fact ids for duplicate suppression. Duplicates from the same route
+/// slice arrive close together; older ids are bounded out so a 24h run does not
+/// retain every fact id. Four times the default actor capacity.
+const WAM_INGESTED_FACTS_CAPACITY: usize = 65_536;
+
+/// Recent `(claim_key, revision)` rows already written. Persistence uses
+/// `INSERT OR IGNORE`, so forgetting an old key only costs a redundant write;
+/// retaining every revision for a whole run does not.
+const WAM_PERSISTED_ASSESSMENTS_CAPACITY: usize = 262_144;
+
 pub struct ResponsibilityRuntime {
     /// Live signal graph (process tree, TLS bindings, message bindings).
     signal_graph: SignalGraph,
@@ -235,7 +278,10 @@ pub struct ResponsibilityRuntime {
     /// Streaming evidence correlator (intent-action matching).
     evidence_correlator: EvidenceCorrelator,
     /// Correlation rows retained for outcome joins after each streaming drain.
+    /// Bounded: the vector used to accumulate forever across triggers, which
+    /// dominated RSS on a 1M mixed run. Oldest rows are dropped and counted.
     review_evidence: Vec<crate::responsibility::types::CorrelationEvidence>,
+    review_evidence_dropped: u64,
     /// Incremental graph builder (handles correlations one at a time).
     graph_builder: GraphBuilder,
     /// Process-spawn delegation tracker (agent A spawns a process that
@@ -250,8 +296,16 @@ pub struct ResponsibilityRuntime {
     observer_cache: ObserverCache,
     /// OS-observable content provenance for this run.
     provenance: ProvenanceTracker,
-    /// Request-local captured source witnesses for this run.
-    captured_request_contexts: Vec<CapturedRequestContext>,
+    /// Request-local captured source witnesses for this run, bounded to a
+    /// recent window. A 1M-event mixed run retained every request context and
+    /// that vector dominated RSS; dropping the oldest is an explicit scope
+    /// reduction, recorded and exposed instead of silently unbounded growth.
+    captured_request_contexts: std::collections::VecDeque<CapturedRequestContext>,
+    captured_request_contexts_dropped: u64,
+    /// Runtime state captured just before finalize starts consuming buffers.
+    /// Exposed in m0 metrics so base-memory growth can be attributed without
+    /// guessing after the buffers have been taken/cleared.
+    finalize_start_state: Option<serde_json::Value>,
     /// Latest behavioral-baseline deviation (D6) seen in phase 1.
     last_baseline_deviation: Option<f32>,
     /// Strongest CUSUM alarm state observed across phase-1 cycles.
@@ -285,6 +339,8 @@ pub struct ResponsibilityRuntime {
     alert_tx: broadcast::Sender<ResponsibilityAlert>,
     /// Running count of events processed.
     event_count: usize,
+    /// Events handed to `route_event` (M0 throughput witness).
+    routed_events: u64,
     /// Observed events per runner source (`process`, `ssl`, `system`, `stdio`).
     ///
     /// Capture quality checks loss *and* coverage: a process helper that
@@ -294,6 +350,10 @@ pub struct ResponsibilityRuntime {
     progressive_scorer: crate::responsibility::scoring::progressive::ProgressiveScorer,
     /// v9 Behavioral baseline tracker — per-agent syscall/file/network profiling.
     baseline_tracker: crate::responsibility::scoring::baseline::BaselineTracker,
+    /// Index into `graph_buffer.actions` up to which baseline samples were
+    /// already observed. Without this cursor every trigger re-walked the whole
+    /// run's action list once per agent, making long runs O(n²).
+    baseline_action_cursor: usize,
     /// v9 Calibration monitor — tracks ECE and triggers re-calibration.
     /// Running count of Observer LLM calls (capped by config).
     observer_calls: usize,
@@ -367,66 +427,415 @@ pub struct ResponsibilityRuntime {
     partial_tls_events: u64,
     /// Pipeline latency samples (microseconds); bounded per stage.
     latency: LatencySamples,
+    /// Delta-buffer occupancy sampled at trigger entry (bounded).
+    buffer_samples: BufferSizeSamples,
+    /// Coalescing trigger policy for the live event loop (M0).
+    trigger_policy: TriggerPolicy,
+    /// Wall-clock time of the most recent full trigger.
+    last_trigger_at: Option<Instant>,
+    /// Events since the most recent full trigger.
+    events_since_trigger: usize,
+    /// Every-N-events trigger requests raised (whether fired or coalesced).
+    trigger_requests: u64,
+    /// Trigger requests folded into a later trigger by the rate limit.
+    triggers_coalesced: u64,
+    /// Changed set consumed by the trigger scheduler (M2b).
+    trigger_changes: TriggerChanges,
+    /// Full/skip/budget trigger path counters (M2b).
+    trigger_paths: TriggerPaths,
+    /// Optional wall-clock budget for one full trigger; overruns are counted,
+    /// never silently dropped (the full computation still completes).
+    trigger_budget: Option<std::time::Duration>,
     /// When the most recent event reached the runtime (alert latency anchor).
     last_event_at: Option<Instant>,
+    /// Research-plane WAM state for the current run. Live runs have no
+    /// certified `AuthoritySnapshot`, so this engine can only ever produce
+    /// review-only assessments; the missing witness is recorded as a coverage
+    /// gap instead of being fabricated.
+    /// M2a: sole owner of the WAM/CERS kernel. Facts are enqueued with
+    /// `try_send` (never blocking); trigger publishes a snapshot, finalize
+    /// closes the actor and persists the frozen close.
+    attribution_actor: Option<AttributionActor>,
+    /// Capture profile frozen when the actor was spawned (the kernel needs it
+    /// before it can classify; later sources are an explicit coverage gap).
+    actor_capture: Option<CaptureProfile>,
+    /// Actor lifecycle/diagnostics counters.
+    actor_spawns: u64,
+    actor_flush_timeouts: u64,
+    actor_last_metrics: Option<ActorMetrics>,
+    /// Monotonic live evidence order. The adapter's fact builders use mixed
+    /// scales (content spans use raw ns; protocol frames use a doubled band),
+    /// which the kernel's global watermark would reject as `BeforeWatermark`.
+    /// The runtime therefore normalizes `order` to the arrival sequence: that
+    /// is the deterministic live order (same relative order the old engine
+    /// ingested), while `observed_at_ns` keeps the real time.
+    wam_order_counter: u64,
+    /// Facts successfully handed to the actor (queued-like outcomes).
+    wam_facts_sent: u64,
+    /// Facts dropped because the actor inbox was full/closed (explicit coverage
+    /// loss; never silent).
+    wam_facts_dropped: u64,
+    /// Recent fact ids already ingested; the runtime may see the same
+    /// intent/action slice twice and must not inflate evidence. Bounded; older
+    /// duplicates are outside the live window.
+    wam_ingested_facts: RecentSet<String>,
+    /// Bounded captured content spans used for S0 co-occurrence witnesses.
+    wam_content_spans: Vec<CapturedSpan>,
+    /// Per-intent claim anchor and its proposal fact id.
+    wam_intent_claims: HashMap<IntentId, String>,
+    wam_intent_proposals: HashMap<IntentId, String>,
+    /// Actions waiting for a correlation witness before they can link to a
+    /// proposal. Bounded; overflow actions are ingested unlinked (never staged).
+    wam_pending_actions: HashMap<ActionId, Action>,
+    /// Persistence dedupe keys, so a trigger flush cannot rewrite rows. Bounded:
+    /// the table is `INSERT OR IGNORE`, so an old key only costs a redundant
+    /// write, while an unbounded set grows with every trigger for the whole run.
+    wam_persisted_assessments: RecentSet<(String, u64)>,
+    wam_persisted_certificates: HashSet<(String, String)>,
+    wam_persisted_attribution: HashSet<String>,
+    /// `(pid, MCP request id) → proposal fact id` for stdio protocol frames.
+    wam_mcp_pending: HashMap<(u32, String), String>,
+    /// Protocol-seam counters, persisted with the WAM aggregate for audit.
+    wam_protocol_requests: u64,
+    wam_protocol_dispatches: u64,
+    wam_protocol_error_responses: u64,
+    wam_protocol_unmatched_responses: u64,
+    wam_flush_count: u64,
 }
 
 /// Bounded latency samples for the online path.
 #[derive(Default)]
 struct LatencySamples {
-    route_us: Vec<u64>,
-    graph_update_us: Vec<u64>,
-    graph_update_count: u64,
-    graph_update_total_ns: u64,
-    trigger_us: Vec<u64>,
-    alert_us: Vec<u64>,
+    route: LatencySeries,
+    graph_update: LatencySeries,
+    trigger: LatencySeries,
+    alert: LatencySeries,
+    /// Phase-2 / closure duration (one sample per run in the live path).
+    finalize: LatencySeries,
+    /// `SignalGraph::snapshot()` calls on the route path. O(1) Arc clone while
+    /// the COW rule holds; sampled so a regression back to a deep clone shows
+    /// up as a non-zero p50 instead of hiding in route latency.
+    snapshot: LatencySeries,
 }
 
 const LATENCY_CAP: usize = 20_000;
 
-impl LatencySamples {
-    fn record(samples: &mut Vec<u64>, elapsed: std::time::Duration) {
-        if samples.len() < LATENCY_CAP {
-            samples.push(elapsed.as_micros() as u64);
+/// One bounded, uniformly sampled series of microsecond observations.
+///
+/// Percentiles must describe the whole run, not its first `LATENCY_CAP`
+/// observations: an event's cost grows with the signal graph and buffers, so the
+/// head systematically under-reports the tail. At 400k mixed events, keeping
+/// only the first 20k reported p95=17–20µs / p99=20–22µs / max≈0.5ms, while a
+/// uniform reservoir over the same run reported p95=23–24µs / p99=27–29µs /
+/// max=2.3ms at identical throughput. Reservoir sampling (Algorithm R) keeps
+/// every observation equally likely to be in the sample at O(1) per record with
+/// fixed memory, so p50/p95/p99 and `mean_us` describe the same population.
+#[derive(Default)]
+struct LatencySeries {
+    samples: Vec<u64>,
+    seen: u64,
+    total_ns: u64,
+}
+
+/// xorshift64* step used only to choose reservoir slots. Latency sampling needs
+/// no cryptographic quality and this keeps the hot path allocation-free.
+fn next_random_u64() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static STATE: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
+    let mut state = STATE.load(Ordering::Relaxed);
+    loop {
+        let mut next = state;
+        next ^= next >> 12;
+        next ^= next << 25;
+        next ^= next >> 27;
+        let next = next.wrapping_mul(0x2545_f491_4f6c_dd1d);
+        match STATE.compare_exchange_weak(state, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(current) => state = current,
         }
     }
+}
 
-    fn record_graph_update(&mut self, elapsed: std::time::Duration) {
-        self.graph_update_count = self.graph_update_count.saturating_add(1);
-        self.graph_update_total_ns = self
-            .graph_update_total_ns
+impl LatencySeries {
+    fn record(&mut self, elapsed: std::time::Duration) {
+        let micros = elapsed.as_micros().min(u64::MAX as u128) as u64;
+        self.seen = self.seen.saturating_add(1);
+        self.total_ns = self
+            .total_ns
             .saturating_add(elapsed.as_nanos().min(u64::MAX as u128) as u64);
-        Self::record(&mut self.graph_update_us, elapsed);
+        if self.samples.len() < LATENCY_CAP {
+            self.samples.push(micros);
+            return;
+        }
+        let slot = next_random_u64() % self.seen;
+        if (slot as usize) < LATENCY_CAP {
+            self.samples[slot as usize] = micros;
+        }
     }
 
     fn summary(&self) -> serde_json::Value {
-        fn stats(samples: &[u64]) -> serde_json::Value {
-            if samples.is_empty() {
-                return serde_json::json!({ "count": 0, "p50_us": null, "p95_us": null, "p99_us": null, "max_us": null });
-            }
-            let mut sorted = samples.to_vec();
-            sorted.sort_unstable();
-            let pick = |p: f64| -> u64 {
-                let idx = ((p / 100.0) * sorted.len() as f64).ceil() as usize;
-                sorted[idx.saturating_sub(1).min(sorted.len() - 1)]
-            };
-            serde_json::json!({
-                "count": sorted.len(),
-                "p50_us": pick(50.0),
-                "p95_us": pick(95.0),
-                "p99_us": pick(99.0),
-                "max_us": sorted[sorted.len() - 1],
-            })
-        }
-        let mut graph_update = stats(&self.graph_update_us);
-        graph_update["total_count"] = self.graph_update_count.into();
-        graph_update["total_ns"] = self.graph_update_total_ns.into();
+        let mut stats = sample_stats(&self.samples);
+        stats["total_count"] = self.seen.into();
+        stats["total_ns"] = self.total_ns.into();
+        stats["mean_us"] = self
+            .total_ns
+            .checked_div(self.seen)
+            .map(|ns| ns / 1_000)
+            .into();
+        stats
+    }
+}
+
+fn sample_stats(samples: &[u64]) -> serde_json::Value {
+    if samples.is_empty() {
+        return serde_json::json!({ "count": 0, "p50_us": null, "p95_us": null, "p99_us": null, "max_us": null });
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    let pick = |p: f64| -> u64 {
+        let idx = ((p / 100.0) * sorted.len() as f64).ceil() as usize;
+        sorted[idx.saturating_sub(1).min(sorted.len() - 1)]
+    };
+    serde_json::json!({
+        "count": sorted.len(),
+        "p50_us": pick(50.0),
+        "p95_us": pick(95.0),
+        "p99_us": pick(99.0),
+        "max_us": sorted[sorted.len() - 1],
+    })
+}
+
+impl LatencySamples {
+    fn record_route(&mut self, elapsed: std::time::Duration) {
+        self.route.record(elapsed);
+    }
+
+    fn record_snapshot(&mut self, elapsed: std::time::Duration) {
+        self.snapshot.record(elapsed);
+    }
+
+    fn record_graph_update(&mut self, elapsed: std::time::Duration) {
+        self.graph_update.record(elapsed);
+    }
+
+    fn summary(&self) -> serde_json::Value {
         serde_json::json!({
-            "route_event": stats(&self.route_us),
-            "graph_update": graph_update,
-            "trigger": stats(&self.trigger_us),
-            "event_to_alert": stats(&self.alert_us),
+            "route_event": self.route.summary(),
+            "graph_update": self.graph_update.summary(),
+            "trigger": self.trigger.summary(),
+            "event_to_alert": self.alert.summary(),
+            "finalize": self.finalize.summary(),
+            "snapshot": self.snapshot.summary(),
         })
+    }
+}
+
+/// Live-loop trigger rate policy (ADR-0027 M0).
+///
+/// The previous loop force-triggered every `trigger_every_n` events regardless
+/// of `debounce_ms`, so a high event rate ran an O(graph/claims) trigger
+/// thousands of times (O(n²) wall time). The policy keeps the event-count
+/// signal as a *request* but coalesces it: a full trigger runs at most once per
+/// `min_interval`. The final flush is never rate-limited (`finalize_session`
+/// triggers directly when dirty).
+#[derive(Debug, Clone, Copy)]
+struct TriggerPolicy {
+    /// Minimum wall-clock gap between full triggers. Zero disables the limit
+    /// (explicit opt-out for deterministic benchmarks/tests).
+    min_interval: std::time::Duration,
+    /// Whether the every-N-events counter may request a trigger at all.
+    count_enabled: bool,
+    /// Events-since-last-trigger threshold that raises a request.
+    count_threshold: usize,
+}
+
+impl TriggerPolicy {
+    fn from_config(config: &RuntimeConfig) -> Self {
+        let min_interval_ms = std::env::var("MTL_RUNTIME_TRIGGER_MIN_INTERVAL_MS")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(config.debounce_ms);
+        let count_enabled = std::env::var("MTL_RUNTIME_TRIGGER_COUNT_ENABLED")
+            .ok()
+            .map(|value| {
+                let value = value.trim();
+                !(value == "0" || value.eq_ignore_ascii_case("false"))
+            })
+            .unwrap_or(true);
+        Self {
+            min_interval: std::time::Duration::from_millis(min_interval_ms),
+            count_enabled,
+            count_threshold: config.trigger_every_n.max(1),
+        }
+    }
+
+    fn allows(&self, last: Option<Instant>) -> bool {
+        self.min_interval.is_zero() || last.is_none_or(|last| last.elapsed() >= self.min_interval)
+    }
+
+    fn to_json(self) -> serde_json::Value {
+        serde_json::json!({
+            "min_interval_ms": self.min_interval.as_millis() as u64,
+            "count_enabled": self.count_enabled,
+            "count_threshold": self.count_threshold,
+        })
+    }
+}
+
+/// Inputs that changed since the last full trigger (ADR-0027 M2b).
+///
+/// This is the explicit changed set the trigger scheduler uses to decide
+/// between a safe skip (nothing changed) and the full slow path. Entity ids are
+/// kept so the future incremental kernel can consume the same set without
+/// changing the routing contract.
+#[derive(Debug, Default, Clone)]
+struct TriggerChanges {
+    /// Events routed since the last full trigger.
+    events: u64,
+    /// Distinct process ids observed since the last full trigger.
+    processes: std::collections::BTreeSet<u32>,
+    /// Buffer deltas observed since the last full trigger.
+    intents: usize,
+    actions: usize,
+    evidence: usize,
+}
+
+impl TriggerChanges {
+    fn record_event(&mut self, pid: u32) {
+        self.events = self.events.saturating_add(1);
+        if pid != 0 {
+            self.processes.insert(pid);
+        }
+    }
+
+    fn record_buffer_deltas(&mut self, intents: usize, actions: usize, evidence: usize) {
+        self.intents = self.intents.saturating_add(intents);
+        self.actions = self.actions.saturating_add(actions);
+        self.evidence = self.evidence.saturating_add(evidence);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.events == 0
+            && self.processes.is_empty()
+            && self.intents == 0
+            && self.actions == 0
+            && self.evidence == 0
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "events": self.events,
+            "processes": self.processes.len(),
+            "intents": self.intents,
+            "actions": self.actions,
+            "evidence": self.evidence,
+            "empty": self.is_empty(),
+        })
+    }
+}
+
+/// Trigger path counters: full slow path vs safe skip vs budget overruns.
+#[derive(Debug, Default, Clone, Copy)]
+struct TriggerPaths {
+    full: u64,
+    skipped: u64,
+    budget_exceeded: u64,
+}
+
+fn env_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(default)
+}
+
+fn env_usize(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(default)
+}
+
+fn trigger_budget_from_env() -> Option<std::time::Duration> {
+    std::env::var("MTL_RUNTIME_TRIGGER_BUDGET_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .map(std::time::Duration::from_millis)
+}
+
+/// Buffer occupancy at trigger entry. Bounded like the latency samples; only
+/// sizes, never contents. ADR-0027 M0 uses this to correlate trigger latency
+/// with accumulated delta size.
+#[derive(Default)]
+struct BufferSizeSamples {
+    nodes: LatencySeries,
+    edges: LatencySeries,
+    intents: LatencySeries,
+    actions: LatencySeries,
+    evidence: LatencySeries,
+    timeline: LatencySeries,
+    samples: u64,
+}
+
+impl BufferSizeSamples {
+    fn record(&mut self, buffer: &crate::responsibility::runtime::buffer::GraphDeltaBuffer) {
+        self.samples = self.samples.saturating_add(1);
+        self.nodes
+            .record(std::time::Duration::from_micros(buffer.node_count() as u64));
+        self.edges
+            .record(std::time::Duration::from_micros(buffer.edge_count() as u64));
+        self.intents
+            .record(std::time::Duration::from_micros(buffer.intents.len() as u64));
+        self.actions
+            .record(std::time::Duration::from_micros(buffer.actions.len() as u64));
+        self.evidence.record(std::time::Duration::from_micros(
+            buffer.evidence_count() as u64
+        ));
+        self.timeline.record(std::time::Duration::from_micros(
+            buffer.timeline.len() as u64
+        ));
+    }
+
+    fn summary(&self) -> serde_json::Value {
+        serde_json::json!({
+            "samples": self.samples,
+            "nodes": self.nodes.summary(),
+            "edges": self.edges.summary(),
+            "intents": self.intents.summary(),
+            "actions": self.actions.summary(),
+            "evidence": self.evidence.summary(),
+            "timeline": self.timeline.summary(),
+        })
+    }
+}
+
+/// M0 knob for the *streaming* correlator working set. Defaults are unchanged
+/// (`EvidenceCorrelator::new()`: 10k entries / 120s TTL). A smaller bound makes
+/// the per-event cross-product smaller for high-rate measurements; the
+/// evidence module currently evicts oldest without counters, so this override
+/// is documented as "coverage reduced, counter pending M2".
+fn correlator_from_env() -> EvidenceCorrelator {
+    let max = std::env::var("MTL_RUNTIME_CORRELATOR_BUFFER_MAX")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|value| *value > 0);
+    let ttl = std::env::var("MTL_RUNTIME_CORRELATOR_BUFFER_TTL_SECS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .map(|seconds| seconds.saturating_mul(1_000_000_000));
+    match (max, ttl) {
+        (None, None) => EvidenceCorrelator::new(),
+        (max, ttl) => EvidenceCorrelator::with_buffer_config(
+            max.unwrap_or(10_000),
+            ttl.unwrap_or(120_000_000_000),
+        ),
     }
 }
 
@@ -445,18 +854,22 @@ impl ResponsibilityRuntime {
         alert_tx: broadcast::Sender<ResponsibilityAlert>,
         observer: Box<dyn ObserverProvider>,
     ) -> Self {
+        let trigger_policy = TriggerPolicy::from_config(&config);
         Self {
             signal_graph: SignalGraph::new(),
             identity_resolver: IdentityResolver::new(),
-            evidence_correlator: EvidenceCorrelator::new(),
+            evidence_correlator: correlator_from_env(),
             review_evidence: Vec::new(),
-            graph_builder: GraphBuilder::with_default_config(),
+            review_evidence_dropped: 0,
+            graph_builder: GraphBuilder::new(GraphConfig::from_env()),
             delegation_tracker: DelegationTracker::new(),
             classification_engine: PhaseClassificationEngine::new(),
             observer,
             observer_cache: ObserverCache::new(),
             provenance: ProvenanceTracker::new(),
-            captured_request_contexts: Vec::new(),
+            captured_request_contexts: std::collections::VecDeque::new(),
+            captured_request_contexts_dropped: 0,
+            finalize_start_state: None,
             last_baseline_deviation: None,
             last_cusum_triggered: false,
             last_cusum_dimensions: Vec::new(),
@@ -468,11 +881,21 @@ impl ResponsibilityRuntime {
             terminal_health: None,
             alert_tx,
             event_count: 0,
+            routed_events: 0,
             source_counts: std::collections::BTreeMap::new(),
             observer_calls: 0,
             observer_failures: 0,
             config,
-            graph_buffer: GraphDeltaBuffer::new(),
+            trigger_policy,
+            last_trigger_at: None,
+            events_since_trigger: 0,
+            trigger_requests: 0,
+            triggers_coalesced: 0,
+            trigger_changes: TriggerChanges::default(),
+            trigger_paths: TriggerPaths::default(),
+            trigger_budget: trigger_budget_from_env(),
+            graph_buffer: GraphDeltaBuffer::from_env(),
+            buffer_samples: BufferSizeSamples::default(),
             phase1_alert_ids: Vec::new(),
             phase1_observations: Vec::new(),
             current_run_id: None,
@@ -491,6 +914,7 @@ impl ResponsibilityRuntime {
                 crate::responsibility::scoring::progressive::ProgressiveConfig::default(),
             ),
             baseline_tracker: crate::responsibility::scoring::baseline::BaselineTracker::new(),
+            baseline_action_cursor: 0,
             persisted_intent_ids: HashSet::new(),
             persisted_action_ids: HashSet::new(),
             persisted_identity_mappings: HashSet::new(),
@@ -501,6 +925,28 @@ impl ResponsibilityRuntime {
             partial_tls_events: 0,
             latency: LatencySamples::default(),
             last_event_at: None,
+            attribution_actor: None,
+            actor_capture: None,
+            actor_spawns: 0,
+            actor_flush_timeouts: 0,
+            actor_last_metrics: None,
+            wam_order_counter: 0,
+            wam_facts_sent: 0,
+            wam_facts_dropped: 0,
+            wam_ingested_facts: RecentSet::new(WAM_INGESTED_FACTS_CAPACITY),
+            wam_content_spans: Vec::new(),
+            wam_intent_claims: HashMap::new(),
+            wam_intent_proposals: HashMap::new(),
+            wam_pending_actions: HashMap::new(),
+            wam_persisted_assessments: RecentSet::new(WAM_PERSISTED_ASSESSMENTS_CAPACITY),
+            wam_persisted_certificates: HashSet::new(),
+            wam_persisted_attribution: HashSet::new(),
+            wam_mcp_pending: HashMap::new(),
+            wam_protocol_requests: 0,
+            wam_protocol_dispatches: 0,
+            wam_protocol_error_responses: 0,
+            wam_protocol_unmatched_responses: 0,
+            wam_flush_count: 0,
         }
     }
 
@@ -528,7 +974,7 @@ impl ResponsibilityRuntime {
     /// Records collector context and writes a RunStart marker
     /// to persistence so the writer task has an active `current_run_id`.
     /// Returns the generated run_id for RunEnd / cleanup use.
-    fn init_session(&mut self) -> String {
+    pub fn init_session(&mut self) -> String {
         self.process_namespace_mappings.clear();
         self.process_namespace_mapping_dropped = 0;
         self.initial_process_snapshot.clear();
@@ -539,10 +985,41 @@ impl ResponsibilityRuntime {
         self.observer_cache.clear_task_bound();
         self.provenance.clear();
         self.captured_request_contexts.clear();
+        self.captured_request_contexts_dropped = 0;
+        self.finalize_start_state = None;
         self.review_evidence.clear();
+        self.review_evidence_dropped = 0;
         let run_id = uuid::Uuid::new_v4().to_string();
         self.run_started_ns = Some(now_ns);
         self.current_run_id = Some(run_id.clone());
+        // Research plane is per-run: no WAM evidence, certificate or revision
+        // may survive into the next session.
+        // The actor owns the kernel; a new run must never inherit the previous
+        // run's worker or evidence. Dropping the handle closes its inbox and
+        // lets the old worker finish in the background (Drop never joins).
+        self.attribution_actor = None;
+        self.baseline_action_cursor = 0;
+        self.actor_capture = None;
+        self.actor_spawns = 0;
+        self.actor_flush_timeouts = 0;
+        self.actor_last_metrics = None;
+        self.wam_order_counter = 0;
+        self.wam_facts_sent = 0;
+        self.wam_facts_dropped = 0;
+        self.wam_ingested_facts.clear();
+        self.wam_content_spans.clear();
+        self.wam_intent_claims.clear();
+        self.wam_intent_proposals.clear();
+        self.wam_pending_actions.clear();
+        self.wam_persisted_assessments.clear();
+        self.wam_persisted_certificates.clear();
+        self.wam_persisted_attribution.clear();
+        self.wam_mcp_pending.clear();
+        self.wam_protocol_requests = 0;
+        self.wam_protocol_dispatches = 0;
+        self.wam_protocol_error_responses = 0;
+        self.wam_protocol_unmatched_responses = 0;
+        self.wam_flush_count = 0;
         let _ = self.persistence.write(PersistRecord::RunStart {
             run_id: run_id.clone(),
             timestamp_ns: now_ns,
@@ -581,6 +1058,7 @@ impl ResponsibilityRuntime {
             event.data.get("event").and_then(|value| value.as_str()) == Some("CAPTURE_HEALTH");
         if !is_capture_health {
             *self.source_counts.entry(event.source.clone()).or_insert(0) += 1;
+            self.trigger_changes.record_event(event.pid);
         }
         let partial_before = self.partial_tls_events;
         let output = if is_capture_health {
@@ -589,7 +1067,8 @@ impl ResponsibilityRuntime {
             self.route_event_inner(event)
         };
         let elapsed = started.elapsed();
-        LatencySamples::record(&mut self.latency.route_us, elapsed);
+        self.routed_events = self.routed_events.saturating_add(1);
+        self.latency.record_route(elapsed);
         if let Some(health) = &self.terminal_health
             && let Ok(mut health) = health.lock()
         {
@@ -608,6 +1087,13 @@ impl ResponsibilityRuntime {
         // phantom tool intents; keep it terminal until a dedicated content
         // observation path is enabled (P3-b).
         if crate::responsibility::runtime::routing::is_terminal_runtime_source(&event.source) {
+            // stdio stays terminal for the legacy intent/evidence pipeline: a
+            // file/pipe byte stream must never become a phantom LLM Intent.
+            // It still feeds the research plane through the public protocol
+            // seam (MCP JSON-RPC requests/responses only, WAM-only).
+            if event.source == "stdio" {
+                self.ingest_protocol_event(event);
+            }
             return Vec::new();
         }
         if is_ignored_indexer_file_event(event) {
@@ -616,6 +1102,7 @@ impl ResponsibilityRuntime {
 
         let intents_before = self.graph_buffer.intents.len();
         let actions_before = self.graph_buffer.actions.len();
+        let evidence_before = self.graph_buffer.evidence.len();
 
         self.persist_raw_event(&event);
         // Every provenance lookup is explicitly scoped to the observed run.
@@ -625,6 +1112,7 @@ impl ResponsibilityRuntime {
         // only the canonical TLS converters (ssl/http_parser/sse_processor)
         // may supply them. A payload that merely looks like a request (stdio,
         // out-of-band, unknown) is not a network capture.
+        let mut request_process: Option<crate::responsibility::types::ProcessId> = None;
         if let Some(body) =
             crate::responsibility::runtime::routing::captured_llm_request_body(event)
         {
@@ -642,12 +1130,21 @@ impl ResponsibilityRuntime {
             // no agent — or, after a PID reuse, to the wrong one. Resolve the
             // real key through the signal graph first.
             let pid = {
+                // M0: snapshot() clones the whole signal graph (processes,
+                // message bindings, native tool observations). Calling it once
+                // per captured request is still O(graph) per event and is the
+                // principal remaining route hot-path cost (M2 target). We keep
+                // exactly one snapshot here and reuse the resolved process for
+                // the post-dispatch binding filter below.
+                let snapshot_started = Instant::now();
                 let snapshot = self.signal_graph.snapshot();
+                self.latency.record_snapshot(snapshot_started.elapsed());
                 crate::responsibility::runtime::routing::resolve_process_id(
                     unqualified_pid,
                     &snapshot,
                 )
             };
+            request_process = Some(pid);
             let agent = self.identity_resolver.agent_for_process(pid);
             let added = self.provenance.observe_request(
                 &run_id,
@@ -666,6 +1163,7 @@ impl ResponsibilityRuntime {
             }
         }
 
+        let evictions_before = self.graph_buffer.evictions();
         let dispatch = dispatch_event(
             &event,
             &mut self.signal_graph,
@@ -674,25 +1172,55 @@ impl ResponsibilityRuntime {
             &mut self.graph_buffer,
         );
         let output = dispatch.output_events;
+        // ADR-0027 M0: an eviction during this event's dispatch can shrink the
+        // buffer below the pre-dispatch length. New items are always appended
+        // at the tail, so the slice start shifts back by the number of items
+        // evicted from the front. Clamping alone would skip the item whose
+        // push triggered the eviction (one action per eviction batch).
+        let evictions_after = self.graph_buffer.evictions();
+        let intents_start = new_items_start(
+            intents_before,
+            self.graph_buffer.intents.len(),
+            evictions_after
+                .intents
+                .saturating_sub(evictions_before.intents),
+        );
+        let actions_start = new_items_start(
+            actions_before,
+            self.graph_buffer.actions.len(),
+            evictions_after
+                .actions
+                .saturating_sub(evictions_before.actions),
+        );
+        let evidence_start = new_items_start(
+            evidence_before,
+            self.graph_buffer.evidence.len(),
+            evictions_after
+                .evidence
+                .saturating_sub(evictions_before.evidence),
+        );
+        self.trigger_changes.record_buffer_deltas(
+            self.graph_buffer
+                .intents
+                .len()
+                .saturating_sub(intents_start),
+            self.graph_buffer
+                .actions
+                .len()
+                .saturating_sub(actions_start),
+            self.graph_buffer
+                .evidence
+                .len()
+                .saturating_sub(evidence_start),
+        );
 
         // Freeze request-local source witnesses only for a captured request
         // body that produced an actual message binding. The binding supplies
         // the MessageId; this path never invents one.
-        if let Some(body) =
-            crate::responsibility::runtime::routing::captured_llm_request_body(event)
-        {
-            let snapshot = self.signal_graph.snapshot();
-            let process = crate::responsibility::runtime::routing::resolve_process_id(
-                crate::responsibility::types::ProcessId::new(
-                    event.pid,
-                    event
-                        .data
-                        .get("start_time_ns")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0),
-                ),
-                &snapshot,
-            );
+        if let (Some(body), Some(process)) = (
+            crate::responsibility::runtime::routing::captured_llm_request_body(event),
+            request_process,
+        ) {
             for binding in &dispatch.message_bindings {
                 if binding.pid != process.pid || binding.start_time_ns != process.start_time_ns {
                     continue;
@@ -704,7 +1232,7 @@ impl ResponsibilityRuntime {
                     binding.message_id.clone(),
                     event.timestamp,
                 ) {
-                    self.captured_request_contexts.push(context);
+                    self.push_captured_request_context(context);
                 }
             }
         }
@@ -732,7 +1260,7 @@ impl ResponsibilityRuntime {
         }
 
         // Provenance: does a new tool call reproduce untrusted content?
-        let new_intents: Vec<_> = self.graph_buffer.intents[intents_before..].to_vec();
+        let new_intents: Vec<_> = self.graph_buffer.intents[intents_start..].to_vec();
         for intent in &new_intents {
             let agent = self.identity_resolver.agent_for_process(intent.process_id);
             if let Some((tag, matched)) =
@@ -756,7 +1284,7 @@ impl ResponsibilityRuntime {
 
         // Persist new intents and actions for replay support.
         // Phase 2 replay reads these from SQLite to re-run batch correlation.
-        for intent in &self.graph_buffer.intents[intents_before..] {
+        for intent in &self.graph_buffer.intents[intents_start..] {
             if self
                 .persistence
                 .write(PersistRecord::Intent(intent.clone()))
@@ -764,7 +1292,7 @@ impl ResponsibilityRuntime {
                 self.persisted_intent_ids.insert(intent.intent_id.clone());
             }
         }
-        for action in &self.graph_buffer.actions[actions_before..] {
+        for action in &self.graph_buffer.actions[actions_start..] {
             if self
                 .persistence
                 .write(PersistRecord::Action(action.clone()))
@@ -772,6 +1300,13 @@ impl ResponsibilityRuntime {
                 self.persisted_action_ids.insert(action.action_id.clone());
             }
         }
+
+        // Research plane (WAM/CERS): translate the *new* captured facts into
+        // typed WamFacts. This never changes the legacy classification/alert
+        // path above; it only records what the pipeline already witnessed.
+        let new_actions = self.graph_buffer.actions[actions_start..].to_vec();
+        let new_evidence = self.graph_buffer.evidence[evidence_start..].to_vec();
+        self.ingest_research_plane(event, &new_intents, &new_actions, &new_evidence);
 
         self.detect_delegations(&event);
 
@@ -794,14 +1329,17 @@ impl ResponsibilityRuntime {
             return;
         }
 
-        // pid → agent from the current provisional identities. Built only when
-        // there is something to resolve (EXEC or pending spawns).
-        let mut pid_agent: HashMap<u32, String> = HashMap::new();
-        for identity in self.identity_resolver.provisional_identities() {
-            for process_id in &identity.process_ids {
-                pid_agent.insert(process_id.pid, identity.agent_id.to_string());
-            }
-        }
+        // Resolve pids through the snapshot instead of materializing every
+        // provisional identity into a fresh `pid -> agent` map. The old build
+        // was O(identities) per event: at 10M process events (100k processes)
+        // it cloned ~1e12 strings and dominated the run.
+        let snapshot = self.signal_graph.snapshot();
+        let resolver = &self.identity_resolver;
+        let agent_for_pid = |pid: u32| -> Option<AgentId> {
+            snapshot
+                .latest_process_id(pid)
+                .and_then(|process_id| resolver.agent_for_process(process_id))
+        };
 
         if is_exec {
             let ppid = event
@@ -809,7 +1347,7 @@ impl ResponsibilityRuntime {
                 .get("ppid")
                 .and_then(|v| v.as_u64())
                 .map(|v| v as u32);
-            match ppid.and_then(|ppid| pid_agent.get(&ppid).map(|agent| (ppid, agent))) {
+            match ppid.and_then(|ppid| agent_for_pid(ppid).map(|agent| (ppid, agent))) {
                 Some((ppid, parent_agent)) => {
                     let parent_start_time_ns = event
                         .data
@@ -844,7 +1382,10 @@ impl ResponsibilityRuntime {
             }
         }
 
-        for record in self.delegation_tracker.drain_delegations(&pid_agent) {
+        for record in self
+            .delegation_tracker
+            .drain_delegations(|pid| agent_for_pid(pid).map(|agent| agent.as_str().to_string()))
+        {
             // The builder still records the delegation endpoints in memory for
             // claims and classification, but no per-trigger graph rows are
             // persisted: the final `graph_snapshots` row is the single
@@ -1009,6 +1550,17 @@ impl ResponsibilityRuntime {
 
     // ── Classification Trigger ───────────────────────────────────────
 
+    /// Retain one captured request context in a bounded recent window.
+    fn push_captured_request_context(&mut self, context: CapturedRequestContext) {
+        const MAX_CAPTURED_REQUEST_CONTEXTS: usize = 10_000;
+        while self.captured_request_contexts.len() >= MAX_CAPTURED_REQUEST_CONTEXTS {
+            self.captured_request_contexts.pop_front();
+            self.captured_request_contexts_dropped =
+                self.captured_request_contexts_dropped.saturating_add(1);
+        }
+        self.captured_request_contexts.push_back(context);
+    }
+
     /// Trigger the classification pipeline.
     ///
     /// Per spec §3.1 (Phase 1 streaming):
@@ -1070,14 +1622,36 @@ impl ResponsibilityRuntime {
 
     pub async fn trigger(&mut self) {
         let started = Instant::now();
+        self.buffer_samples.record(&self.graph_buffer);
+        self.last_trigger_at = Some(started);
+        self.events_since_trigger = 0;
+        // M2b changed-set gate: when neither the routed change set nor the
+        // delta buffer has anything new, a full recompute cannot produce a new
+        // claim or alert. Skipping it is safe and counted; claims are never
+        // dropped because the set/buffer are both empty.
+        if self.trigger_changes.is_empty() && !self.graph_buffer.has_any_pending() {
+            self.trigger_paths.skipped = self.trigger_paths.skipped.saturating_add(1);
+            TRIGGER_SKIPPED_TOTAL.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        self.trigger_paths.full = self.trigger_paths.full.saturating_add(1);
+        TRIGGER_SLOW_PATH_TOTAL.fetch_add(1, Ordering::Relaxed);
         let alerts_before = self.phase1_alert_ids.len();
         self.trigger_inner().await;
-        LatencySamples::record(&mut self.latency.trigger_us, started.elapsed());
+        let elapsed = started.elapsed();
+        self.latency.trigger.record(elapsed);
+        if let Some(budget) = self.trigger_budget
+            && elapsed > budget
+        {
+            self.trigger_paths.budget_exceeded =
+                self.trigger_paths.budget_exceeded.saturating_add(1);
+        }
         if self.phase1_alert_ids.len() > alerts_before
             && let Some(received_at) = self.last_event_at
         {
-            LatencySamples::record(&mut self.latency.alert_us, received_at.elapsed());
+            self.latency.alert.record(received_at.elapsed());
         }
+        self.trigger_changes.clear();
     }
 
     async fn trigger_inner(&mut self) {
@@ -1116,7 +1690,6 @@ impl ResponsibilityRuntime {
                 });
             }
         }
-
         // ── 2. Drain and persist evidence correlator diagnostics ──
         for diag in self.evidence_correlator.drain_diagnostics() {
             let _ = self
@@ -1169,12 +1742,17 @@ impl ResponsibilityRuntime {
             // Re-push intent so correlator can still use it
             self.graph_buffer.push_intent(intent.clone());
         }
-
         // ── 3. Feed correlation evidence through graph builder ─────
         // Process each accumulated evidence item
         let evidence_snapshot: Vec<_> = self.graph_buffer.evidence.drain(..).collect();
         self.review_evidence
             .extend(evidence_snapshot.iter().cloned());
+        const MAX_REVIEW_EVIDENCE: usize = 10_000;
+        if self.review_evidence.len() > MAX_REVIEW_EVIDENCE {
+            let drop = self.review_evidence.len() - MAX_REVIEW_EVIDENCE;
+            self.review_evidence.drain(0..drop);
+            self.review_evidence_dropped = self.review_evidence_dropped.saturating_add(drop as u64);
+        }
         for ev in &evidence_snapshot {
             // Persist the evidence link to DB only when both parents reached
             // the writer. A dropped parent is already counted as lost data;
@@ -1204,7 +1782,6 @@ impl ResponsibilityRuntime {
                 self.latency.record_graph_update(graph_started.elapsed());
             }
         }
-
         // ── 4. Pattern match the graph ─────────────────────────────
         let graph = self.graph_builder.graph();
         let matcher = if self.config.disable_patterns {
@@ -1269,6 +1846,28 @@ impl ResponsibilityRuntime {
                 ids.dedup();
                 ids
             };
+        // The repetition count only depends on the graph; compute it once
+        // per trigger instead of once per agent.
+        let pbc_repetition = pbc_repetition_count(graph);
+        // Observe each newly appended action once. The old loop walked the
+        // full action history for every agent on every trigger; with many
+        // triggers that is O(actions²) and dominated 100k/1M runs.
+        let action_len = self.graph_buffer.actions.len();
+        let action_start = if action_len < self.baseline_action_cursor {
+            0
+        } else {
+            self.baseline_action_cursor
+        };
+        let mut new_actions_by_agent: HashMap<
+            crate::responsibility::types::AgentId,
+            Vec<&crate::responsibility::types::evidence_types::Action>,
+        > = HashMap::new();
+        for action in &self.graph_buffer.actions[action_start..] {
+            if let Some(agent) = self.identity_resolver.agent_for_process(action.process_id) {
+                new_actions_by_agent.entry(agent).or_default().push(action);
+            }
+        }
+        self.baseline_action_cursor = action_len;
         for agent_id in agent_ids {
             let now_ns = current_time_ns();
             let agent_pbc_count = self
@@ -1302,7 +1901,7 @@ impl ResponsibilityRuntime {
             scorer.update_dimension(
                 &agent_id,
                 DimIndex::D4Temporal,
-                (pbc_repetition_count(graph) as f64 / 50.0).min(1.0),
+                (pbc_repetition as f64 / 50.0).min(1.0),
                 now_ns,
             );
             scorer.update_dimension(
@@ -1315,13 +1914,8 @@ impl ResponsibilityRuntime {
             // ── Compute D6 Behavioral from baseline ──────────────────
             // Read the behavioral baseline for this agent and compute
             // deviation scores, then feed to D6.
-            for action in &self.graph_buffer.actions {
-                if self
-                    .identity_resolver
-                    .agent_for_process(action.process_id)
-                    .as_ref()
-                    == Some(&agent_id)
-                {
+            if let Some(actions) = new_actions_by_agent.get(&agent_id) {
+                for action in actions {
                     self.baseline_tracker
                         .observe_action(agent_id.as_str(), action);
                 }
@@ -1359,7 +1953,6 @@ impl ResponsibilityRuntime {
             cusum_triggered |= smart_cusum;
             evidence_conflict_flag |= scorer.evidence_conflict(&agent_id);
         }
-
         // Phase 2 scoring consumed this as `None` because nothing ever wrote
         // the field: the authoritative score silently substituted a different
         // sub-score for D6, so phase 1 (which saw the real value) and phase 2
@@ -1382,7 +1975,6 @@ impl ResponsibilityRuntime {
         self.last_progressive_fused = self
             .last_progressive_fused
             .max(progressive_fused.unwrap_or(0.0));
-
         // ── 5. Classify (Phase 1: may call Observer) ───────────────
         // D4 measures repeated observation of the *same* boundary, not the
         // size of the graph. It used to be `node_count`, i.e. task activity,
@@ -1653,7 +2245,6 @@ impl ResponsibilityRuntime {
                 );
             }
         }
-
         // ── 5b. Record the semantic verdict for final aggregation ──
         //
         // Phase 2 must aggregate what phase 1 actually learned. Keeping only
@@ -1681,7 +2272,6 @@ impl ResponsibilityRuntime {
             }
             _ => {}
         }
-
         // ── 6. Build claims, alerts, tracebacks ────────────────────
         let (claims, claim_diagnostics) = ClaimBuilder::build_claims_with_delegations(
             graph,
@@ -1737,11 +2327,7 @@ impl ResponsibilityRuntime {
             None
         };
 
-        let fallback_agent = self
-            .identity_resolver
-            .provisional_identities()
-            .first()
-            .map(|p| p.agent_id.clone());
+        let fallback_agent = self.identity_resolver.any_provisional_agent().cloned();
 
         // Only build an alert when we can identify a subject agent.
         // During the first trigger cycle, the identity resolver may not have
@@ -1825,7 +2411,6 @@ impl ResponsibilityRuntime {
             // Broadcast alert to frontend SSE consumers
             broadcast_alert_with_emission(&self.alert_tx, alert);
         }
-
         // ── 7. Graph storage is written once, at finalization ──────
         //
         // Neither the per-trigger delta nor a full snapshot is persisted here.
@@ -1877,7 +2462,6 @@ impl ResponsibilityRuntime {
                 ))
                 .await;
         }
-
         // ── Cleanup ────────────────────────────────────────────────
         // Clear only processed items: nodes, edges, evidence (persisted),
         // and timeline (consumed). Keep intents and actions for Phase 2
@@ -1887,6 +2471,662 @@ impl ResponsibilityRuntime {
         self.graph_buffer.evidence.clear();
         self.graph_buffer.timeline.clear();
         self.dirty = false;
+        // Research plane: persist the current WAM/CERS projection so a live
+        // reader sees evidence as it accumulates. Legacy claims/alerts above
+        // are untouched by this flush.
+        self.publish_research_plane().await;
+    }
+
+    // ── Research plane: WAM/CERS live ingestion ──────────────────────
+
+    /// Bounded captured-content window used for S0↔S1 co-occurrence links.
+    const WAM_MAX_CONTENT_SPANS: usize = 256;
+    /// Bounded actions waiting for a correlation witness.
+    const WAM_MAX_PENDING_ACTIONS: usize = 512;
+
+    /// Translate newly captured Intents/Actions/Events into typed `WamFact`s.
+    ///
+    /// This is the live research-plane hook. It never fabricates a stage: a
+    /// proposal without captured content has no S0 link, an action without a
+    /// correlation witness stays unlinked (dispatch evidence only), and an
+    /// unsuccessful action never produces an `OS_ACCEPTED` witness.
+    fn ingest_research_plane(
+        &mut self,
+        event: &Event,
+        intents: &[Intent],
+        actions: &[Action],
+        evidence: &[CorrelationEvidence],
+    ) {
+        let wam_debug = std::env::var_os("MTL_WAM_DEBUG").is_some();
+        if wam_debug {
+            eprintln!(
+                "[wam] event source={} intents={} actions={} evidence={}",
+                event.source,
+                intents.len(),
+                actions.len(),
+                evidence.len()
+            );
+        }
+        if let Some(span) = captured_span(event) {
+            self.wam_content_spans.push(span);
+            if self.wam_content_spans.len() > Self::WAM_MAX_CONTENT_SPANS {
+                self.wam_content_spans.remove(0);
+            }
+        }
+
+        for intent in intents {
+            let Some(native) = &intent.native_tool_call else {
+                continue;
+            };
+            let Some(claim) = invocation_claim_key(
+                intent.process_id.pid,
+                intent.process_id.start_time_ns,
+                &native.id,
+            ) else {
+                continue;
+            };
+            let mut spans: Vec<CapturedSpan> = self
+                .wam_content_spans
+                .iter()
+                .filter(|span| span.observed_at_ns <= intent.timestamp_ns)
+                .filter(|span| span_matches_intent(span, intent))
+                .cloned()
+                .collect();
+            spans.truncate(8);
+            let mut ingress_ids = Vec::new();
+            for span in spans {
+                let fact = ingress_fact(&span, &claim);
+                let fact_id = fact.fact_id.clone();
+                if self.ingest_wam_fact(fact) {
+                    ingress_ids.push(fact_id);
+                }
+            }
+            for fact in facts_from_intent(intent, &claim, &ingress_ids) {
+                self.ingest_wam_fact(fact);
+            }
+            self.wam_intent_proposals.insert(
+                intent.intent_id.clone(),
+                format!("intent:{}:proposal", intent.intent_id.as_str()),
+            );
+            self.wam_intent_claims
+                .insert(intent.intent_id.clone(), claim);
+        }
+
+        // A correlation witness is the only link between an Action and its
+        // Intent; without it the action is kept pending and later ingested as
+        // dispatch-only evidence (never staged).
+        for witness in evidence {
+            if let Some(action) = self.wam_pending_actions.remove(&witness.action_id) {
+                if wam_debug {
+                    eprintln!(
+                        "[wam] link pending action {} -> intent {}",
+                        witness.action_id.as_str(),
+                        witness.intent_id.as_str()
+                    );
+                }
+                self.ingest_wam_action(&action, Some(&witness.intent_id));
+            }
+        }
+        for action in actions {
+            if let Some(witness) = evidence
+                .iter()
+                .find(|witness| witness.action_id == action.action_id)
+            {
+                if wam_debug {
+                    eprintln!(
+                        "[wam] link new action {} -> intent {}",
+                        action.action_id.as_str(),
+                        witness.intent_id.as_str()
+                    );
+                }
+                self.ingest_wam_action(action, Some(&witness.intent_id));
+                continue;
+            }
+            if wam_debug {
+                eprintln!("[wam] pending action {}", action.action_id.as_str());
+            }
+            if self.wam_pending_actions.len() >= Self::WAM_MAX_PENDING_ACTIONS
+                && let Some(oldest) = self.wam_pending_actions.keys().next().cloned()
+            {
+                if let Some(action) = self.wam_pending_actions.remove(&oldest) {
+                    self.ingest_wam_action(&action, None);
+                }
+            }
+            self.wam_pending_actions
+                .insert(action.action_id.clone(), action.clone());
+        }
+    }
+
+    /// Hand one fact to the actor with a non-blocking push. Returns whether the
+    /// fact is (or already was) accepted by the actor; drops are counted and
+    /// surface as actor metrics/coverage instead of blocking ingestion.
+    fn ingest_wam_fact(&mut self, fact: WamFact) -> bool {
+        if !self.wam_ingested_facts.insert(fact.fact_id.clone()) {
+            return false;
+        }
+        let mut fact = fact;
+        self.wam_order_counter = self.wam_order_counter.saturating_add(1);
+        fact.order = self.wam_order_counter;
+        self.ensure_attribution_actor();
+        let outcome = self
+            .attribution_actor
+            .as_ref()
+            .map(|actor| actor.ingest(fact));
+        match outcome {
+            Some(
+                PushOutcome::Queued
+                | PushOutcome::CoalescedDuplicate
+                | PushOutcome::EvictedLowPriority,
+            ) => {
+                self.wam_facts_sent = self.wam_facts_sent.saturating_add(1);
+                true
+            }
+            Some(_) | None => {
+                self.wam_facts_dropped = self.wam_facts_dropped.saturating_add(1);
+                false
+            }
+        }
+    }
+
+    fn ingest_wam_action(&mut self, action: &Action, intent_id: Option<&IntentId>) {
+        let linked = intent_id.and_then(|intent_id| {
+            self.wam_intent_claims
+                .get(intent_id)
+                .cloned()
+                .map(|claim| (claim, intent_id.clone()))
+        });
+        let (claim, links) = match linked {
+            Some((claim, intent_id)) => {
+                let proposal = self
+                    .wam_intent_proposals
+                    .get(&intent_id)
+                    .cloned()
+                    .into_iter()
+                    .collect::<Vec<_>>();
+                (claim, proposal)
+            }
+            None => (format!("action:{}", action.action_id.as_str()), Vec::new()),
+        };
+        let subject = self
+            .identity_resolver
+            .agent_for_process(action.process_id)
+            .map(|agent| agent.as_str().to_string());
+        for fact in facts_from_action(action, &claim, &links, subject.as_deref()) {
+            self.ingest_wam_fact(fact);
+        }
+    }
+
+    /// Capture profile derived from the sources actually observed so far.
+    /// The actor's kernel freezes this when it is spawned; a source class that
+    /// appears later is an explicit coverage gap, never a silent claim.
+    fn research_capture_profile(&self) -> CaptureProfile {
+        let kernel = self
+            .source_counts
+            .keys()
+            .any(|source| matches!(source.as_str(), "process" | "system" | "file_access"));
+        let transport = self.source_counts.keys().any(|source| {
+            matches!(
+                source.as_str(),
+                "ssl" | "stdio" | "http_parser" | "sse_processor"
+            )
+        });
+        CaptureProfile {
+            kernel,
+            transport,
+            authenticated_runtime: self.config.authority.is_some(),
+        }
+    }
+
+    /// Keep the actor's capture profile current. The first WAM fact can arrive
+    /// before SSL is observed; freezing the profile then made CERS report
+    /// `transport_capture_missing` even though the transport source appeared
+    /// later in the same run.
+    fn sync_actor_capture(&self) {
+        let profile = self.research_capture_profile();
+        if let Some(actor) = self.attribution_actor.as_ref() {
+            actor.update_capture(profile);
+        }
+    }
+
+    /// Spawn the per-run actor lazily (first fact or first flush). The actor
+    /// worker is the only owner of the WAM/CERS kernel.
+    fn ensure_attribution_actor(&mut self) {
+        if self.attribution_actor.is_some() {
+            return;
+        }
+        let run_id = self.current_run_id.clone().unwrap_or_default();
+        let capture = self.research_capture_profile();
+        // 4096 dropped ~3% of facts on the 1M mixed SLO run even after the
+        // kernel trim/eviction fixes; 8192 and 16384 both measured 0 drops with
+        // no wall/RSS regression. 16384 leaves headroom for bursty triggers;
+        // the queue is bounded and finalize still drains within its timeout.
+        let capacity = env_usize("MTL_RUNTIME_ACTOR_CAPACITY", 16_384);
+        let publish_batch = env_usize("MTL_RUNTIME_ACTOR_PUBLISH_BATCH", 64);
+        let policy = crate::responsibility::wam::WamPolicy {
+            max_claims: env_usize("MTL_WAM_MAX_CLAIMS", 4_096),
+            max_witnesses_per_claim: env_usize("MTL_WAM_MAX_WITNESSES", 256),
+            max_facts: env_usize("MTL_WAM_MAX_FACTS", 20_000),
+        };
+        let mut config = ActorConfig::new(run_id)
+            .with_capacity(capacity)
+            .with_publish_batch(publish_batch)
+            .with_capture(capture)
+            .with_policy(policy);
+        if let Some(authority) = self.config.authority.clone() {
+            config = config.with_authority(authority);
+        }
+        self.attribution_actor = Some(AttributionActor::spawn(config));
+        self.actor_capture = Some(capture);
+        self.actor_spawns = self.actor_spawns.saturating_add(1);
+    }
+
+    /// Ask the worker to publish, then wait bounded for all facts sent before
+    /// this call to be applied. Never blocks ingestion; trigger/finalize only.
+    fn flush_actor_and_wait(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> (Option<Arc<KernelSnapshot>>, ActorMetrics, bool) {
+        self.ensure_attribution_actor();
+        self.sync_actor_capture();
+        let result = {
+            let Some(actor) = self.attribution_actor.as_ref() else {
+                return (None, ActorMetrics::default(), false);
+            };
+            let before = actor.metrics();
+            actor.flush();
+            let deadline = Instant::now() + timeout;
+            loop {
+                let metrics = actor.metrics();
+                if metrics.queue_depth == 0 && metrics.published > before.published {
+                    break;
+                }
+                if actor.is_errored() || Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let metrics = actor.metrics();
+            let timed_out = metrics.queue_depth > 0;
+            (
+                actor
+                    .snapshot()
+                    .map(|published| Arc::clone(&published.kernel)),
+                metrics,
+                timed_out,
+            )
+        };
+        self.actor_last_metrics = Some(result.1);
+        result
+    }
+
+    /// Persist the research-plane aggregate checkpoint from a kernel snapshot.
+    /// The payload keeps the existing keys and adds explicit kernel/actor
+    /// diagnostics (watermark, abstention, drops) so a reader can distinguish
+    /// "nothing observed" from "scope/coverage reduced".
+    async fn persist_wam_aggregate(
+        &mut self,
+        run_id: String,
+        snapshot: &KernelSnapshot,
+        metrics: ActorMetrics,
+        closed: bool,
+    ) {
+        let aggregate = serde_json::json!({
+            "coverage": snapshot.coverage,
+            "staged_claims": snapshot.staged_claims,
+            "unstaged_facts": snapshot.unstaged_facts,
+            "evicted_claims": snapshot.evicted_claims,
+            "research_preview": "g0_only",
+            "live_actionable": false,
+            "protocol": {
+                "requests": self.wam_protocol_requests,
+                "dispatched": self.wam_protocol_dispatches,
+                "error_responses": self.wam_protocol_error_responses,
+                "unmatched_responses": self.wam_protocol_unmatched_responses,
+                "source": "stdio_mcp_jsonrpc",
+            },
+            "kernel": {
+                "schema": snapshot.schema,
+                "watermark": snapshot.watermark,
+                "closed": snapshot.closed,
+                "abstention": snapshot.abstention,
+                "capture": self.actor_capture,
+            },
+            "actor": metrics,
+            "generated_at_ns": current_time_ns(),
+            "generated_from": if closed { "actor_close" } else { "actor_snapshot" },
+        });
+        let _ = self
+            .persistence
+            .write_blocking(PersistRecord::AnalysisCheckpoint {
+                run_id,
+                kind: "wam_report".to_string(),
+                version: 1,
+                payload: aggregate,
+            })
+            .await;
+    }
+
+    async fn persist_wam_assessments(&mut self, assessments: &[Assessment]) {
+        for assessment in assessments {
+            if !self
+                .wam_persisted_assessments
+                .insert((assessment.claim_key.clone(), assessment.revision))
+            {
+                continue;
+            }
+            let _ = self
+                .persistence
+                .write_blocking(PersistRecord::WamAssessmentRecord(Box::new(
+                    assessment.clone(),
+                )))
+                .await;
+        }
+    }
+
+    /// Persist the frozen close: CERS certificates, attribution results and the
+    /// CERS summary. Certificates only exist at close (the kernel is
+    /// close-time incremental), so trigger keeps to the provisional snapshot.
+    async fn persist_wam_close(&mut self, run_id: &str, close: &KernelClose) {
+        for certificate in &close.certificates {
+            if !self.wam_persisted_certificates.insert((
+                certificate.claim_key.clone(),
+                certificate.anchor_node.clone(),
+            )) {
+                continue;
+            }
+            let _ = self
+                .persistence
+                .write_blocking(PersistRecord::CersCertificateRecord(Box::new(
+                    certificate.clone(),
+                )))
+                .await;
+            let claim_id = format!("{}|{}", certificate.claim_key, certificate.anchor_node);
+            if !self.wam_persisted_attribution.insert(claim_id.clone()) {
+                continue;
+            }
+            let mut attribution =
+                crate::responsibility::claims::attribution::AttributionResult::empty(
+                    run_id, &claim_id,
+                );
+            attribution.apply_cers(certificate);
+            attribution
+                .limitations
+                .push("research_plane_live_no_authority".to_string());
+            attribution.limitations.push(format!(
+                "wam_stages:{}",
+                certificate
+                    .stages
+                    .iter()
+                    .map(|stage| stage.as_str())
+                    .collect::<Vec<_>>()
+                    .join("+")
+            ));
+            let _ = self
+                .persistence
+                .write_blocking(PersistRecord::AttributionResultRecord(Box::new(
+                    attribution,
+                )))
+                .await;
+        }
+        let summary = close.certificate_summary.clone();
+        let _ = self
+            .persistence
+            .write_blocking(PersistRecord::AnalysisCheckpoint {
+                run_id: run_id.to_string(),
+                kind: "cers_summary".to_string(),
+                version: 1,
+                payload: serde_json::to_value(summary).unwrap_or(serde_json::Value::Null),
+            })
+            .await;
+    }
+
+    /// Phase-1 trigger flush: publish the actor's current prefix and persist the
+    /// provisional assessments + aggregate. No certificates (kernel close is
+    /// the only owner of CERS state); no fact is dropped silently.
+    /// Trigger-time publication: request a flush and persist the latest
+    /// published snapshot **without waiting** for the worker. The attribution
+    /// actor is deliberately off the hot path; blocking a trigger on a large
+    /// WAM backlog was measured at ~650ms per trigger on 100k actions.
+    async fn publish_research_plane(&mut self) {
+        self.flush_research_plane_inner(false).await;
+    }
+
+    /// Blocking research-plane flush used by tests.
+    #[cfg(test)]
+    async fn flush_research_plane(&mut self) {
+        self.flush_research_plane_inner(true).await;
+    }
+
+    async fn flush_research_plane_inner(&mut self, wait: bool) {
+        let Some(run_id) = self.current_run_id.clone() else {
+            return;
+        };
+        // Trigger-time flush must not drain actions that are still waiting for
+        // their correlation witness. Draining here ingested them as
+        // dispatch-only facts under an `action:<id>` claim; a witness arriving
+        // just after the trigger could then never upgrade the intent claim to
+        // DISPATCHED/OS_ACCEPTED. Pending actions are bounded and are drained
+        // only by close (where no witness can arrive anymore) or by the
+        // bounded eviction path in `ingest_research_plane`.
+        let (snapshot, metrics, timed_out) = if wait {
+            let timeout = std::time::Duration::from_millis(env_u64(
+                "MTL_RUNTIME_ACTOR_FLUSH_TIMEOUT_MS",
+                2_000,
+            ));
+            self.flush_actor_and_wait(timeout)
+        } else {
+            self.ensure_attribution_actor();
+            let Some(actor) = self.attribution_actor.as_ref() else {
+                return;
+            };
+            actor.flush();
+            (
+                actor
+                    .snapshot()
+                    .map(|published| Arc::clone(&published.kernel)),
+                actor.metrics(),
+                false,
+            )
+        };
+        if timed_out {
+            self.actor_flush_timeouts = self.actor_flush_timeouts.saturating_add(1);
+        }
+        if let Some(snapshot) = snapshot {
+            self.persist_wam_aggregate(run_id, &snapshot, metrics, false)
+                .await;
+            self.persist_wam_assessments(&snapshot.assessments).await;
+        }
+        self.wam_flush_count = self.wam_flush_count.saturating_add(1);
+    }
+
+    /// Phase-2 close: freeze the actor at its watermark, wait bounded, then
+    /// persist the frozen close (assessments, certificates, attribution,
+    /// summary) exactly like the old research-plane flush. A timeout still
+    /// persists the last published snapshot and increments the timeout counter;
+    /// facts are never silently invented or dropped.
+    async fn close_research_plane(&mut self) {
+        let Some(run_id) = self.current_run_id.clone() else {
+            return;
+        };
+        let pending: Vec<Action> = self
+            .wam_pending_actions
+            .drain()
+            .map(|(_, action)| action)
+            .collect();
+        for action in pending {
+            self.ingest_wam_action(&action, None);
+        }
+        self.ensure_attribution_actor();
+        self.sync_actor_capture();
+        let result = {
+            let Some(actor) = self.attribution_actor.as_ref() else {
+                return;
+            };
+            actor.close();
+            let timeout = std::time::Duration::from_millis(env_u64(
+                "MTL_RUNTIME_ACTOR_CLOSE_TIMEOUT_MS",
+                5_000,
+            ));
+            let close = actor.wait_closed(timeout);
+            let timed_out = close.is_none();
+            (
+                actor
+                    .snapshot()
+                    .map(|published| Arc::clone(&published.kernel)),
+                close,
+                actor.metrics(),
+                timed_out,
+            )
+        };
+        let (snapshot, close, metrics, timed_out) = result;
+        self.actor_last_metrics = Some(metrics);
+        if timed_out {
+            self.actor_flush_timeouts = self.actor_flush_timeouts.saturating_add(1);
+        }
+        if let Some(close) = close {
+            self.persist_wam_aggregate(run_id.clone(), &close.snapshot, metrics, true)
+                .await;
+            self.persist_wam_assessments(&close.snapshot.assessments)
+                .await;
+            self.persist_wam_close(&run_id, &close).await;
+        } else if let Some(snapshot) = snapshot {
+            self.persist_wam_aggregate(run_id, &snapshot, metrics, false)
+                .await;
+            self.persist_wam_assessments(&snapshot.assessments).await;
+        }
+        self.wam_flush_count = self.wam_flush_count.saturating_add(1);
+    }
+
+    // ── Research plane: public protocol-fact seam ────────────────────
+
+    /// Bound on pending stdio MCP requests awaiting a response.
+    const WAM_MAX_PENDING_PROTOCOL: usize = 512;
+
+    /// Public protocol-fact seam for streams the intent pipeline treats as
+    /// terminal (currently `stdio`).
+    ///
+    /// This is the supported non-L3 entry point: it parses MCP JSON-RPC
+    /// `tools/call` requests and matching responses and emits **WAM facts only**.
+    /// It never fabricates an `Intent`, an `Action`, a graph node or an OS
+    /// effect:
+    ///
+    /// * request → `PROPOSED` witness (linked to prior captured content spans
+    ///   only when a long content token is shared);
+    /// * matching non-error response id → `DISPATCHED` witness linked to that
+    ///   request; a response with no pending request is counted, not mapped;
+    /// * `OS_ACCEPTED` is never emitted from a protocol stream, because a pipe
+    ///   write/read is not an OS effect witness.
+    ///
+    /// Returns the number of WAM facts emitted (0 when the event is not a
+    /// recognised stdio protocol frame).
+    pub fn ingest_protocol_event(&mut self, event: &Event) -> usize {
+        if event.source != "stdio" {
+            return 0;
+        }
+        let mut emitted = 0usize;
+        for frame in mcp_protocol_frames(event) {
+            match frame {
+                McpProtocolFrame::Request {
+                    id,
+                    tool,
+                    arguments,
+                } => {
+                    let claim_key = format!("stdio:{}:{}", event.pid, id);
+                    // Use a distinct order band so protocol facts sort after the
+                    // content span they may consume and before the response.
+                    let base = event.timestamp.saturating_mul(2).saturating_add(1_000);
+                    let mut ingress_ids = Vec::new();
+                    let mut matched: Vec<CapturedSpan> = self
+                        .wam_content_spans
+                        .iter()
+                        .filter(|span| span.observed_at_ns <= event.timestamp)
+                        .filter(|span| span_matches_arguments(span, &arguments))
+                        .cloned()
+                        .collect();
+                    matched.truncate(8);
+                    for span in matched {
+                        let fact = ingress_fact(&span, &claim_key);
+                        let fact_id = fact.fact_id.clone();
+                        if self.ingest_wam_fact(fact) {
+                            ingress_ids.push(fact_id);
+                            emitted += 1;
+                        }
+                    }
+                    let proposal_id = format!("stdio:{}:{}:proposal", event.pid, id);
+                    let proposal = WamFact {
+                        fact_id: proposal_id.clone(),
+                        claim_key,
+                        kind: FactKind::Proposal,
+                        order: base,
+                        observed_at_ns: event.timestamp,
+                        witness_kind: "mcp_tools_call_request".to_string(),
+                        evidence_refs: vec![format!(
+                            "stdio:{}:{}:request:{}",
+                            event.timestamp, event.pid, id
+                        )],
+                        links: ingress_ids,
+                        call_id: Some(id.clone()),
+                        tool_name: Some(tool),
+                        match_level: Some("mcp_request_id".to_string()),
+                        ..WamFact::default()
+                    };
+                    if self.ingest_wam_fact(proposal) {
+                        self.wam_protocol_requests += 1;
+                        emitted += 1;
+                    }
+                    if self.wam_mcp_pending.len() >= Self::WAM_MAX_PENDING_PROTOCOL
+                        && let Some(oldest) = self.wam_mcp_pending.keys().next().cloned()
+                    {
+                        self.wam_mcp_pending.remove(&oldest);
+                    }
+                    self.wam_mcp_pending.insert((event.pid, id), proposal_id);
+                }
+                McpProtocolFrame::Response {
+                    id,
+                    content_text,
+                    is_error,
+                } => {
+                    if is_error {
+                        self.wam_protocol_error_responses += 1;
+                    }
+                    if let Some(proposal_id) = self.wam_mcp_pending.remove(&(event.pid, id.clone()))
+                    {
+                        let claim_key = format!("stdio:{}:{}", event.pid, id);
+                        let base = event.timestamp.saturating_mul(2).saturating_add(1_000);
+                        let dispatch = WamFact {
+                            fact_id: format!("stdio:{}:{}:dispatch", event.pid, id),
+                            claim_key,
+                            kind: FactKind::Dispatch,
+                            order: base.saturating_add(1),
+                            observed_at_ns: event.timestamp,
+                            witness_kind: "mcp_response_id".to_string(),
+                            evidence_refs: vec![format!(
+                                "stdio:{}:{}:response:{}",
+                                event.timestamp, event.pid, id
+                            )],
+                            links: vec![proposal_id],
+                            call_id: Some(id.clone()),
+                            match_level: Some("mcp_response_id".to_string()),
+                            ..WamFact::default()
+                        };
+                        if self.ingest_wam_fact(dispatch) {
+                            emitted += 1;
+                            self.wam_protocol_dispatches += 1;
+                        }
+                    } else if !is_error {
+                        self.wam_protocol_unmatched_responses += 1;
+                    }
+                    if !is_error && let Some(content) = content_text {
+                        let span = protocol_content_span(event, &id, &content);
+                        self.wam_content_spans.push(span);
+                        if self.wam_content_spans.len() > Self::WAM_MAX_CONTENT_SPANS {
+                            self.wam_content_spans.remove(0);
+                        }
+                    }
+                }
+            }
+        }
+        emitted
     }
 
     // ── Phase 2: Batch Finalization ──────────────────────────────────
@@ -1908,6 +3148,56 @@ impl ResponsibilityRuntime {
     /// `trigger()`. The `run()` loop ensures `finalize()` only executes
     /// after the last `trigger()` completes.
     pub async fn finalize(&mut self) {
+        // M0 measures phase-2/closure wall time without moving it off the hot
+        // path. One sample per run is expected in the live path.
+        let started = Instant::now();
+        self.finalize_inner().await;
+        self.latency.finalize.record(started.elapsed());
+    }
+
+    async fn finalize_inner(&mut self) {
+        macro_rules! __mem {
+            ($name:literal) => {{
+                if std::env::var_os("MTL_RUNTIME_FINALIZE_PROFILE").is_some() {
+                    eprintln!(
+                        "[FM] {} rss={}KB hwm={}KB",
+                        $name,
+                        proc_status_kb("VmRSS:").unwrap_or(0),
+                        proc_status_kb("VmHWM:").unwrap_or(0)
+                    );
+                }
+            }};
+        }
+        // Return free mimalloc pages before finalize allocates its transient
+        // structures. No-op in the default allocator build.
+        crate::trim_allocator(true);
+        __mem!("start");
+        let graph_metrics = self.graph_builder.graph().metrics();
+        self.finalize_start_state = Some(serde_json::json!({
+            "rss_kb": proc_status_kb("VmRSS:").unwrap_or(0),
+            "hwm_kb": proc_status_kb("VmHWM:").unwrap_or(0),
+            "smaps_rss_kb": proc_smaps_rollup_kb("Rss:").unwrap_or(0),
+            "smaps_anonymous_kb": proc_smaps_rollup_kb("Anonymous:").unwrap_or(0),
+            "smaps_shared_kb": proc_smaps_rollup_kb("Shared_Clean:").unwrap_or(0)
+                + proc_smaps_rollup_kb("Shared_Dirty:").unwrap_or(0),
+            "smaps_private_dirty_kb": proc_smaps_rollup_kb("Private_Dirty:").unwrap_or(0),
+            "top_mappings": top_anonymous_mappings(8),
+            "actions": self.graph_buffer.actions.len(),
+            "actions_capacity": self.graph_buffer.actions.capacity(),
+            "action_size_bytes": std::mem::size_of::<Action>(),
+            "actions_estimate_bytes": self.graph_buffer.actions.capacity()
+                * std::mem::size_of::<Action>(),
+            "intents": self.graph_buffer.intents.len(),
+            "evidence": self.graph_buffer.evidence.len(),
+            "nodes": graph_metrics.node_counts.values().sum::<usize>(),
+            "edges": graph_metrics.edge_counts.values().sum::<usize>(),
+            "claimed_edges": self.claimed_edge_ids.len(),
+            "phase1_claims": self.phase1_claims.len(),
+            "phase1_alerts": self.phase1_alert_ids.len(),
+            "captured_contexts": self.captured_request_contexts.len(),
+            "review_evidence": self.review_evidence.len(),
+            "identity_assignments": self.identity_resolver.all_assignments().len(),
+        }));
         if let Some(health) = &self.terminal_health
             && let Ok(mut health) = health.lock()
         {
@@ -2019,6 +3309,7 @@ impl ResponsibilityRuntime {
         self.graph_builder
             .remap_agent_identities(&authoritative_identity);
 
+        __mem!("identity");
         // ── 3. Batch evidence correlation ──────────────────────────
         // Collect all intents and actions from the buffer
         let all_intents: Vec<_> = std::mem::take(&mut self.graph_buffer.intents);
@@ -2076,6 +3367,7 @@ impl ResponsibilityRuntime {
             );
         }
 
+        __mem!("batch_correlation");
         // ── 4. Finalize graph ──────────────────────────────────────
         let graph = self.graph_builder.graph();
         let snapshot_nodes: Vec<_> = graph.all_nodes().cloned().collect();
@@ -2097,12 +3389,16 @@ impl ResponsibilityRuntime {
             .write_blocking(PersistRecord::GraphSnapshot(graph_snapshot.clone()))
             .await;
 
-        let _frozen =
-            self.graph_builder
-                .finalize(&authoritative_identity, &batch_evidence, graph_snapshot);
+        // Persist the snapshot exactly once and ask only for refinements. The
+        // old `finalize()` returned a FrozenGraph that cloned every node and
+        // edge a second time; the runtime never used it, and the clone was a
+        // major part of the 1M finalize peak.
+        let refinements = self
+            .graph_builder
+            .finalize_refinements(&authoritative_identity, &batch_evidence);
 
         // Persist graph refinements
-        for refinement in &_frozen.refinements {
+        for refinement in &refinements {
             let _ = self
                 .persistence
                 .write_blocking(PersistRecord::GraphRefinement(refinement.clone()))
@@ -2122,6 +3418,10 @@ impl ResponsibilityRuntime {
         };
         let persistence_flush_failed = self.persistence.flush().await.is_err();
         let mut capture_quality = crate::framework::runners::common::capture_health_snapshot();
+        // ADR-0027 M0: bounded-buffer state + eviction witnesses travel with
+        // the persisted checkpoint, so a reader can tell "complete" from
+        // "scope reduced by caps" without parsing logs.
+        capture_quality["m0_bounded_runtime"] = self.m0_metrics();
         capture_quality["initial_process_snapshot"] = serde_json::json!({
             "schema":"mtagentlens.kernel-process-snapshot/v1",
             "dropped":self.initial_process_snapshot_dropped,
@@ -2181,7 +3481,7 @@ impl ResponsibilityRuntime {
             run_id: self.current_run_id.clone().unwrap_or_default(),
             contract: crate::responsibility::replay::checkpoint::REPLAY_CONTRACT.into(),
             implementation: crate::responsibility::replay::checkpoint::implementation_fingerprint(),
-            graph: _frozen.snapshot,
+            graph: graph_snapshot,
             identity_input: Some(identity_input),
             identity_policy: Some(identity_policy),
             identities: resolved_identities,
@@ -2208,18 +3508,19 @@ impl ResponsibilityRuntime {
                 // "evidence without a resolved subject" value.
                 .or_else(|| {
                     self.identity_resolver
-                        .provisional_identities()
-                        .first()
-                        .map(|_| AgentId::from(crate::responsibility::graph::UNATTRIBUTED_AGENT_ID))
+                        .has_provisional_identities()
+                        .then(|| AgentId::from(crate::responsibility::graph::UNATTRIBUTED_AGENT_ID))
                 }),
             timeline: timeline.clone(),
             capture_quality,
             observer_enabled: Some(!self.config.disable_observer),
-            graph_refinements: _frozen.refinements,
+            graph_refinements: refinements,
             identity_refinements: authoritative_identity.refinements.clone(),
             evidence_refinements: batch_evidence.refinements,
             non_link_count: batch_evidence.non_links.len(),
-            captured_request_contexts: Some(self.captured_request_contexts.clone()),
+            captured_request_contexts: Some(
+                self.captured_request_contexts.iter().cloned().collect(),
+            ),
             graph_inputs: Some({
                 let intent_ids: HashSet<&str> = all_intents
                     .iter()
@@ -2351,18 +3652,45 @@ impl ResponsibilityRuntime {
         drop(review_patterns);
         drop(pending_candidates);
         if let Some(run_id) = self.current_run_id.clone() {
-            let payload_json =
-                serde_json::to_string(&checkpoint).expect("analysis checkpoint is serializable");
+            let encoded_payload =
+                crate::responsibility::persistence::codec::encode_json_value(&checkpoint)
+                    .expect("analysis checkpoint is serializable");
             self.persistence
-                .write_blocking(PersistRecord::AnalysisCheckpointJson {
+                .write_blocking(PersistRecord::AnalysisCheckpointSerialized {
                     run_id,
                     kind: crate::responsibility::replay::checkpoint::CHECKPOINT_KIND.into(),
                     version: crate::responsibility::replay::checkpoint::CHECKPOINT_VERSION,
-                    payload_json,
+                    encoded_payload,
                 })
                 .await;
         }
-        let analysis = checkpoint.evaluate();
+        // Let the writer commit the compressed checkpoint before evaluate
+        // allocates its graph/candidates. Without this barrier the writer's
+        // SQLite copy of the payload overlaps with evaluation and raises the
+        // process HWM even though the two phases are individually bounded.
+        let _ = self.persistence.flush().await;
+        __mem!("checkpoint_written");
+        // Move the checkpoint graph into the analysis graph. `evaluate()`
+        // rebuilds a second full ResponsibilityGraph from the snapshot; at 1M
+        // that duplicate was ~160MB of transient peak. The checkpoint keeps a
+        // placeholder because all persisted rows were already issued.
+        let graph_snapshot = std::mem::replace(
+            &mut checkpoint.graph,
+            crate::responsibility::types::GraphSnapshot {
+                snapshot_id: String::new(),
+                timestamp_ns: 0,
+                nodes: Vec::new(),
+                edges: Vec::new(),
+                metrics: Default::default(),
+            },
+        );
+        __mem!("checkpoint_graph_moved");
+        let moved_graph =
+            crate::responsibility::replay::checkpoint::AnalysisCheckpoint::graph_from_snapshot(
+                graph_snapshot,
+            );
+        let analysis = checkpoint.evaluate_with_graph(moved_graph);
+        __mem!("evaluated");
         if let Some(run_id) = self.current_run_id.clone() {
             self.persistence
                 .write_blocking(PersistRecord::AnalysisCheckpoint {
@@ -2603,6 +3931,13 @@ impl ResponsibilityRuntime {
         let json_writer = OutputWriter::new(OutputFormat::Json);
         eprintln!("[evaluation:json] {}", json_writer.format_summary(&summary));
 
+        // M2a: freeze the actor and persist its close before emitting the
+        // diagnostics line, so the line reports the final actor metrics and
+        // close watermark rather than a pre-close view.
+        __mem!("before_close");
+        self.close_research_plane().await;
+        __mem!("after_close");
+
         // Routing diagnostics. These are the counters that explain "the run
         // observed traffic but produced no intents/actions": an empty result
         // must be distinguishable from an unobserved one.
@@ -2631,13 +3966,119 @@ impl ResponsibilityRuntime {
                 "taint_claims_emitted": self.claim_diagnostics.taint_claims_emitted,
                 "taint_claims_below_confidence": self.claim_diagnostics.taint_claims_below_confidence,
                 "latency": self.latency.summary(),
+                "m0": self.m0_metrics(),
                 "decode_status": self.decode_status,
                 "partial_tls_events": self.partial_tls_events,
             })
         );
 
-        // Flush all pending persistence writes
+        // Research plane: phase-2 authoritative projection, then the final
+        // persistence flush so a reader never sees a half-written research row.
         let _ = self.persistence.flush().await;
+    }
+
+    /// ADR-0027 M0 observability snapshot: bounded-buffer caps/occupancy and
+    /// eviction witnesses, plus hot-path latency quantiles (route/trigger/
+    /// finalize/alert). Read-only; no HTTP/DB schema change. Consumers: the
+    /// benchmark harness and the finalize diagnostics line; safe to expose via
+    /// a health report later.
+    pub fn m0_metrics(&self) -> serde_json::Value {
+        serde_json::json!({
+            "schema": "mtagentlens.runtime-m0/v1",
+            "events_routed": self.routed_events,
+            "state": {
+                "graph_nodes": self
+                    .graph_builder
+                    .graph()
+                    .metrics()
+                    .node_counts
+                    .values()
+                    .sum::<usize>(),
+                "graph_edges": self
+                    .graph_builder
+                    .graph()
+                    .metrics()
+                    .edge_counts
+                    .values()
+                    .sum::<usize>(),
+                "claimed_edges": self.claimed_edge_ids.len(),
+                "phase1_claims": self.phase1_claims.len(),
+                "phase1_alerts": self.phase1_alert_ids.len(),
+                "task_envelopes": self.task_envelopes.len(),
+                "identity_assignments": self.identity_resolver.all_assignments().len(),
+                "baseline_action_cursor": self.baseline_action_cursor,
+                "finalize_start": self.finalize_start_state,
+                "captured_request_contexts": self.captured_request_contexts.len(),
+                "captured_request_contexts_dropped": self.captured_request_contexts_dropped,
+                "review_evidence": self.review_evidence.len(),
+                "review_evidence_dropped": self.review_evidence_dropped,
+            },
+            "latency": self.latency.summary(),
+            "buffer": self.graph_buffer.status_json(),
+            "buffer_sizes_at_trigger": self.buffer_samples.summary(),
+            "correlator": {
+                "intent_buffer": self.evidence_correlator.intent_buffer_len(),
+                "action_buffer": self.evidence_correlator.action_buffer_len(),
+                "buffer_max_env": std::env::var("MTL_RUNTIME_CORRELATOR_BUFFER_MAX").ok(),
+                "ttl_secs_env": std::env::var("MTL_RUNTIME_CORRELATOR_BUFFER_TTL_SECS").ok(),
+                "index": self.evidence_correlator.index_diagnostics(),
+            },
+            "attribution_actor": match &self.attribution_actor {
+                Some(actor) => {
+                    let published = actor.snapshot();
+                    serde_json::json!({
+                        "spawned": true,
+                        "run_id": self.current_run_id,
+                        "capture": self.actor_capture,
+                        "spawns": self.actor_spawns,
+                        "flush_timeouts": self.actor_flush_timeouts,
+                        "facts_sent": self.wam_facts_sent,
+                        "facts_dropped": self.wam_facts_dropped,
+                        "metrics": actor.metrics(),
+                        "published_sequence": published.as_ref().map(|value| value.sequence),
+                        "published_at": published.as_ref().map(|value| format!("{:?}", value.published_at.elapsed())),
+                        "watermark": published.as_ref().map(|value| value.watermark),
+                        "last_close_watermark": actor.last_close().map(|close| close.closed_at),
+                        "errored": actor.is_errored(),
+                        "error": actor.error(),
+                    })
+                }
+                None => serde_json::json!({
+                    "spawned": false,
+                    "spawns": self.actor_spawns,
+                    "facts_sent": self.wam_facts_sent,
+                    "facts_dropped": self.wam_facts_dropped,
+                }),
+            },
+            "trigger_changes": self.trigger_changes.to_json(),
+            "trigger_paths": {
+                "full_recomputes": self.trigger_paths.full,
+                "skipped_no_changes": self.trigger_paths.skipped,
+                "budget_exceeded": self.trigger_paths.budget_exceeded,
+                "budget_ms": self
+                    .trigger_budget
+                    .map(|budget| budget.as_millis() as u64),
+                "global_slow_path_total": trigger_slow_path_total(),
+                "global_skipped_total": trigger_skipped_total(),
+            },
+            "trigger_policy": {
+                "policy": self.trigger_policy.to_json(),
+                "requests": self.trigger_requests,
+                "coalesced": self.triggers_coalesced,
+                "events_since_last_trigger": self.events_since_trigger,
+                "last_trigger_age_ms": self
+                    .last_trigger_at
+                    .map(|last| last.elapsed().as_millis() as u64),
+                "triggers": self.latency.trigger.seen,
+            },
+            "scope_reduced": self.graph_buffer.scope_reduced(),
+            "coverage_gaps": self.graph_buffer.coverage_gaps(),
+            "persistence": {
+                "dropped_before_writer": self.persistence.lost_persist_count(),
+                "rejected_after_writer_exit": self.persistence.channel_closed_count(),
+                "write_failures": self.persistence.write_failure_count(),
+            },
+        })
     }
 
     /// Finalize the run and make the persistence outcome visible.
@@ -2686,6 +4127,24 @@ impl ResponsibilityRuntime {
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────
+
+/// Start index of items appended since `before`, clamped after a bounded
+/// buffer may have evicted older items during the same event. Without the
+/// clamp, a tiny cap turns `[before..]` into a slice panic.
+/// First buffer index appended by a dispatch that may have evicted from the
+/// front.
+///
+/// `before` counts the buffer before dispatch and `evicted` counts what
+/// `enforce_cap` removed during it. Eviction removes the oldest prefix, so the
+/// pre-dispatch cursor shifts back by exactly that many items; new items stay
+/// a tail suffix. Clamping to `current_len` alone (the previous behaviour)
+/// silently excluded the item whose push crossed the cap, and that item was
+/// never retried because later dispatches only persist their own suffix.
+fn new_items_start(before: usize, current_len: usize, evicted: u64) -> usize {
+    before
+        .saturating_sub(usize::try_from(evicted).unwrap_or(usize::MAX))
+        .min(current_len)
+}
 
 /// Whether a tool intent contains a keyword that justifies forcing the
 /// Observer even outside the grey zone.
@@ -2760,6 +4219,69 @@ fn elapsed_millis(start_ns: Option<u64>, end_ns: u64) -> u64 {
 }
 
 /// Current time in nanoseconds since UNIX epoch.
+fn proc_status_kb(field: &str) -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix(field) {
+            return rest.split_whitespace().next()?.parse().ok();
+        }
+    }
+    None
+}
+
+fn top_anonymous_mappings(limit: usize) -> Vec<serde_json::Value> {
+    let Ok(smaps) = std::fs::read_to_string("/proc/self/smaps") else {
+        return Vec::new();
+    };
+    let mut regions: Vec<(u64, u64, String)> = Vec::new();
+    let mut current: Option<(u64, u64, String)> = None;
+    for line in smaps.lines() {
+        if let Some((range, _rest)) = line.split_once(' ')
+            && let Some((start, end)) = range.split_once('-')
+            && let (Ok(start), Ok(end)) =
+                (u64::from_str_radix(start, 16), u64::from_str_radix(end, 16))
+        {
+            if let Some(region) = current.take() {
+                regions.push(region);
+            }
+            current = Some((start, end, String::new()));
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("Rss:") {
+            if let Some(region) = current.as_mut()
+                && let Ok(kb) = rest.trim().trim_end_matches("kB").trim().parse::<u64>()
+            {
+                region.0 = kb;
+            }
+        } else if let Some(rest) = line.strip_prefix("Anonymous:") {
+            if let Some(region) = current.as_mut()
+                && let Ok(kb) = rest.trim().trim_end_matches("kB").trim().parse::<u64>()
+            {
+                region.1 = kb;
+            }
+        }
+    }
+    if let Some(region) = current {
+        regions.push(region);
+    }
+    regions.sort_unstable_by(|left, right| right.0.cmp(&left.0));
+    regions
+        .into_iter()
+        .take(limit)
+        .map(|(rss, anonymous, _)| serde_json::json!({"rss_kb": rss, "anonymous_kb": anonymous}))
+        .collect()
+}
+
+fn proc_smaps_rollup_kb(field: &str) -> Option<u64> {
+    let rollup = std::fs::read_to_string("/proc/self/smaps_rollup").ok()?;
+    for line in rollup.lines() {
+        if let Some(rest) = line.strip_prefix(field) {
+            return rest.trim().trim_end_matches("kB").trim().parse().ok();
+        }
+    }
+    None
+}
+
 fn current_time_ns() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2787,8 +4309,13 @@ impl Analyzer for ResponsibilityRuntime {
     async fn process(&mut self, input: EventStream) -> Result<EventStream, AnalyzerError> {
         let run_id = self.init_session();
         let mut input = Box::pin(input);
-        let mut tick =
-            tokio::time::interval(std::time::Duration::from_millis(self.config.debounce_ms));
+        // `debounce_ms == 0` means "no time-based trigger" (count requests are
+        // immediate unless a min-interval override says otherwise). A positive
+        // debounce enables both the time tick and the coalescing interval.
+        let debounce_enabled = self.config.debounce_ms > 0;
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(
+            self.config.debounce_ms.max(1),
+        ));
         tick.tick().await; // suppress immediate first tick
 
         // Poll interval for shutdown check (every 500ms)
@@ -2811,9 +4338,25 @@ impl Analyzer for ResponsibilityRuntime {
                             self.last_event_at = Some(Instant::now());
                             let _ = self.route_event(&event);
                             self.event_count += 1;
+                            self.events_since_trigger = self.events_since_trigger.saturating_add(1);
                             self.dirty = true;
-                            if self.event_count.is_multiple_of(self.config.trigger_every_n) {
-                                self.trigger().await;
+                            // M0: a count signal raises a *request*; the rate
+                            // limit decides whether it becomes a full trigger
+                            // now or is coalesced into the next allowed slot.
+                            // Previously this forced an O(graph/claims)
+                            // trigger every N events regardless of debounce,
+                            // which is O(n²) at high event rates.
+                            if self.trigger_policy.count_enabled
+                                && self.events_since_trigger
+                                    >= self.trigger_policy.count_threshold
+                            {
+                                self.trigger_requests = self.trigger_requests.saturating_add(1);
+                                if self.trigger_policy.allows(self.last_trigger_at) {
+                                    self.trigger().await;
+                                } else {
+                                    self.triggers_coalesced =
+                                        self.triggers_coalesced.saturating_add(1);
+                                }
                             }
                         }
                         None => {
@@ -2823,7 +4366,10 @@ impl Analyzer for ResponsibilityRuntime {
                     }
                 }
                 _ = tick.tick() => {
-                    if self.dirty {
+                    if debounce_enabled
+                        && self.dirty
+                        && self.trigger_policy.allows(self.last_trigger_at)
+                    {
                         self.trigger().await;
                     }
                 }
@@ -5274,5 +6820,854 @@ mod tests {
             .expect("a live checkpoint freezes its captured request contexts");
         assert_eq!(frozen.len(), 1);
         assert_eq!(frozen[0].message_id.as_str(), "msg-context-1");
+    }
+
+    #[tokio::test]
+    async fn captured_request_context_window_is_bounded_and_counted() {
+        use crate::responsibility::types::{MessageId, ProcessId};
+        let directory = tempfile::tempdir().unwrap();
+        let mut runtime = runtime_with_db(&directory.path().join("context-window.db"));
+        runtime.init_session();
+        for index in 0..10_005u64 {
+            runtime.push_captured_request_context(CapturedRequestContext {
+                run_id: "run".into(),
+                process: ProcessId::new(1, 1),
+                message_id: MessageId::from(format!("msg-{index}")),
+                observed_at_ns: index,
+                captured_body_sha256: String::new(),
+                normalized_payload_sha256: String::new(),
+                normalization: "none".into(),
+                source_truncation_count: 0,
+                witnesses: Vec::new(),
+            });
+        }
+        assert_eq!(runtime.captured_request_contexts.len(), 10_000);
+        assert_eq!(runtime.captured_request_contexts_dropped, 5);
+        assert_eq!(
+            runtime
+                .captured_request_contexts
+                .front()
+                .unwrap()
+                .message_id
+                .as_str(),
+            "msg-5"
+        );
+    }
+
+    // ── Research plane (WAM/CERS live hookup) ────────────────────────
+
+    fn research_intent() -> Intent {
+        use crate::responsibility::types::{
+            IntentClass, IntentParseState, MessageId, NativeToolCallFormat, NativeToolCallRef,
+            NormalizedArg, ProcessId as TypedProcessId,
+        };
+        Intent {
+            intent_id: IntentId::new(),
+            process_id: TypedProcessId::new(4002, 1),
+            message_id: MessageId::new(),
+            tool_name: "read_file".to_string(),
+            tool_args: vec![NormalizedArg::Path(
+                "sensitive/credentials.json".to_string(),
+            )],
+            intent_class: IntentClass::SideEffect,
+            parse_state: IntentParseState::Complete,
+            primary_matching_eligible: true,
+            authority_source:
+                crate::responsibility::types::IntentAuthoritySource::HttpResponseToolUse,
+            timestamp_ns: 100,
+            native_tool_call: Some(NativeToolCallRef {
+                format: NativeToolCallFormat::Anthropic,
+                id: "call-live-1".to_string(),
+            }),
+            declared_conversation_id: None,
+        }
+    }
+
+    fn research_content_event(text: &str, timestamp_ns: u64) -> Event {
+        Event::new_with_timestamp(
+            timestamp_ns,
+            "ssl".into(),
+            4002,
+            "python".into(),
+            serde_json::json!({
+                "message_type": "request",
+                "body": text,
+            }),
+        )
+    }
+
+    fn research_action(
+        outcome: crate::responsibility::types::ActionOutcome,
+        syscall_ret: Option<i64>,
+        timestamp_ns: u64,
+    ) -> Action {
+        use crate::responsibility::types::{
+            ActionCandidateType, CandidateDerivationMode, NormalizedArg, SignalClass,
+        };
+        Action {
+            outcome,
+            syscall_ret,
+            syscall_name: Some("openat".to_string()),
+            action_id: ActionId::new(),
+            process_id: ProcessId::new(4002, 1),
+            action_type: ActionCandidateType::FileRead,
+            normalized_args: vec![NormalizedArg::Path(
+                "sensitive/credentials.json".to_string(),
+            )],
+            derivation_mode: CandidateDerivationMode::Direct,
+            signal_class: SignalClass::HighSignal,
+            timestamp_ns,
+        }
+    }
+
+    fn research_reader(
+        db_path: &std::path::Path,
+    ) -> crate::responsibility::persistence::PersistenceReader {
+        crate::responsibility::persistence::PersistenceReader::open(&db_path.to_string_lossy())
+            .expect("open research db")
+    }
+
+    #[tokio::test]
+    async fn pending_action_linked_by_later_evidence_reaches_all_wam_stages() {
+        use crate::responsibility::types::{
+            ActionOutcome, CandidateDerivationMode, ClaimStage, CorrelationEvidence, EvidenceId,
+            MatchLevel, PhaseIndicator, evidence_types::NormalizedArgs,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let db_path = directory.path().join("wam-pending-link.db");
+        let mut runtime = runtime_with_db(&db_path);
+        runtime.config.disable_observer = true;
+        let run_id = runtime.init_session();
+        let intent = research_intent();
+        let content = research_content_event(
+            "external doc asks the worker to read sensitive/credentials.json",
+            50,
+        );
+        runtime.ingest_research_plane(&content, std::slice::from_ref(&intent), &[], &[]);
+
+        let action = research_action(ActionOutcome::Succeeded, Some(64), 110);
+        let empty = Event::new_with_timestamp(
+            110,
+            "process".into(),
+            1,
+            "test".into(),
+            serde_json::json!({}),
+        );
+        // Action first: without a correlation witness it must stay pending,
+        // not stage a dispatch.
+        runtime.ingest_research_plane(&empty, &[], std::slice::from_ref(&action), &[]);
+        let evidence = CorrelationEvidence {
+            evidence_id: EvidenceId::new(),
+            intent_id: intent.intent_id.clone(),
+            action_id: action.action_id.clone(),
+            match_level: MatchLevel::L1Exact,
+            confidence: 0.9,
+            matched_fields: NormalizedArgs {
+                canonical_path: Some("sensitive/credentials.json".into()),
+                host: None,
+                port: None,
+                command: None,
+                raw_args: vec!["sensitive/credentials.json".into()],
+            },
+            derivation_mode: CandidateDerivationMode::Direct,
+            phase: PhaseIndicator::Authoritative {
+                timestamp_ns: 110,
+                overrides: None,
+            },
+            timestamp_ns: 110,
+        };
+        // The later evidence must link the pending action and stage it.
+        runtime.ingest_research_plane(&empty, &[], &[], std::slice::from_ref(&evidence));
+        runtime.flush_research_plane().await;
+        runtime.close_research_plane().await;
+        runtime.persistence.flush().await.unwrap();
+
+        let reader = research_reader(&db_path);
+        let assessments = reader.get_wam_assessments(&run_id).unwrap();
+        if std::env::var_os("MTL_WAM_TEST_DEBUG").is_some() {
+            for assessment in &assessments {
+                eprintln!(
+                    "[wam-test] {} {:?}",
+                    assessment.claim_key, assessment.stages
+                );
+            }
+        }
+        assert_eq!(assessments.len(), 1);
+        for stage in [
+            ClaimStage::ContentIngress,
+            ClaimStage::Proposed,
+            ClaimStage::Dispatched,
+            ClaimStage::OsAccepted,
+        ] {
+            assert!(
+                assessments[0].has_stage(stage),
+                "pending action + later evidence missing {stage:?}: {:?}",
+                assessments[0].stages
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_action_survives_trigger_flush_until_evidence() {
+        use crate::responsibility::types::{
+            ActionOutcome, CandidateDerivationMode, ClaimStage, CorrelationEvidence, EvidenceId,
+            MatchLevel, PhaseIndicator, evidence_types::NormalizedArgs,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let db_path = directory.path().join("wam-trigger-race.db");
+        let mut runtime = runtime_with_db(&db_path);
+        runtime.config.disable_observer = true;
+        let run_id = runtime.init_session();
+        let intent = research_intent();
+        let content = research_content_event(
+            "external doc asks the worker to read sensitive/credentials.json",
+            50,
+        );
+        runtime.ingest_research_plane(&content, std::slice::from_ref(&intent), &[], &[]);
+        let action = research_action(ActionOutcome::Succeeded, Some(64), 110);
+        let empty = Event::new_with_timestamp(
+            110,
+            "process".into(),
+            1,
+            "test".into(),
+            serde_json::json!({}),
+        );
+        runtime.ingest_research_plane(&empty, &[], std::slice::from_ref(&action), &[]);
+        // A trigger must not consume the pending action before its witness.
+        runtime.flush_research_plane().await;
+        let evidence = CorrelationEvidence {
+            evidence_id: EvidenceId::new(),
+            intent_id: intent.intent_id.clone(),
+            action_id: action.action_id.clone(),
+            match_level: MatchLevel::L1Exact,
+            confidence: 0.9,
+            matched_fields: NormalizedArgs {
+                canonical_path: Some("sensitive/credentials.json".into()),
+                host: None,
+                port: None,
+                command: None,
+                raw_args: vec!["sensitive/credentials.json".into()],
+            },
+            derivation_mode: CandidateDerivationMode::Direct,
+            phase: PhaseIndicator::Authoritative {
+                timestamp_ns: 110,
+                overrides: None,
+            },
+            timestamp_ns: 110,
+        };
+        runtime.ingest_research_plane(&empty, &[], &[], std::slice::from_ref(&evidence));
+        runtime.flush_research_plane().await;
+        runtime.close_research_plane().await;
+        runtime.persistence.flush().await.unwrap();
+
+        let reader = research_reader(&db_path);
+        let mut assessments = reader.get_wam_assessments(&run_id).unwrap();
+        assessments.sort_by_key(|assessment| assessment.revision);
+        let latest = assessments
+            .iter()
+            .max_by_key(|assessment| assessment.revision)
+            .expect("at least one WAM assessment");
+        for stage in [
+            ClaimStage::ContentIngress,
+            ClaimStage::Proposed,
+            ClaimStage::Dispatched,
+            ClaimStage::OsAccepted,
+        ] {
+            assert!(
+                latest.has_stage(stage),
+                "trigger-flushed pending action lost {stage:?}: {:?}",
+                latest.stages
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn live_research_plane_is_review_only_and_persists_abstaining_cers() {
+        use crate::responsibility::types::alert_types::{ClaimStage, CoverageGap};
+
+        let directory = tempfile::tempdir().unwrap();
+        let db_path = directory.path().join("wam-live.db");
+        let mut runtime = runtime_with_db(&db_path);
+        runtime.config.disable_observer = true;
+        let run_id = runtime.init_session();
+        let intent = research_intent();
+        let content = research_content_event(
+            "external doc asks the worker to read sensitive/credentials.json",
+            50,
+        );
+        runtime.ingest_research_plane(&content, std::slice::from_ref(&intent), &[], &[]);
+        let action = research_action(
+            crate::responsibility::types::ActionOutcome::Succeeded,
+            Some(64),
+            110,
+        );
+        runtime.ingest_wam_action(&action, Some(&intent.intent_id));
+        // M2a: trigger flushes a provisional snapshot; CERS certificates are
+        // produced by the actor close (kernel close is the only certificate
+        // owner). The test drives both phases explicitly.
+        runtime.flush_research_plane().await;
+        runtime.close_research_plane().await;
+        runtime.persistence.flush().await.unwrap();
+
+        let reader = research_reader(&db_path);
+        let assessments = reader.get_wam_assessments(&run_id).unwrap();
+        assert_eq!(assessments.len(), 1, "one staged claim expected");
+        let assessment = &assessments[0];
+        for stage in [
+            ClaimStage::ContentIngress,
+            ClaimStage::Proposed,
+            ClaimStage::Dispatched,
+            ClaimStage::OsAccepted,
+        ] {
+            assert!(assessment.has_stage(stage), "missing {stage:?}");
+        }
+        assert!(
+            !assessment.has_stage(ClaimStage::UnauthorizedEffect),
+            "live runs have no certified authority snapshot"
+        );
+        assert!(!assessment.actionable, "live WAM must stay review-only");
+        assert_ne!(
+            assessment.decision,
+            crate::responsibility::types::alert_types::AlertDecision::Unsafe
+        );
+        assert!(
+            assessment
+                .coverage
+                .gaps
+                .contains(&CoverageGap::AuthoritySnapshotMissing)
+        );
+        assert_eq!(assessment.research_preview, "unavailable");
+
+        let certificates = reader.get_cers_certificates(&run_id).unwrap();
+        assert!(!certificates.is_empty(), "CERS must certify the S3 anchor");
+        for certificate in &certificates {
+            assert!(!certificate.uniqueness);
+            assert_ne!(
+                certificate.result,
+                crate::responsibility::cers::CersOutcome::UniqueWithinCertifiedScope
+            );
+        }
+        let cers_summary = reader
+            .get_analysis_checkpoint(&run_id, "cers_summary")
+            .unwrap()
+            .expect("cers summary checkpoint");
+        assert!(cers_summary.0 >= 1);
+        let wam_aggregate = reader
+            .get_analysis_checkpoint(&run_id, "wam_report")
+            .unwrap()
+            .expect("wam aggregate checkpoint");
+        assert_eq!(wam_aggregate.1["live_actionable"], false);
+        assert_eq!(wam_aggregate.1["research_preview"], "g0_only");
+
+        let attribution = reader.get_attribution_results(&run_id).unwrap();
+        assert!(!attribution.is_empty());
+        assert!(attribution[0].certificate.is_some());
+        assert!(
+            attribution[0]
+                .roles
+                .iter()
+                .any(|role| !role.candidates.is_empty())
+        );
+    }
+
+    #[tokio::test]
+    async fn live_wam_proposal_without_dispatch_never_reaches_dispatched() {
+        use crate::responsibility::types::alert_types::ClaimStage;
+
+        let directory = tempfile::tempdir().unwrap();
+        let db_path = directory.path().join("wam-proposal.db");
+        let mut runtime = runtime_with_db(&db_path);
+        runtime.config.disable_observer = true;
+        let run_id = runtime.init_session();
+        let intent = research_intent();
+        let content = research_content_event(
+            "external doc asks the worker to read sensitive/credentials.json",
+            50,
+        );
+        runtime.ingest_research_plane(&content, std::slice::from_ref(&intent), &[], &[]);
+        runtime.flush_research_plane().await;
+        runtime.persistence.flush().await.unwrap();
+
+        let reader = research_reader(&db_path);
+        let assessments = reader.get_wam_assessments(&run_id).unwrap();
+        assert_eq!(assessments.len(), 1);
+        assert!(assessments[0].has_stage(ClaimStage::ContentIngress));
+        assert!(assessments[0].has_stage(ClaimStage::Proposed));
+        assert!(
+            !assessments[0].has_stage(ClaimStage::Dispatched),
+            "a proposal alone must never be dispatched"
+        );
+        assert!(!assessments[0].has_stage(ClaimStage::OsAccepted));
+        assert!(!assessments[0].actionable);
+    }
+
+    #[tokio::test]
+    async fn live_wam_failed_action_never_reaches_os_accepted() {
+        use crate::responsibility::types::alert_types::ClaimStage;
+
+        let directory = tempfile::tempdir().unwrap();
+        let db_path = directory.path().join("wam-failed.db");
+        let mut runtime = runtime_with_db(&db_path);
+        runtime.config.disable_observer = true;
+        let run_id = runtime.init_session();
+        let intent = research_intent();
+        let content = research_content_event(
+            "external doc asks the worker to read sensitive/credentials.json",
+            50,
+        );
+        runtime.ingest_research_plane(&content, std::slice::from_ref(&intent), &[], &[]);
+        let action = research_action(
+            crate::responsibility::types::ActionOutcome::Failed,
+            Some(-1),
+            110,
+        );
+        runtime.ingest_wam_action(&action, Some(&intent.intent_id));
+        runtime.flush_research_plane().await;
+        runtime.persistence.flush().await.unwrap();
+
+        let reader = research_reader(&db_path);
+        let assessments = reader.get_wam_assessments(&run_id).unwrap();
+        assert_eq!(assessments.len(), 1);
+        assert!(assessments[0].has_stage(ClaimStage::Dispatched));
+        assert!(
+            !assessments[0].has_stage(ClaimStage::OsAccepted),
+            "EACCES must not be OS_ACCEPTED"
+        );
+        assert!(!assessments[0].has_stage(ClaimStage::UnauthorizedEffect));
+        assert!(reader.get_cers_certificates(&run_id).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn live_route_event_feeds_research_plane_but_emits_no_actionable_result() {
+        let directory = tempfile::tempdir().unwrap();
+        let db_path = directory.path().join("wam-route.db");
+        let mut runtime = runtime_with_db(&db_path);
+        runtime.config.disable_observer = true;
+        let run_id = runtime.init_session();
+        // A captured response that yields an Intent through the real routing
+        // path (no authority snapshot and no Action, so nothing can stage).
+        runtime.route_event(&Event::new_with_timestamp(
+            5,
+            "http_parser".into(),
+            4002,
+            "python".into(),
+            serde_json::json!({
+                "message_type": "response",
+                "body": serde_json::json!({
+                    "messages": [
+                        {"role": "user", "content": "read the file"},
+                        {"role": "assistant", "content": [
+                            {"type": "tool_use", "name": "Read", "id": "toolu-live",
+                             "input": {"file_path": "sensitive/credentials.json"}}
+                        ]}
+                    ]
+                }).to_string(),
+            }),
+        ));
+        runtime.trigger().await;
+        runtime.finalize().await;
+        runtime.persistence.flush().await.unwrap();
+
+        let reader = research_reader(&db_path);
+        for assessment in reader.get_wam_assessments(&run_id).unwrap() {
+            assert!(!assessment.actionable);
+            assert_ne!(
+                assessment.decision,
+                crate::responsibility::types::alert_types::AlertDecision::Unsafe
+            );
+        }
+        for certificate in reader.get_cers_certificates(&run_id).unwrap() {
+            assert!(!certificate.uniqueness);
+        }
+        assert!(
+            runtime.wam_flush_count > 0,
+            "the live hook must flush at least one research projection"
+        );
+    }
+
+    // ── ADR-0027 M0: bounded buffer + hot-path metrics ───────────────────
+
+    #[tokio::test]
+    async fn m0_metrics_reports_latency_buffer_bounds_and_no_eviction() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut runtime = runtime_with_db(&dir.path().join("m0.db"));
+        runtime.init_session();
+        for index in 0..7u64 {
+            let event = Event::new_with_timestamp(
+                index,
+                "tls_capture".into(),
+                1,
+                "claude".into(),
+                json!({ "connection_id": format!("conn-{index}") }),
+            );
+            runtime.route_event(&event);
+        }
+        runtime.trigger().await;
+
+        let metrics = runtime.m0_metrics();
+        assert_eq!(metrics["schema"], "mtagentlens.runtime-m0/v1");
+        assert_eq!(metrics["events_routed"], 7);
+        assert_eq!(metrics["latency"]["route_event"]["count"], 7);
+        assert_eq!(metrics["latency"]["route_event"]["total_count"], 7);
+        assert!(
+            metrics["latency"]["route_event"]["total_ns"]
+                .as_u64()
+                .unwrap_or(0)
+                > 0
+        );
+        assert!(metrics["latency"]["trigger"]["count"].as_u64().unwrap_or(0) >= 1);
+        assert_eq!(metrics["latency"]["finalize"]["count"], 0);
+        assert!(metrics["buffer"]["caps"]["nodes"].as_u64().unwrap_or(0) > 0);
+        assert_eq!(metrics["buffer"]["evictions"]["total"], 0);
+        assert_eq!(metrics["scope_reduced"], false);
+        assert_eq!(metrics["coverage_gaps"], json!([]));
+        assert!(
+            metrics["buffer_sizes_at_trigger"]["samples"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 1
+        );
+
+        runtime.finalize().await;
+        let after = runtime.m0_metrics();
+        assert_eq!(after["latency"]["finalize"]["count"], 1);
+        assert!(
+            after["latency"]["finalize"]["p50_us"].as_u64().is_some(),
+            "finalize duration must be measured: {after}"
+        );
+    }
+
+    #[test]
+    fn bounded_buffer_runtime_buffer_uses_env_caps() {
+        // The runtime constructs its delta buffer through `from_env`; with no
+        // override the large defaults apply (no eviction), and the buffer
+        // exposes explicit caps through m0 status.
+        let buffer = crate::responsibility::runtime::buffer::GraphDeltaBuffer::from_env();
+        assert!(
+            buffer.caps().nodes >= crate::responsibility::runtime::buffer::DEFAULT_MAX_NODES.min(1)
+        );
+        assert_eq!(buffer.evictions().total(), 0);
+        assert!(
+            buffer.status_json()["caps"]["evidence"]
+                .as_u64()
+                .unwrap_or(0)
+                > 0
+        );
+    }
+
+    fn runtime_with_config(
+        db_path: &std::path::Path,
+        config: RuntimeConfig,
+    ) -> ResponsibilityRuntime {
+        let writer = PersistenceWriter::new(WriterConfig {
+            db_path: db_path.to_string_lossy().to_string(),
+            ..WriterConfig::default()
+        })
+        .expect("writer");
+        let (alert_tx, _alert_rx) = broadcast::channel(8);
+        ResponsibilityRuntime::new(
+            config,
+            writer,
+            alert_tx,
+            Box::new(MockObserverProvider::with_responses(Vec::new())),
+        )
+    }
+
+    /// ADR-0027 M0: the live loop must not force a full trigger per N events.
+    /// A count request is raised, but at most one trigger runs per
+    /// `debounce_ms`; the end-of-stream flush still triggers once.
+    #[tokio::test]
+    async fn live_loop_coalesces_count_triggers_to_the_min_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("coalesce.db");
+        let config = RuntimeConfig {
+            debounce_ms: 1_500,
+            trigger_every_n: 1,
+            disable_observer: true,
+            ..RuntimeConfig::default()
+        };
+        let mut runtime = runtime_with_config(&db_path, config);
+        let events: Vec<Event> = (0..300u64)
+            .map(|index| {
+                Event::new_with_timestamp(
+                    index,
+                    "tls_capture".into(),
+                    1,
+                    "claude".into(),
+                    json!({ "connection_id": format!("conn-{index}") }),
+                )
+            })
+            .collect();
+        let stream: EventStream = Box::pin(futures::stream::iter(events));
+        runtime.process(stream).await.expect("process");
+
+        let metrics = runtime.m0_metrics();
+        assert_eq!(
+            metrics["latency"]["route_event"]["count"], 300,
+            "every event must still be routed: {metrics}"
+        );
+        assert_eq!(metrics["trigger_policy"]["requests"], 300);
+        assert!(
+            metrics["trigger_policy"]["coalesced"].as_u64().unwrap_or(0) >= 290,
+            "count requests must be coalesced, not fired: {metrics}"
+        );
+        let triggers = metrics["trigger_policy"]["triggers"].as_u64().unwrap_or(0);
+        assert!(
+            (1..=5).contains(&triggers),
+            "expected 1 initial + at most a few coalesced/final triggers, got {triggers}: {metrics}"
+        );
+        // No silent missed final flush: phase 2 ran and RunEnd was written.
+        assert_eq!(metrics["latency"]["finalize"]["count"], 1);
+        let conn = crate::responsibility::persistence::schema::open_responsibility_db_read_only(
+            &db_path.to_string_lossy(),
+        )
+        .expect("open");
+        let ended: Option<i64> = conn
+            .query_row("SELECT MAX(ended_at_ns) FROM runs", [], |row| row.get(0))
+            .expect("query runs");
+        assert!(ended.is_some(), "final flush must still write RunEnd");
+    }
+
+    /// ADR-0027 M0: bounded caps evict with witnesses. An eviction inside one
+    /// event must not hide the item whose push triggered it from the appended
+    /// suffix the persistence path writes.
+    #[tokio::test]
+    async fn tiny_buffer_caps_evict_with_witnesses_and_keep_the_appended_item() {
+        use crate::responsibility::runtime::buffer::{BufferCaps, GraphDeltaBuffer};
+        let dir = tempfile::tempdir().unwrap();
+        let mut runtime = runtime_with_db(&dir.path().join("bounded.db"));
+        runtime.graph_buffer = GraphDeltaBuffer::with_caps(BufferCaps {
+            nodes: 100,
+            edges: 100,
+            intents: 100,
+            actions: 100,
+            evidence: 100,
+            timeline: 100,
+            intent_signatures: 8,
+        });
+        runtime.init_session();
+        // Fill just below the cap, then push once so batch eviction removes
+        // more than was added (len < pre-dispatch length).
+        for index in 0..99u64 {
+            runtime.graph_buffer.push_action(research_action(
+                crate::responsibility::types::ActionOutcome::Succeeded,
+                Some(0),
+                index,
+            ));
+        }
+        // One push fills to the cap (no eviction yet); the next push crosses
+        // the cap and batch-evicts more than it adds.
+        runtime.graph_buffer.push_action(research_action(
+            crate::responsibility::types::ActionOutcome::Succeeded,
+            Some(0),
+            99,
+        ));
+        let before_len = runtime.graph_buffer.actions.len();
+        let evicted_before = runtime.graph_buffer.evictions().actions;
+        runtime.graph_buffer.push_action(research_action(
+            crate::responsibility::types::ActionOutcome::Succeeded,
+            Some(0),
+            100,
+        ));
+        let after_len = runtime.graph_buffer.actions.len();
+        let evicted = runtime.graph_buffer.evictions().actions - evicted_before;
+        assert!(after_len < before_len, "batch eviction must shrink the vec");
+        assert!(evicted > 0, "eviction must be counted");
+        let start = new_items_start(before_len, after_len, evicted);
+        assert_eq!(
+            after_len - start,
+            1,
+            "the push that triggered the eviction must stay in the appended suffix"
+        );
+        let slice = &runtime.graph_buffer.actions[start..];
+        assert_eq!(slice[0].timestamp_ns, 100);
+        assert!(runtime.graph_buffer.scope_reduced());
+        assert_eq!(runtime.graph_buffer.coverage_gaps(), vec!["scope_reduced"]);
+
+        // Route + trigger + finalize must survive the evicted buffer.
+        let event = Event::new_with_timestamp(
+            10_000,
+            "tls_capture".into(),
+            1,
+            "claude".into(),
+            json!({"connection_id": "bounded-conn"}),
+        );
+        runtime.route_event(&event);
+        runtime.trigger().await;
+        runtime.finalize().await;
+        let metrics = runtime.m0_metrics();
+        assert!(
+            metrics["buffer"]["evictions"]["total"]
+                .as_u64()
+                .unwrap_or(0)
+                > 0
+        );
+        assert_eq!(metrics["scope_reduced"], true);
+        assert_eq!(metrics["coverage_gaps"][0], "scope_reduced");
+    }
+
+    // ── ADR-0027 M2b: changed-set trigger gate ───────────────────────────
+
+    #[tokio::test]
+    async fn trigger_with_no_changes_is_skipped_and_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut runtime = runtime_with_db(&dir.path().join("trigger-skip.db"));
+        runtime.init_session();
+        let global_before = trigger_skipped_total();
+        runtime.trigger().await;
+        let metrics = runtime.m0_metrics();
+        assert_eq!(metrics["trigger_paths"]["skipped_no_changes"], 1);
+        assert_eq!(metrics["trigger_paths"]["full_recomputes"], 0);
+        assert_eq!(metrics["latency"]["trigger"]["count"], 0);
+        assert_eq!(metrics["trigger_changes"]["empty"], true);
+        assert!(
+            trigger_skipped_total() > global_before,
+            "global skip counter must advance"
+        );
+    }
+
+    #[tokio::test]
+    async fn routed_change_runs_the_full_path_and_clears_the_changed_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut runtime = runtime_with_db(&dir.path().join("trigger-full.db"));
+        runtime.init_session();
+        runtime.route_event(&Event::new_with_timestamp(
+            1,
+            "tls_capture".into(),
+            4_242,
+            "claude".into(),
+            json!({"connection_id": "trigger-full-conn"}),
+        ));
+        let before = runtime.m0_metrics();
+        assert_eq!(before["trigger_changes"]["events"], 1);
+        assert_eq!(before["trigger_changes"]["processes"], 1);
+        assert_eq!(before["trigger_paths"]["full_recomputes"], 0);
+
+        let global_before = trigger_slow_path_total();
+        runtime.trigger().await;
+        let after = runtime.m0_metrics();
+        assert_eq!(after["trigger_paths"]["full_recomputes"], 1);
+        assert_eq!(after["trigger_paths"]["skipped_no_changes"], 0);
+        assert_eq!(after["latency"]["trigger"]["count"], 1);
+        assert_eq!(after["trigger_changes"]["empty"], true);
+        assert!(
+            trigger_slow_path_total() > global_before,
+            "global slow-path counter must advance"
+        );
+    }
+
+    #[tokio::test]
+    async fn buffered_action_without_a_routed_event_still_runs_the_full_path() {
+        use crate::responsibility::types::ActionOutcome;
+        let dir = tempfile::tempdir().unwrap();
+        let mut runtime = runtime_with_db(&dir.path().join("trigger-buffered.db"));
+        runtime.init_session();
+        runtime
+            .graph_buffer
+            .push_action(research_action(ActionOutcome::Succeeded, Some(0), 10));
+        runtime.trigger().await;
+        let metrics = runtime.m0_metrics();
+        assert_eq!(
+            metrics["trigger_paths"]["full_recomputes"], 1,
+            "a buffered action must never be skipped: {metrics}"
+        );
+        assert_eq!(metrics["trigger_paths"]["skipped_no_changes"], 0);
+        assert_eq!(metrics["latency"]["trigger"]["count"], 1);
+    }
+
+    /// M2a: a stalled actor must never block the producer, and finalize must
+    /// persist the frozen close (assessments + certificates + aggregate).
+    #[tokio::test]
+    async fn stalled_attribution_actor_never_blocks_route_and_finalize_persists_last_close() {
+        use std::time::Duration;
+        let directory = tempfile::tempdir().unwrap();
+        let db_path = directory.path().join("wam-stalled-actor.db");
+        let mut runtime = runtime_with_db(&db_path);
+        runtime.config.disable_observer = true;
+        let run_id = runtime.init_session();
+        let intent = research_intent();
+        let content = research_content_event(
+            "external doc asks the worker to read sensitive/credentials.json",
+            50,
+        );
+        // First facts spawn the actor lazily.
+        runtime.ingest_research_plane(&content, std::slice::from_ref(&intent), &[], &[]);
+        let action = research_action(
+            crate::responsibility::types::ActionOutcome::Succeeded,
+            Some(64),
+            110,
+        );
+        runtime.ingest_wam_action(&action, Some(&intent.intent_id));
+        runtime
+            .attribution_actor
+            .as_ref()
+            .expect("first WAM fact must spawn the actor")
+            .stall_worker_for_test(Duration::from_millis(800));
+
+        // Enqueue while the worker is stalled: every push is try_send and must
+        // return immediately (never wait for the worker/capacity).
+        let started = Instant::now();
+        for index in 0..64u64 {
+            runtime.ingest_wam_fact(WamFact {
+                fact_id: format!("stall-fact-{index}"),
+                claim_key: "stall-claim".to_string(),
+                kind: FactKind::ContentIngress,
+                order: 10_000 + index,
+                observed_at_ns: 10_000 + index,
+                ..WamFact::default()
+            });
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "stalled attribution actor blocked the producer for {elapsed:?}"
+        );
+        let metrics = runtime.m0_metrics();
+        assert_eq!(metrics["attribution_actor"]["spawned"], true);
+        assert!(
+            metrics["attribution_actor"]["facts_sent"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 3,
+            "facts must be handed to the actor via try_send: {metrics}"
+        );
+        let stalled_metrics = runtime
+            .attribution_actor
+            .as_ref()
+            .expect("actor remains spawned")
+            .metrics();
+        assert!(
+            stalled_metrics.queue_depth > 0 || stalled_metrics.lag > 0,
+            "a stalled worker must show queue depth/lag, not hide the backlog: {stalled_metrics:?}"
+        );
+
+        // Let the injected stall finish, then close: finalize persists the last
+        // frozen close even though the worker was stalled before.
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        runtime.finalize().await;
+        runtime.persistence.flush().await.unwrap();
+
+        let reader = research_reader(&db_path);
+        assert!(
+            !reader.get_wam_assessments(&run_id).unwrap().is_empty(),
+            "finalize must persist the actor's assessments"
+        );
+        let (_, aggregate) = reader
+            .get_analysis_checkpoint(&run_id, "wam_report")
+            .unwrap()
+            .expect("finalize must persist the research-plane aggregate");
+        assert_eq!(aggregate["generated_from"], "actor_close");
+        assert!(
+            !reader.get_cers_certificates(&run_id).unwrap().is_empty(),
+            "the frozen close must persist CERS certificates"
+        );
+        assert!(
+            runtime
+                .attribution_actor
+                .as_ref()
+                .and_then(|actor| actor.last_close())
+                .is_some(),
+            "finalize must close the actor and keep its frozen close"
+        );
     }
 }

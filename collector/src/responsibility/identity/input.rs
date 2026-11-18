@@ -18,8 +18,7 @@ use crate::responsibility::signals::signal_snapshot::{
 use crate::responsibility::types::NativeToolCallObservation;
 use crate::responsibility::types::ids::{MessageId, ProcessId, TlsSessionId};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap, btree_map, hash_map};
 
 /// Version tag for the serialized identity input.
 pub const RAW_IDENTITY_INPUT_SCHEMA: &str = "mtagentlens.raw-identity-input/v1";
@@ -274,7 +273,7 @@ impl RawIdentityInput {
             ));
         }
 
-        let mut processes = HashMap::new();
+        let mut processes = BTreeMap::new();
         for row in &self.processes {
             insert_unique(&mut processes, row.process_id, row.clone(), "process")?;
         }
@@ -364,12 +363,20 @@ impl RawIdentityInput {
             )?;
         }
 
+        let mut process_to_tls_sessions: HashMap<ProcessId, Vec<TlsSessionId>> = HashMap::new();
+        for (tls_session, owner) in &tls_to_process {
+            process_to_tls_sessions
+                .entry(*owner)
+                .or_default()
+                .push(tls_session.clone());
+        }
         Ok(SignalSnapshot {
             processes,
             parent_map,
             child_map,
             tls_to_process,
             tls_participants,
+            process_to_tls_sessions,
             tls_to_messages,
             conversation_to_processes,
             process_to_conversations,
@@ -382,26 +389,62 @@ impl RawIdentityInput {
     }
 }
 
-fn insert_unique<K, V>(map: &mut HashMap<K, V>, key: K, value: V, field: &str) -> Result<(), String>
-where
-    K: std::hash::Hash + Eq + std::fmt::Debug,
-    V: PartialEq,
-{
-    match map.entry(key) {
-        Entry::Occupied(entry) => {
-            if entry.get() != &value {
-                return Err(format!(
-                    "{field} key {:?} appears twice with conflicting values",
-                    entry.key()
-                ));
+/// Duplicate policy for checkpoint reconstruction: a repeated key with equal
+/// content is a repeated row, a repeated key with different content is corrupt
+/// input (never last-write-wins). Implemented for both map kinds the snapshot
+/// uses so the policy has exactly one definition.
+trait UniqueMap<K, V> {
+    fn try_insert_unique(&mut self, key: K, value: V) -> Result<(), ()>;
+}
+
+impl<K: std::hash::Hash + Eq, V: PartialEq> UniqueMap<K, V> for HashMap<K, V> {
+    fn try_insert_unique(&mut self, key: K, value: V) -> Result<(), ()> {
+        match self.entry(key) {
+            hash_map::Entry::Occupied(entry) => {
+                if entry.get() == &value {
+                    Ok(())
+                } else {
+                    Err(())
+                }
             }
-            Ok(())
-        }
-        Entry::Vacant(entry) => {
-            entry.insert(value);
-            Ok(())
+            hash_map::Entry::Vacant(entry) => {
+                entry.insert(value);
+                Ok(())
+            }
         }
     }
+}
+
+impl<K: Ord, V: PartialEq> UniqueMap<K, V> for BTreeMap<K, V> {
+    fn try_insert_unique(&mut self, key: K, value: V) -> Result<(), ()> {
+        match self.entry(key) {
+            btree_map::Entry::Occupied(entry) => {
+                if entry.get() == &value {
+                    Ok(())
+                } else {
+                    Err(())
+                }
+            }
+            btree_map::Entry::Vacant(entry) => {
+                entry.insert(value);
+                Ok(())
+            }
+        }
+    }
+}
+
+fn insert_unique<K, V>(
+    map: &mut impl UniqueMap<K, V>,
+    key: K,
+    value: V,
+    field: &str,
+) -> Result<(), String>
+where
+    K: Clone + std::fmt::Debug,
+    V: PartialEq,
+{
+    map.try_insert_unique(key.clone(), value)
+        .map_err(|()| format!("{field} key {key:?} appears twice with conflicting values"))
 }
 
 #[cfg(test)]
@@ -410,7 +453,7 @@ mod tests {
     use crate::responsibility::types::NativeToolCallFormat;
     use crate::responsibility::types::NativeToolCallRef;
     use crate::responsibility::types::ids::TlsSessionId;
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap};
 
     fn pid(pid: u32, start: u64) -> ProcessId {
         ProcessId::new(pid, start)
@@ -448,7 +491,7 @@ mod tests {
         let msg_b = MessageId::from("msg-b");
         let msg_c = MessageId::from("msg-c");
 
-        let mut processes = HashMap::new();
+        let mut processes = BTreeMap::new();
         processes.insert(agent, process(agent, "claude", true));
         processes.insert(child, process(child, "bash", false));
         processes.insert(tool, process(tool, "git", true));
@@ -503,12 +546,16 @@ mod tests {
             declared_conversation_id: Some("conv-1".into()),
         }];
 
+        let mut process_to_tls_sessions = HashMap::new();
+        process_to_tls_sessions.insert(agent, vec![TlsSessionId::from("tls-a")]);
+        process_to_tls_sessions.insert(child, vec![TlsSessionId::from("tls-b")]);
         SignalSnapshot {
             processes,
             parent_map,
             child_map,
             tls_to_process,
             tls_participants,
+            process_to_tls_sessions,
             tls_to_messages,
             conversation_to_processes,
             process_to_conversations,
@@ -535,11 +582,13 @@ mod tests {
 
     fn reversed_snapshot(base: &SignalSnapshot) -> SignalSnapshot {
         let mut snapshot = base.clone();
-        reverse_map(&mut snapshot.processes);
+        // `processes` is a BTreeMap: its order is canonical, so there is no
+        // insertion order to reverse. Every other map below is a HashMap.
         reverse_map(&mut snapshot.parent_map);
         reverse_map(&mut snapshot.child_map);
         reverse_map(&mut snapshot.tls_to_process);
         reverse_map(&mut snapshot.tls_participants);
+        reverse_map(&mut snapshot.process_to_tls_sessions);
         reverse_map(&mut snapshot.tls_to_messages);
         reverse_map(&mut snapshot.conversation_to_processes);
         reverse_map(&mut snapshot.process_to_conversations);

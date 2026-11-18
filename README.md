@@ -215,7 +215,29 @@ sudo ./collector/build/release/mtagentlens record -c claude \
 浏览器访问 `http://127.0.0.1:7395`
 
 > [!NOTE]
-> **当前验证状态**：MtAgentLens 当前主要验证对象为 **Claude Code**（Bun 运行时，静态链接 BoringSSL）。对于动态链接系统 `libssl.so` 的 Agent（大多数 Python/Node.js AI 工具），eBPF uprobe 机制在架构上同样适用，但尚未进行系统性验证。其他 LLM Agent 可通过 `-c <进程名>` 参数启用实验性支持。
+> **当前验证状态**：MtAgentLens 当前主要验证对象为 **Claude Code**（Bun 运行时，静态链接 BoringSSL）。动态链接 `libssl.so` 的 Agent 走符号 uprobe；静态 BoringSSL 走字节模式 + 偏移 uprobe（ADR-0020）。2026-11-10 用真实 Claude Code 2.1.319 + 本地 TLS mock 验证了请求/响应明文捕获，但 provider 身份、真实账号流量、HTTP/2、rustls/Go/Chromium 仍未验证。其他 LLM Agent 可通过 `-c <进程名>` 启用实验性支持。
+
+Agent 产品知识集中在一份可审阅目录（`collector/src/framework/agents/profiles.json`）：每个产品声明运行时、TLS 捕获路径、stdio MCP、协议族、工具方言与已知盲区。`GET /api/agents/catalog` 只读暴露目录；调用面板按 artifact 中已有的 process EXEC 祖先事实显示 Agent 提示与匹配依据，未知保持“未知 Agent”。这是推断而非认证，新增产品只需一条数据与测试；逐项边界见 [Agent 可观测性矩阵](docs/research/agent-observability-matrix.md)，决策见 [ADR-0019](docs/adr/0019-universal-agent-catalog.md)。
+
+TLS 采集是多策略的：OpenSSL/GnuTLS/NSS 按符号附加；静态 BoringSSL（Claude Code/部分 Bun 应用）扫描目标 ELF 的 `SSL_write`/`SSL_peek` 序言，用 QUIC 判别指令验证后按文件偏移附加 uprobe。`record -c claude` 会从 `/proc` 解析目标二进制，也可显式 `--binary-path`；未知构建必须报失败，不能把空捕获当成“没有 TLS 调用”。设计与边界见 [ADR-0020](docs/adr/0020-multi-strategy-tls-capture.md)。
+
+Agent 兼容按运行时、传输和协议分别扩展。工具意图解析覆盖 Anthropic Messages、OpenAI Chat/Responses 和 Gemini；OpenClaw 另有可选带外来源。新增协议使用合成输入回归，不代表所有 Agent 产品已完成实机验证；进程边界配置、捕获盲区和未知工具语义仍需检查。agtap 源码融合的设计见 [ADR-0018](docs/adr/0018-agent-protocol-integration.md)，当前支持范围见[能力清单](docs/capabilities.json)，上游版权见[第三方声明](THIRD-PARTY-NOTICES.md)。
+
+**生产级 Session Flight Deck**：`/sessions` 默认入口支持 live + archived + OTLP-imported run 的跨 run 索引（`GET /api/sessions`，服务端 query/sort/opaque keyset cursor）、按 token/请求/wall/错误排序的会话 rail、span waterfall（keyset 分页 + 8 MiB 响应上限）、request/effects ledger、pairing/diagnostics、token/cache 与 `—` 口径；Trace tab 用 vendored Agent Prism 渲染真实的 `session→process→request→tool_proposed→tool_dispatched` 见证层级，支持 5000-span 虚拟化、critical path（只信 witnessed duration）、All/Root/Entrypoint scope、时间轴缩放；终端 `mtagentlens top` 用同一 API 提供 Sessions/Trajectory/Stats/Trace 四视图、详情层、跨 run 索引、80×24、stale/offline 与确定性 `--once`；shell 为 calm agent-CLI 风格（单行品牌/面包屑、细状态条、无边框分区、`›` 命令/过滤行，accent 仅用于焦点/状态）；交互启动默认显示 MtAgentLens 字标 splash（`--no-splash`/`MTL_TUI_NO_SPLASH=1` 可跳过）。
+
+事实层不再每请求重扫 artifact：`TelemetryRuntime` 单写者 tailer 按 `(dev,ino,len,mtime)` + byte offset 增量读取，发布不可变快照；冷启动 503 warming，热读 p95 <1 ms；200 MB 冷投影 718 ms / RSS 207 MB（基准与上限见 [ADR-0023](docs/adr/0023-production-telemetry-runtime.md)）。HTTP/1.1 由 httparse 解析；HTTP/2/gRPC 通过 h2 shadow connection 被动解析（ADR-0024），HTTP/3/QUIC 明确不支持。`/metrics`、`/health`、`/ready` 自观测；非回环绑定强制 `MTAGENTLENS_AUTH_TOKEN` Bearer（fail-closed），否则只绑回环。
+
+HTTP request/response 按 `ssl_ptr` FIFO 配对，并发歧义时 `pairing=ambiguous` 且时延为 `—`；TTFT 只取首个内容 token；MCP 由 `(pid, rpc_id)` 配对；provider 提议与派发只在参数摘要唯一匹配时连接。数据来自 events artifact 的只读 projection，不推断 turn/step，未知显示 `—`。设计与契约见 [spec](docs/superpowers/specs/2026-11-11-agent-observability-redesign-design.md)、[API 契约](docs/contracts/telemetry-api-v1.md)。
+
+旧统一观测快照 `GET /api/observability`（`mtagentlens.observability/v1`）已按 [ADR-0028](docs/adr/0028-retire-legacy-observability.md) **退役**：端点返回 404，`collector/src/observability.rs`/`server/observability.rs` 已删除；`/observability` 仅保留 302 到 `/sessions`。旧字段类改由 `/api/status`、`/api/runs/:id/{sessions,calls,events}`、`/api/events`、`/api/runs/:id/sessions/:id/{trajectory,stats,spans}` 提供；L0–L6 是内部历史观察阶梯，已按 ADR-0022 从产品 UI/TUI 移除，**不是**科学标准，也不进入 Investigation 口径。
+
+**研究平面（2026-11-15 状态）**：**真实 root eBPF G1 已取得 PARTIAL 证据**——3 个 G0 场景下 process/stdio OS reality 对照（file-open 32/32、net_send 7/7、stdio tools/call 44/44、health healthy/lost=0），动态 OpenSSL TLS 明文 smoke 通过（pid/tid/ssl_ptr/http_parser）；G0 双 Agent + MCP 环境已扩展到 **17/17** 合成场景（7 配对 + 3 控制；四独立 oracle）。**full G1、静态/Node TLS、HTTP/2 语义、G2–G4/FPR/RCA 效能仍 NOT_RUN**，不能用 G0/G1 partial 数字外推。，并新增 Rust collector 离线重放（17/17 PASS；passive actionable 0/17、UNAUTHORIZED_EFFECT 0/17、CERS 全部弃权）。WAM 六阶段监测与 CERS 有界竞争解释已接入 live `ResponsibilityRuntime`（review-only；无认证 AuthoritySnapshot 时 `live_actionable` 硬 false），通过 `GET /api/runs/:run/wam` 与 `/cers` 暴露，并在 `/investigations` 的 Research plane 面板展示 stages/witnesses/coverage/alternatives；缺失 DB 时明确 `research_preview=unavailable`。这些是 **G0 synthetic** 结果，**G1–G4/FPR/RCA 效能仍为 NOT_RUN**。设计与 G0 报告见 [ADR-0025](docs/adr/0025-wam-cers-research-plane.md)、[G0 report](docs/research/2026-11-15-g0-report.md)、[G1–G4 协议](docs/research/2026-11-15-g1-g4-protocol.md)。
+
+成本：`/sessions` 与 `/investigations` 的 cost 是 **list-price estimate**（`cost_kind=list_price_estimate`，按版本化 `prices/pricing.toml` 与 witness token 计算，未知为 `—`，带 `priced k/n` 覆盖分母），不是账单、不是 provider 认证。
+
+产品默认体验是 `/sessions` 与 `mtagentlens top`。可运行本地合成 demo：`./scripts/demo-observability.sh --tui`（不访问真实 provider，数据为显式合成的 artifact）。
+
+追踪页新增跨协议调用面板：模型、Token/缓存 usage、MCP 请求/响应/通知、协议筛选及元数据下载。可观测性沿用现有采集、脱敏、日志和运行生命周期；接口 `/api/runs/:id/calls` 明示当前日志窗口与完整性，缺失计数和尚未可靠配对的 latency/TTFT 保持未知。
 
 ### Docker（无需本地安装依赖）
 
@@ -379,7 +401,8 @@ conversation_id ───┘
 make build              # 全量构建 (BPF → 前端 → Rust)
 make dev                # 开发构建 (debug, 增量编译)
 make check              # 环境预检
-make test               # 全量测试
+make test               # 快速测试 (eBPF + Rust + 前端单测)
+make verify             # 默认门禁 (源码/契约/构建/eBPF/前端)
 make lint               # 代码质量检查
 make fmt                # 格式化所有代码
 make help               # 显示所有可用目标

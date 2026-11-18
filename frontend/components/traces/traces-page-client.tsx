@@ -38,6 +38,8 @@ import {
 } from '@/lib/trace-workbench';
 import { useRunEvidence } from '@/lib/use-run-evidence';
 import EvidenceNotice from '@/components/investigation/evidence-notice';
+import CallObservationsPanel from '@/components/calls/call-observations-panel';
+import { isCallArtifactSource } from '@/lib/call-observations';
 import { useHashRouteState } from '@/lib/use-hash-route-state';
 
 // ── tokens ──
@@ -336,6 +338,11 @@ export default function TracesPageClient() {
   // fabricated trace is worse than an empty state.
   const alerts = deferredAlerts;
   const currentRunId = useAppStore((s) => s.activeRunId);
+  const dataSource = useAppStore((s) => s.dataSource);
+  // An API run or its backend-downloaded db may legitimately have zero
+  // responsibility alerts. The call observation panel is still meaningful for
+  // it, so it participates in the page-ready gate independently of `alerts`.
+  const isApiRun = isCallArtifactSource(dataSource, currentRunId);
   const { evidenceItems, evidenceLoading, evidenceError } = useRunEvidence(currentRunId);
   const dbAssets = useAppStore((s) => s.dbAssets);
   const storeActions = useAppStore((s) => s.actions);
@@ -369,8 +376,8 @@ export default function TracesPageClient() {
   // 页面内容就绪信号（供布局层协调加载层）：active 就绪即渲染追踪工作台。
   // （数据加载期由布局层 dataLoading 门保持覆盖，避免 demo 回退 → 真实数据切换跳变。）
   useEffect(() => {
-    setPageReady(active != null);
-  }, [active, setPageReady]);
+    setPageReady(active != null || isApiRun);
+  }, [active, isApiRun, setPageReady]);
   const [sel, setSel] = useState<TraceEventModel | null>(null);
   const [treeExp, setTreeExp] = useState<Set<string>>(new Set());
 
@@ -493,6 +500,9 @@ export default function TracesPageClient() {
     return (
       <div className="ln-page__inner" style={{ maxWidth: 1500, margin: '0 auto' }}>
         <EvidenceNotice loading={evidenceLoading} error={evidenceError} />
+        <div style={{ marginBottom: S.lg }}>
+          <CallObservationsPanel />
+        </div>
         <div
           style={{
             display: 'flex',
@@ -500,7 +510,7 @@ export default function TracesPageClient() {
             justifyContent: 'center',
             alignItems: 'center',
             gap: 8,
-            minHeight: '60vh',
+            minHeight: '40vh',
             textAlign: 'center',
           }}
         >
@@ -572,6 +582,9 @@ export default function TracesPageClient() {
             deltaTone={k.deltaTone}
           />
         ))}
+      </div>
+      <div style={{ marginBottom: S.lg }}>
+        <CallObservationsPanel />
       </div>
       <div
         style={{

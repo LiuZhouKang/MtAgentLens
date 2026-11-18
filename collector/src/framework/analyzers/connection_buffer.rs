@@ -6,10 +6,11 @@
 // Large request bodies (e.g., Anthropic API POST with system prompts +
 // CLAUDE.md) span multiple SSL_write calls, producing fragments.
 //
-// Solution: Accumulate SSL_write data per TLS session (tid). When an
-// SSL_read event arrives for that session, emit the assembled body as
-// a synthetic SSL_write event, then pass the original read through.
-// Uses an internal queue so both events reach the downstream pipeline.
+// Solution: Accumulate SSL_write data per TLS connection. When the final
+// response event arrives for that connection, emit the assembled body as a
+// synthetic SSL_write event immediately, followed by the original response.
+// Every event is handled exactly once; there is no queue that depends on a
+// later event to drain.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -19,6 +20,7 @@ use crate::framework::analyzers::Analyzer;
 use crate::framework::analyzers::AnalyzerError;
 use crate::framework::runners::EventStream;
 use futures::StreamExt;
+use serde_json::Value;
 use serde_json::json;
 
 /// Identifies one TLS connection for reassembly purposes.
@@ -30,38 +32,51 @@ use serde_json::json;
 ///
 /// `ssl_ptr` is the `SSL*` object captured by the tls_capture uprobe — stable
 /// for the life of a connection and distinct across concurrent connections.
-/// Older captures lack the field, so we fall back to tid to preserve the
-/// previous behaviour exactly.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// It is only unique within one process, so the captured pid is part of the
+/// key; the same virtual address in two processes must not share a buffer.
+/// Older captures lack the field, so we fall back to pid+tid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum ConnKey {
-    SslPtr(u64),
-    Tid(u64),
+    SslPtr { pid: u32, ssl_ptr: u64 },
+    PidTid { pid: u32, tid: u64 },
 }
 
-fn conn_key(data: &serde_json::Value, tid: u64) -> ConnKey {
-    match data.get("ssl_ptr").and_then(|v| v.as_u64()) {
-        Some(ptr) if ptr != 0 => ConnKey::SslPtr(ptr),
-        _ => ConnKey::Tid(tid),
+fn captured_pid(event: &Event) -> u32 {
+    event
+        .data
+        .get("pid")
+        .and_then(Value::as_u64)
+        .and_then(|pid| u32::try_from(pid).ok())
+        .unwrap_or(event.pid)
+}
+
+fn conn_key(event: &Event, tid: u64) -> ConnKey {
+    let pid = captured_pid(event);
+    match event.data.get("ssl_ptr").and_then(Value::as_u64) {
+        Some(ptr) if ptr != 0 => ConnKey::SslPtr { pid, ssl_ptr: ptr },
+        _ => ConnKey::PidTid { pid, tid },
     }
 }
 
 /// Per-connection reassembly state.
 ///
-/// `awaiting_request` is the crucial bit. Response body fragments (e.g. SSE
-/// `data:` chunks, chunked-size lines) do NOT start with `HTTP/`, so a naive
-/// "anything not starting with HTTP/ is a request fragment" rule folds the
-/// tail of one response into the next request. Once a response begins we stop
-/// accumulating until the next request line appears.
+/// `origin` is the event that opened the request. It carries the timestamp,
+/// pid, comm, source and captured metadata (e.g. `start_time_ns`, `ssl_ptr`)
+/// that the synthetic request must preserve. `origin` is `None` whenever no
+/// request body is being assembled, which is also what makes response-body
+/// fragments pass through untouched.
 #[derive(Debug, Default)]
 struct ConnBuf {
     data: Vec<u8>,
-    awaiting_request: bool,
+    origin: Option<Event>,
 }
 
-/// A single SSL_write larger than this is passed through instead of being
-/// accumulated, bounding per-connection memory (matches the historical 64KB
-/// threshold).
+/// A single SSL_write larger than this, or an assembled request that would
+/// exceed it, is passed through / released as partial instead of being held.
+/// This bounds per-connection memory (matches the historical 64KB threshold).
 const MAX_ASSEMBLY_BYTES: usize = 64 * 1024;
+/// At most 4 MiB of request payloads can be pending across this analyzer.
+const MAX_CONNECTIONS: usize = 64;
 
 /// True when the payload begins an HTTP request line, e.g. `POST /x HTTP/1.1`.
 fn is_request_start(raw: &str) -> bool {
@@ -76,12 +91,55 @@ fn is_response_start(raw: &str) -> bool {
     raw.starts_with("HTTP/")
 }
 
+/// Keep the request-start provenance without retaining a second copy of the
+/// first fragment's payload (which is already being accumulated as bytes).
+fn request_origin(event: &Event) -> Event {
+    let mut origin = event.clone();
+    if let Some(object) = origin.data.as_object_mut() {
+        object.remove("data");
+        object.remove("data_b64");
+        object.remove("data_b64_source");
+    }
+    origin
+}
+
+/// Build the synthetic request event from the original request-start event.
+///
+/// `function` is intentionally inherited from the origin: the synthesized
+/// event is a request (`WRITE/SEND`), never a copy of the response's
+/// `READ/RECV` provenance. `data_b64` is removed because it still describes
+/// the first fragment, not the assembled body.
+fn synthesize_request(origin: &Event, body: &[u8], incomplete: Option<&str>) -> Event {
+    let mut data = origin.data.clone();
+    data["data"] = Value::String(String::from_utf8_lossy(body).into_owned());
+    data["buf_size"] = Value::from(body.len());
+    data["len"] = Value::from(body.len());
+    if let Some(object) = data.as_object_mut() {
+        object.remove("data_b64");
+        object.remove("data_b64_source");
+        if let Some(reason) = incomplete {
+            object.insert("partial".to_string(), Value::Bool(true));
+            object.insert("decode_status".to_string(), json!("incomplete"));
+            object.insert(
+                "decode_error".to_string(),
+                Value::String(reason.to_string()),
+            );
+            object.insert("normalized_from".to_string(), json!("connection_buffer"));
+        }
+    }
+    Event::new_with_timestamp(
+        origin.timestamp,
+        origin.source.clone(),
+        origin.pid,
+        origin.comm.clone(),
+        data,
+    )
+}
+
 type SessionBuffers = Arc<Mutex<HashMap<ConnKey, ConnBuf>>>;
 
 pub struct ConnectionBuffer {
     buffers: SessionBuffers,
-    /// Queued events waiting to be emitted (avoids dropping SSL_read).
-    pending: Arc<Mutex<Vec<Event>>>,
 }
 
 impl Default for ConnectionBuffer {
@@ -94,130 +152,189 @@ impl ConnectionBuffer {
     pub fn new() -> Self {
         Self {
             buffers: Arc::new(Mutex::new(HashMap::new())),
-            pending: Arc::new(Mutex::new(Vec::new())),
         }
     }
+}
+
+/// Process exactly one input event into zero or more output events.
+///
+/// Output order is the input order plus the synthetic request emitted
+/// immediately before the response that completes it.
+fn process_event(buffers: &SessionBuffers, event: Event) -> Vec<Event> {
+    // Only process raw SSL events; everything else is untouched and immediate.
+    if event.source != "ssl" {
+        return vec![event];
+    }
+
+    // Response fragments held by PayloadNormalizer are not requests; treating
+    // them as continued request bodies corrupts the state. Pass them through
+    // exactly as captured and let the final decoded response drain the request.
+    if event.data.get("partial").and_then(Value::as_bool) == Some(true) {
+        return vec![event];
+    }
+
+    let data = &event.data;
+    let tid = match data.get("tid").and_then(Value::as_u64) {
+        Some(t) => t,
+        None => return vec![event],
+    };
+
+    let raw_data = match data.get("data").and_then(Value::as_str) {
+        Some(s) if !s.is_empty() => s,
+        _ => return vec![event],
+    };
+
+    // Direction is inferred from content: the tls_capture uprobe does not
+    // populate a direction field. Key by connection, not by tid.
+    let key = conn_key(&event, tid);
+
+    if is_response_start(raw_data) {
+        // A response starts here. Emit whatever request accumulated first,
+        // then pass the original response through immediately. Removing the
+        // entry also makes later response-body fragments pass through.
+        let (body, origin) = {
+            let mut bufs = buffers.lock().unwrap();
+            match bufs.remove(&key) {
+                Some(entry) => (entry.data, entry.origin),
+                None => (Vec::new(), None),
+            }
+        };
+
+        let mut out = Vec::with_capacity(2);
+        if let Some(origin) = origin
+            && !body.is_empty()
+        {
+            out.push(synthesize_request(&origin, &body, None));
+        }
+        out.push(event);
+        out
+    } else if is_request_start(raw_data) {
+        // A new request begins. Release a previous unfinished request as a
+        // partial diagnostic instead of silently discarding it.
+        let mut out = Vec::new();
+        let mut bufs = buffers.lock().unwrap();
+        if let Some(mut previous) = bufs.remove(&key)
+            && !previous.data.is_empty()
+            && let Some(origin) = previous.origin.take()
+        {
+            out.push(synthesize_request(
+                &origin,
+                &previous.data,
+                Some("a new request started before the previous response completed"),
+            ));
+        }
+
+        if raw_data.len() < MAX_ASSEMBLY_BYTES {
+            if bufs.len() >= MAX_CONNECTIONS {
+                let oldest = bufs
+                    .iter()
+                    .min_by_key(|(key, entry)| {
+                        (
+                            entry.origin.as_ref().map_or(0, |event| event.timestamp),
+                            **key,
+                        )
+                    })
+                    .map(|(key, _)| *key);
+                if let Some(entry) = oldest.and_then(|key| bufs.remove(&key))
+                    && let Some(origin) = entry.origin
+                {
+                    out.push(synthesize_request(
+                        &origin,
+                        &entry.data,
+                        Some("request stream capacity exceeded"),
+                    ));
+                }
+            }
+            let mut entry = ConnBuf {
+                data: Vec::with_capacity(raw_data.len()),
+                origin: Some(request_origin(&event)),
+            };
+            entry.data.extend_from_slice(raw_data.as_bytes());
+            bufs.insert(key, entry);
+            out
+        } else {
+            // Very large single write — pass through directly.
+            out.push(event);
+            out
+        }
+    } else {
+        // Continuation fragment. Only accumulate while a request is active;
+        // payload that starts mid-response has no request provenance and is
+        // passed through untouched.
+        let mut bufs = buffers.lock().unwrap();
+        let Some(entry) = bufs.get_mut(&key) else {
+            return vec![event];
+        };
+        if entry.origin.is_none() {
+            return vec![event];
+        }
+
+        if entry.data.len().saturating_add(raw_data.len()) > MAX_ASSEMBLY_BYTES {
+            let mut removed = bufs.remove(&key).expect("entry was just checked");
+            drop(bufs);
+            let mut out = Vec::with_capacity(2);
+            if let Some(origin) = removed.origin.take()
+                && !removed.data.is_empty()
+            {
+                out.push(synthesize_request(
+                    &origin,
+                    &removed.data,
+                    Some("request exceeded the 64 KiB assembly cap"),
+                ));
+            }
+            // The overflowing fragment is still captured output; never drop it.
+            out.push(event);
+            out
+        } else {
+            entry.data.extend_from_slice(raw_data.as_bytes());
+            Vec::new()
+        }
+    }
+}
+
+/// Release every request still waiting for a response at end of input.
+///
+/// These are diagnostics, not parseable requests: they are marked `partial`
+/// so HTTPParser/SSEProcessor skip them, but FileLogger and the raw output
+/// still see the captured bytes instead of losing them silently.
+fn flush_incomplete(buffers: &SessionBuffers) -> Vec<Event> {
+    let mut entries: Vec<(ConnKey, ConnBuf)> = {
+        let mut bufs = buffers.lock().unwrap();
+        bufs.drain().collect()
+    };
+    entries.sort_by_key(|(key, _)| *key);
+
+    let mut out = Vec::new();
+    for (_, mut entry) in entries {
+        if entry.data.is_empty() {
+            continue;
+        }
+        if let Some(origin) = entry.origin.take() {
+            out.push(synthesize_request(
+                &origin,
+                &entry.data,
+                Some("stream ended before the response arrived"),
+            ));
+        }
+    }
+    out
 }
 
 #[async_trait::async_trait]
 impl Analyzer for ConnectionBuffer {
     async fn process(&mut self, stream: EventStream) -> Result<EventStream, AnalyzerError> {
         let buffers = Arc::clone(&self.buffers);
-        let pending = Arc::clone(&self.pending);
-
-        let processed = stream.filter_map(move |event| {
-            let buffers = Arc::clone(&buffers);
-            let pending = Arc::clone(&pending);
-            async move {
-                // Drain any queued events first
-                {
-                    let mut pq = pending.lock().unwrap();
-                    if !pq.is_empty() {
-                        let next = pq.remove(0);
-                        pq.push(event);
-                        return Some(next);
-                    }
-                }
-
-                // Only process raw SSL events
-                if event.source != "ssl" {
-                    return Some(event);
-                }
-
-                // Response fragments held by PayloadNormalizer are not requests;
-                // treating them as continued request bodies corrupts the state.
-                if event.data.get("partial").and_then(|value| value.as_bool()) == Some(true) {
-                    return Some(event);
-                }
-
-                let data = &event.data;
-                let tid = match data.get("tid").and_then(|v| v.as_u64()) {
-                    Some(t) => t,
-                    None => return Some(event),
-                };
-
-                let raw_data = match data.get("data").and_then(|v| v.as_str()) {
-                    Some(s) => s,
-                    None => return Some(event),
-                };
-                if raw_data.is_empty() {
-                    return Some(event);
-                }
-
-                // Direction is inferred from content: the tls_capture uprobe
-                // does not populate a direction field. Key by connection, not
-                // by tid — one tid multiplexes many concurrent sockets.
-                let key = conn_key(data, tid);
-
-                if is_response_start(raw_data) {
-                    // A response starts here. Emit whatever request we
-                    // accumulated, then ignore everything until the next
-                    // request line (response bodies are not our concern).
-                    let assembled = {
-                        let mut bufs = buffers.lock().unwrap();
-                        let entry = bufs.entry(key).or_default();
-                        entry.awaiting_request = true;
-                        std::mem::take(&mut entry.data)
-                    };
-
-                    if !assembled.is_empty() {
-                        let body = String::from_utf8(assembled).unwrap_or_default();
-                        if !body.trim().is_empty() {
-                            // Emit the assembled request as a synthetic
-                            // SSL event, then queue the original read
-                            // event for the next iteration.
-                            let mut synth_data = event.data.clone();
-                            synth_data["data"] = json!(body);
-                            // The rewritten body invalidates the transport
-                            // bytes; leaving them behind would let a later
-                            // reader pair `data_b64` with a different `data`.
-                            if let Some(object) = synth_data.as_object_mut() {
-                                object.remove("data_b64");
-                                object.remove("data_b64_source");
-                            }
-                            let synth = Event::new_with_timestamp(
-                                event.timestamp,
-                                "ssl".to_string(),
-                                event.pid,
-                                event.comm.clone(),
-                                synth_data,
-                            );
-                            pending.lock().unwrap().push(event); // original read follows
-                            return Some(synth);
-                        }
-                    }
-
-                    Some(event) // pass-through read
-                } else if is_request_start(raw_data) {
-                    // A new request begins. Start a fresh accumulation; any
-                    // leftover data belongs to a request whose response never
-                    // arrived (connection died mid-flight).
-                    let mut bufs = buffers.lock().unwrap();
-                    let entry = bufs.entry(key).or_default();
-                    entry.awaiting_request = false;
-                    entry.data.clear();
-                    if raw_data.len() < MAX_ASSEMBLY_BYTES {
-                        entry.data.extend_from_slice(raw_data.as_bytes());
-                        None // emitted once its response arrives
-                    } else {
-                        // Very large single write — pass through directly
-                        Some(event)
-                    }
-                } else {
-                    // Continuation fragment. Only a request body qualifies:
-                    // everything between a response and the next request is
-                    // response payload and must stay untouched.
-                    let mut bufs = buffers.lock().unwrap();
-                    let entry = bufs.entry(key).or_default();
-                    if entry.awaiting_request || raw_data.len() >= MAX_ASSEMBLY_BYTES {
-                        Some(event) // response body — pass through unmodified
-                    } else {
-                        entry.data.extend_from_slice(raw_data.as_bytes());
-                        None
-                    }
+        let processed = async_stream::stream! {
+            let mut input = stream;
+            while let Some(event) = input.next().await {
+                for event in process_event(&buffers, event) {
+                    yield event;
                 }
             }
-        });
+            for event in flush_incomplete(&buffers) {
+                yield event;
+            }
+        };
 
         Ok(Box::pin(processed))
     }
@@ -260,20 +377,27 @@ mod tests {
             .collect()
             .await;
 
-        let emitted: Vec<String> = out
+        let emitted: Vec<&str> = out
             .iter()
-            .filter_map(|e| {
-                e.data
-                    .get("data")
-                    .and_then(|v| v.as_str())
-                    .map(String::from)
-            })
+            .filter(|e| e.data.get("partial").and_then(Value::as_bool) != Some(true))
+            .filter_map(|e| e.data.get("data").and_then(Value::as_str))
             .filter(|d| d.contains("POST"))
             .collect();
 
         assert_eq!(emitted.len(), 1, "exactly one synthesized request expected");
         assert!(emitted[0].contains("/a"), "must be connection A's request");
         assert!(!emitted[0].contains("/b"), "connection B must not leak in");
+
+        // Connection B never received a response. It must surface as an
+        // incomplete diagnostic at end of input, not vanish.
+        let flushed: Vec<&str> = out
+            .iter()
+            .filter(|e| e.data.get("partial").and_then(Value::as_bool) == Some(true))
+            .filter_map(|e| e.data.get("data").and_then(Value::as_str))
+            .collect();
+        assert_eq!(flushed.len(), 1, "B must be released at end of input");
+        assert!(flushed[0].contains("/b"));
+        assert!(!flushed[0].contains("/a"));
     }
 
     /// Response body fragments (SSE `data:` chunks, chunked-size lines) do
@@ -358,5 +482,27 @@ mod tests {
             .collect();
         assert_eq!(emitted.len(), 1);
         assert!(emitted[0].contains("/c"));
+    }
+
+    #[test]
+    fn pending_request_capacity_releases_the_oldest_observation() {
+        let buffers = Arc::new(Mutex::new(HashMap::new()));
+        let mut released = Vec::new();
+        for pid in 1..=65 {
+            let event = Event::new_with_timestamp(
+                pid as u64,
+                "ssl".into(),
+                pid,
+                "agent".into(),
+                json!({"pid":pid, "tid":1, "ssl_ptr":1, "function":"WRITE/SEND",
+                    "data":"POST /mcp HTTP/1.1\r\nContent-Length: 100\r\n\r\n"}),
+            );
+            released.extend(process_event(&buffers, event));
+        }
+        assert_eq!(buffers.lock().unwrap().len(), 64);
+        assert_eq!(released.len(), 1);
+        assert_eq!(released[0].pid, 1);
+        assert_eq!(released[0].data["partial"], true);
+        assert_eq!(released[0].data["decode_status"], "incomplete");
     }
 }

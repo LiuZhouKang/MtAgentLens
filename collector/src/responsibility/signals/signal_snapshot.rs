@@ -5,7 +5,7 @@
 
 use crate::responsibility::types::{MessageId, NativeToolCallObservation, ProcessId, TlsSessionId};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 // ─── ProcessMetadata ─────────────────────────────────────────────────
 
@@ -130,8 +130,13 @@ pub struct SignalMetrics {
 /// (Arc ref-count) and safe to share across threads.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SignalSnapshot {
-    /// All known processes.
-    pub(crate) processes: HashMap<ProcessId, ProcessMetadata>,
+    /// All known processes, ordered by `(pid, start_time_ns)`.
+    ///
+    /// `ProcessId`'s natural order makes the pid index implicit: resolving a
+    /// bare pid to its newest incarnation is a range query instead of a scan
+    /// over every tracked process. A parallel `pid → start_times` map would
+    /// need maintenance on every insert/remove and could drift; this cannot.
+    pub(crate) processes: BTreeMap<ProcessId, ProcessMetadata>,
     /// Child → parent edges.
     pub(crate) parent_map: HashMap<ProcessId, ProcessId>,
     /// Parent → children reverse index.
@@ -140,6 +145,10 @@ pub struct SignalSnapshot {
     pub(crate) tls_to_process: HashMap<TlsSessionId, ProcessId>,
     /// TLS session → every process observed on that session (append-only).
     pub(crate) tls_participants: HashMap<TlsSessionId, Vec<ProcessId>>,
+    /// Process → currently owned TLS sessions. Reverse index of
+    /// `tls_to_process`; without it every per-process lookup scanned all TLS
+    /// sessions (O(sessions) per action, quadratic on long mixed runs).
+    pub(crate) process_to_tls_sessions: HashMap<ProcessId, Vec<TlsSessionId>>,
     /// TLS session → messages.
     pub(crate) tls_to_messages: HashMap<TlsSessionId, Vec<MessageId>>,
     /// Conversation/session id → processes that carried it (third signal).
@@ -168,6 +177,20 @@ impl SignalSnapshot {
     /// Look up process metadata by raw pid and start_time_ns.
     pub fn get_process(&self, pid: u32, start_time_ns: u64) -> Option<&ProcessMetadata> {
         self.processes.get(&ProcessId::new(pid, start_time_ns))
+    }
+
+    /// Newest known incarnation of a bare pid.
+    ///
+    /// Event sources that do not carry a start time (HTTP, file and network
+    /// layers) report `start_time_ns == 0`. Resolving them must not scan the
+    /// process table: a long run holds up to `MAX_PROCESSES` entries and every
+    /// such event would pay O(processes). Sorted keys give the newest
+    /// incarnation in O(log n) and make PID reuse deterministic.
+    pub fn latest_process_id(&self, pid: u32) -> Option<ProcessId> {
+        self.processes
+            .range(ProcessId::new(pid, 0)..=ProcessId::new(pid, u64::MAX))
+            .next_back()
+            .map(|(process_id, _)| *process_id)
     }
 
     /// Get the parent of a process.
@@ -340,12 +363,20 @@ impl SignalSnapshot {
         self.conversation_to_processes.keys()
     }
 
-    pub fn tls_sessions_for_process(&self, process_id: ProcessId) -> Vec<TlsSessionId> {
-        self.tls_to_process
-            .iter()
-            .filter(|(_, pid)| **pid == process_id)
-            .map(|(session, _)| session.clone())
-            .collect()
+    /// TLS sessions owned by a process, in observation order.
+    ///
+    /// Borrows the reverse index instead of cloning it: this runs on the
+    /// per-event route path (identity resolution, agent ancestry), so cloning
+    /// a process's whole session list turned every event into O(sessions)
+    /// allocation and made long mixed runs quadratic. The reverse index is part
+    /// of the snapshot invariant: `SignalGraph::observe_tls` and
+    /// `RawIdentityInput::to_snapshot` both maintain it, so a snapshot row that
+    /// is absent means no session is recorded for that process.
+    pub fn tls_sessions_for_process(&self, process_id: ProcessId) -> &[TlsSessionId] {
+        self.process_to_tls_sessions
+            .get(&process_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     /// The process that owns a given TLS session.
@@ -364,10 +395,8 @@ impl SignalSnapshot {
         let mut result = Vec::new();
 
         // 1. Messages from TLS sessions owned by this process
-        for (tls_session, &owner) in &self.tls_to_process {
-            if owner == process_id
-                && let Some(msgs) = self.tls_to_messages.get(tls_session)
-            {
+        for tls_session in self.tls_sessions_for_process(process_id) {
+            if let Some(msgs) = self.tls_to_messages.get(tls_session) {
                 for m in msgs {
                     if seen.insert(m.as_str()) {
                         result.push(m.clone());
@@ -423,14 +452,72 @@ mod tests {
         ProcessId::new(id, start)
     }
 
-    #[test]
-    fn test_get_process_not_found() {
-        let snap = SignalSnapshot {
-            processes: HashMap::new(),
+    fn process_metadata(id: ProcessId) -> ProcessMetadata {
+        ProcessMetadata {
+            process_id: id,
+            comm: "claude".into(),
+            pgid: None,
+            first_seen_ns: id.start_time_ns,
+            last_seen_ns: id.start_time_ns,
+            exit_time_ns: None,
+            exit_code: None,
+            is_alive: true,
+            cmdline: None,
+            exe_path: None,
+            cgroup_unit: None,
+        }
+    }
+
+    fn empty_snapshot() -> SignalSnapshot {
+        SignalSnapshot {
+            processes: BTreeMap::new(),
             parent_map: HashMap::new(),
             child_map: HashMap::new(),
             tls_to_process: HashMap::new(),
             tls_participants: HashMap::new(),
+            process_to_tls_sessions: HashMap::new(),
+            tls_to_messages: HashMap::new(),
+            conversation_to_processes: HashMap::new(),
+            process_to_conversations: HashMap::new(),
+            direct_process_messages: HashMap::new(),
+            message_conversation_bindings: Vec::new(),
+            native_tool_call_observations: Vec::new(),
+            thread_to_process: HashMap::new(),
+            metrics: SignalMetrics {
+                process_count: 0,
+                tls_session_count: 0,
+                message_count: 0,
+                orphan_count: 0,
+                lost_event_count: 0,
+            },
+        }
+    }
+
+    #[test]
+    fn latest_process_id_picks_newest_incarnation_of_that_pid_only() {
+        let mut processes = BTreeMap::new();
+        for id in [pid(42, 100), pid(42, 300), pid(43, 500)] {
+            processes.insert(id, process_metadata(id));
+        }
+        let snap = SignalSnapshot {
+            processes,
+            ..empty_snapshot()
+        };
+
+        assert_eq!(snap.latest_process_id(42), Some(pid(42, 300)));
+        assert_eq!(snap.latest_process_id(43), Some(pid(43, 500)));
+        assert_eq!(snap.latest_process_id(44), None);
+    }
+
+    #[test]
+    fn test_get_process_not_found() {
+        let snap = SignalSnapshot {
+            processes: BTreeMap::new(),
+            parent_map: HashMap::new(),
+            child_map: HashMap::new(),
+            tls_to_process: HashMap::new(),
+            tls_participants: HashMap::new(),
+            process_to_tls_sessions: HashMap::new(),
             tls_to_messages: HashMap::new(),
             conversation_to_processes: HashMap::new(),
             process_to_conversations: HashMap::new(),
@@ -452,11 +539,12 @@ mod tests {
     #[test]
     fn test_get_children_empty_for_unknown() {
         let snap = SignalSnapshot {
-            processes: HashMap::new(),
+            processes: BTreeMap::new(),
             parent_map: HashMap::new(),
             child_map: HashMap::new(),
             tls_to_process: HashMap::new(),
             tls_participants: HashMap::new(),
+            process_to_tls_sessions: HashMap::new(),
             tls_to_messages: HashMap::new(),
             conversation_to_processes: HashMap::new(),
             process_to_conversations: HashMap::new(),
@@ -480,11 +568,12 @@ mod tests {
         let mut parent_map = HashMap::new();
         parent_map.insert(pid(2, 1), pid(1, 0));
         let snap = SignalSnapshot {
-            processes: HashMap::new(),
+            processes: BTreeMap::new(),
             parent_map,
             child_map: HashMap::new(),
             tls_to_process: HashMap::new(),
             tls_participants: HashMap::new(),
+            process_to_tls_sessions: HashMap::new(),
             tls_to_messages: HashMap::new(),
             conversation_to_processes: HashMap::new(),
             process_to_conversations: HashMap::new(),
@@ -507,11 +596,12 @@ mod tests {
     #[test]
     fn test_is_descendant_or_same_unrelated() {
         let snap = SignalSnapshot {
-            processes: HashMap::new(),
+            processes: BTreeMap::new(),
             parent_map: HashMap::new(),
             child_map: HashMap::new(),
             tls_to_process: HashMap::new(),
             tls_participants: HashMap::new(),
+            process_to_tls_sessions: HashMap::new(),
             tls_to_messages: HashMap::new(),
             conversation_to_processes: HashMap::new(),
             process_to_conversations: HashMap::new(),
@@ -538,11 +628,12 @@ mod tests {
         parent_map.insert(pid(3, 3), pid(2, 2)); // c → b
         parent_map.insert(pid(2, 2), pid(3, 3)); // b → c (cycle)
         let snap = SignalSnapshot {
-            processes: HashMap::new(),
+            processes: BTreeMap::new(),
             parent_map,
             child_map: HashMap::new(),
             tls_to_process: HashMap::new(),
             tls_participants: HashMap::new(),
+            process_to_tls_sessions: HashMap::new(),
             tls_to_messages: HashMap::new(),
             conversation_to_processes: HashMap::new(),
             process_to_conversations: HashMap::new(),

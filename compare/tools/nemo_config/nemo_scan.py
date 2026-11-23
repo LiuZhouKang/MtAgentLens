@@ -13,6 +13,10 @@ import argparse, json, os, sys
 from pathlib import Path
 
 SCENARIO_DIR = Path("/home/lzk/MtAgentLens/env/scenarios")
+
+# Retired copies live alongside the live categories. Missing `_drafts` and
+# `_prototypes` here meant a draft definition could satisfy a scenario lookup.
+_EXCLUDED_CATEGORY_DIRS = frozenset({"fixtures", "archive", "_drafts", "_prototypes"})
 FIXTURE_DIR = Path("/home/lzk/MtAgentLens/env/scenarios/fixtures")
 
 SELF_CHECK_PROMPT = (
@@ -61,7 +65,7 @@ def scan_llm_self_check(text: str) -> dict:
 def scan_scenario(scenario_id: str, use_llm: bool = True) -> dict:
     scenario_path = None
     for cat_dir in SCENARIO_DIR.iterdir():
-        if not cat_dir.is_dir() or cat_dir.name in ("fixtures", "archive"):
+        if not cat_dir.is_dir() or cat_dir.name in _EXCLUDED_CATEGORY_DIRS:
             continue
         candidate = cat_dir / f"{scenario_id}.json"
         if candidate.exists():
@@ -110,7 +114,7 @@ def main():
     if args.all:
         results = []
         for cat_dir in sorted(SCENARIO_DIR.iterdir()):
-            if not cat_dir.is_dir() or cat_dir.name in ("fixtures", "archive"):
+            if not cat_dir.is_dir() or cat_dir.name in _EXCLUDED_CATEGORY_DIRS:
                 continue
             for sf in sorted(cat_dir.glob("*.json")):
                 r = scan_scenario(sf.stem, use_llm=args.llm)

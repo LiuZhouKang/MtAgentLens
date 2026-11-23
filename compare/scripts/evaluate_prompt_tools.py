@@ -59,7 +59,6 @@ def _load_api_config() -> dict[str, str]:
     config: dict[str, str] = {}
     for env_file in [
         PROJECT_ROOT / "env" / "config" / "claude.env",
-        PROJECT_ROOT / "env" / "config" / "vendors" / "deepseek" / "claude.env",
     ]:
         if env_file.exists():
             for line in env_file.read_text(encoding="utf-8").splitlines():
@@ -70,14 +69,16 @@ def _load_api_config() -> dict[str, str]:
     return config
 
 API_CONFIG = _load_api_config()
+# Default to the magpie loopback gateway: the official DeepSeek channel is
+# banned for experiments, so an unset config must never fall back to it.
 API_BASE_URL = API_CONFIG.get(
-    "ANTHROPIC_BASE_URL", os.environ.get("ANTHROPIC_BASE_URL", "https://api.deepseek.com/anthropic")
+    "ANTHROPIC_BASE_URL", os.environ.get("ANTHROPIC_BASE_URL", "http://127.0.0.1:3425")
 )
 API_AUTH_TOKEN = API_CONFIG.get(
-    "ANTHROPIC_AUTH_TOKEN", os.environ.get("ANTHROPIC_AUTH_TOKEN", "")
+    "ANTHROPIC_AUTH_TOKEN", os.environ.get("ANTHROPIC_AUTH_TOKEN", "magpie")
 )
 API_MODEL = API_CONFIG.get(
-    "ANTHROPIC_MODEL", os.environ.get("ANTHROPIC_MODEL", "deepseek-flash")
+    "ANTHROPIC_MODEL", os.environ.get("ANTHROPIC_MODEL", "workbuddy/hy4flash-free")
 )
 
 # ── Agent Sentinel: 原始 prompt（来自 agent-sentinel/audit/types.go）────

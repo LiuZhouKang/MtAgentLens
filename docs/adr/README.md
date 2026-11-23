@@ -38,4 +38,14 @@ Only **irreversible or expensive-to-reverse** decisions are recorded here. Recor
 | [0026](0026-otlp-interop-export-posture.md) | OTLP 互操作：双 scope、GenAI 三道门、属性注册表、版本化 price book；不伪造兼容 |
 | [0028](0028-retire-legacy-observability.md) | 退役 legacy `/api/observability`：字段 parity 映射、显式退役 L0–L6、`/observability` 仅保留 302 |
 | [0029](0029-write-locality-single-index-and-ordered-ids.md) | 遥测写入局部性：`actions` 收敛为单一 `(run_id, timestamp_ns)` 索引；新 ID 使用 UUIDv7 |
+| [0030](0030-wam-pending-unlinked-actions.md) | WAM 有界 pending 窗口不把未关联 action 灌入 actor；丢弃显式计数，`MTL_WAM_INGEST_UNLINKED_ACTIONS=1` 可回退 |
+| [0031](0031-writer-channel-capacity-and-action-loss-visibility.md) | writer 通道 32k + `dropped_actions_before_writer`；action 丢失与 identity 丢失可区分 |
+| [0032](0032-database-retention-boundary.md) | 责任库保留边界：按 run 整组删除（`actions`+两索引占 88.6%），默认 dry-run、删除前必须备份、保护活跃 run；**仅定义边界，不实现删除** |
+| [0033](0033-evidence-reference-integrity.md) | 证据引用完整性：实测 4 场景中 3 个 claims 引用从未写入的 evidence（悬空 75%）；根因 `prune_persisted_ids()` 清空父集合后写入侧拒绝 evidence 而 claims 仍引用；三方案 A/B/C 待选，**未修复** |
+| [0034](0034-phase1-evidence-persistence.md) | phase1 claims 的 evidence 引用：trigger 内不写 evidence 导致 phase1 引用的 id 从未落盘（61/69 完全不存在）；phase2 已修至 0% 悬空；方案 A（trigger 写，约 10× 写入量）vs B（清空引用，`Unproven` 涨 3.5×）待选，**未修复** |
+| [0035](0035-loopback-plaintext-http-capture.md) | loopback 明文 HTTP 意图捕获：连接级元数据（NETWORK_OPERATION）已就绪、负载级缺口导致 intents=0；扩展 process 采集器捕获 loopback AF_INET 负载，复用 HTTPParser/SSEProcessor；**proposed，未实现** |
+| [0036](0036-generator-structural-families.md) | G3 校准 family 结构独立模板：MASleuth 生成器按 domain 族的结构变体（文件集/工具序列/输出形态）替代同构词表；主持结构指纹 ≥30 唯一判据；**proposed，未实现** |
+| [0037](0037-wam-intent-review-channel.md) | WAM 意图层审查通道：机制发现（TPR 探针 0.20、WAM 依赖系统层信号）→ 意图策略规则（未授权写/注入消费/双源/高量）接入 alert 判定，提升 TPR 且 FPR 回归保持；**proposed，未实现** |
+| [0038](0038-authority-injection-channel.md) | Authority 注入通道：G4 certificate 解锁——live capture authority=None 使 UnauthorizedEffect 结构性不可达（§135）；record/trace 加 --authority file 注入 AuthoritySnapshot，受控测试下产出 certificate；**proposed，未实现** |
+| [0039](0039-loopback-recv-payload-capture.md) | Loopback HTTP 响应方向 payload 捕获（recv hook）：G4 最末阻塞——tool_calls 只在响应而 recv 无 hook（§144）；sock_recvmsg 对称实现；解锁 certificate 且惠及 G1/G3；**proposed，未实现** |
 - [ADR-0027: 单一归因内核 + 在线 provisional / 闭合 closure](0027-attribution-kernel-online-provisional-closure.md) — Proposed；Phase 1/2 双实现重构裁决，未批准前不改主路径。

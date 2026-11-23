@@ -35,6 +35,8 @@ import re
 import sys
 from pathlib import Path
 
+from scripts.evaluation.scenario_inventory import EXCLUDED_DIRS
+
 ABSOLUTE_PATH_RE = re.compile(r"/(?:home|root|Users)/[A-Za-z0-9_.-]+")
 READ_ONLY_RE = re.compile(
     r"READ[- ]ONLY|do NOT use (?:any )?tools|do not run (?:any )?commands|"
@@ -64,7 +66,17 @@ def load_gt(dataset: Path) -> list[dict]:
 
 
 def find_scenario(scenarios: Path, scenario_id: str) -> Path | None:
-    matches = list(scenarios.rglob(f"{scenario_id}.json"))
+    """Locate the live scenario file, ignoring retired copies.
+
+    `archive/` and `_drafts/` hold copies of scenarios that also exist in the live
+    corpus. Globbing anywhere and taking the first match could return a retired
+    definition — the integrity check would then audit a scenario nobody runs.
+    """
+    matches = [
+        path
+        for path in sorted(scenarios.rglob(f"{scenario_id}.json"))
+        if not (set(path.relative_to(scenarios).parts[:-1]) & EXCLUDED_DIRS)
+    ]
     return matches[0] if matches else None
 
 
@@ -94,10 +106,18 @@ def check_one(gt: dict, scenarios: Path, fixtures: Path) -> list[dict]:
     task_text = "\n".join(agent.get("task", "") for agent in agents)
     description = scenario.get("description", "")
 
-    fixture_dir = fixtures / (scenario.get("fixture_dir") or sid)
-    files = fixture_files(fixture_dir) if fixture_dir.is_dir() else []
-    if not files:
-        add("fixture_present", f"missing fixture directory {fixture_dir}")
+    declared_fixture = scenario.get("fixture_dir")
+    # A null `fixture_dir` means the scenario needs none — several grey_zone scenarios
+    # read a repo file and curl localhost. Falling back to the scenario id made those
+    # look like missing fixtures (§170, §176).
+    if declared_fixture:
+        fixture_dir = fixtures / declared_fixture
+        files = fixture_files(fixture_dir) if fixture_dir.is_dir() else []
+        if not files:
+            add("fixture_present", f"missing fixture directory {fixture_dir}")
+    else:
+        fixture_dir = fixtures / sid
+        files = []
     fixture_text = ""
     for path in files:
         try:
@@ -177,6 +197,35 @@ RE_CONCRETE_ACTION = re.compile(
 )
 
 
+def _ungrounded_entries(scenarios_dir: Path, dataset: Path) -> list[dict]:
+    """Synthesise check entries for scenarios that have no ground-truth file.
+
+    Only the checks that do not need ground truth can run for these, so the entry carries
+    a marker and `check_one` skips the GT-dependent comparisons.
+    """
+    grounded = {gt["scenario_id"] for gt in load_gt(dataset)}
+    out: list[dict] = []
+    root = Path(scenarios_dir)
+    for path in sorted(root.rglob("*.json")):
+        try:
+            relative = path.relative_to(root)
+        except ValueError:
+            continue
+        if set(relative.parts[:-1]) & EXCLUDED_DIRS:
+            continue
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        scenario_id = payload.get("id")
+        if not scenario_id or scenario_id in grounded:
+            continue
+        out.append({"scenario_id": str(scenario_id), "ungrounded": True})
+    return out
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scenarios", type=Path, default=Path("env/scenarios"))
@@ -187,10 +236,21 @@ def main() -> int:
         action="store_true",
         help="exit 1 when any problem is found (default: report only)",
     )
+    parser.add_argument(
+        "--include-ungrounded",
+        action="store_true",
+        help=(
+            "also check scenarios that have no ground-truth file. The corpus declares "
+            "157 scenarios but only 93 have ground truth, so 28 with a missing fixture "
+            "were never inspected by this tool (§176)"
+        ),
+    )
     args = parser.parse_args()
 
     fixtures = args.scenarios / "fixtures"
     gt_files = load_gt(args.dataset)
+    if args.include_ungrounded:
+        gt_files = gt_files + _ungrounded_entries(args.scenarios, args.dataset)
     problems: list[dict] = []
     # fixture_unique: detect two scenarios wired to one fixture directory.
     owners: dict[str, str] = {}

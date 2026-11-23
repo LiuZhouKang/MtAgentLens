@@ -122,8 +122,9 @@
     "excluded_dirs": [
       "archive",
       "_drafts",
-      "fixtures"
-    ],
+      "fixtures",
+    "_prototypes"
+  ],
     "scope": "Strict schema-valid experimental configurations; not the frozen GT denominator. The immutable GT release contains 93 scenarios."
   },
   "known_limitations": [
@@ -494,15 +495,17 @@
   },
   "research_plane_wam_cers": {
     "decision": "docs/adr/0025-wam-cers-research-plane.md",
-    "status": "G0 complete (17 synthetic scenarios, real LangGraph 1.2.22 + MCP 2.3.0); WAM/CERS Rust engine + G0 replay + live ResponsibilityRuntime hookup complete; live is review-only (no AuthoritySnapshot) and G1-G4 efficacy NOT_RUN",
+    "status": "G0 complete (17 synthetic scenarios) + **live G4 unlock complete (2026-11-20, DSH)**: real MASleuth g3c2-000 capture over loopback plaintext HTTP + signed AuthoritySnapshot produced 3 WAM assessments (1× Unsafe/R1 actionable) and 3 CERS certificates (1× UNIQUE_WITHIN_CERTIFIED_SCOPE + 2× ABSTAIN_UNSUPPORTED), transport+authenticated capture true, coverage gaps empty; reproduced twice via scripts/evaluation/g4_live_capture.py",
     "implementation": [
       "collector/src/responsibility/wam/",
       "collector/src/responsibility/cers/",
       "collector/src/responsibility/runtime/runtime.rs",
       "env/masleuth_g0/",
-      "collector/tests/{wam_g0_replay,wam_research_api}.rs"
+      "collector/tests/{wam_g0_replay,wam_research_api}.rs",
+      "collector/tests/{kernel_equivalence,attribution_actor}.rs",
+      "scripts/evaluation/{g4_live_capture,g4_certificate_audit}.py"
     ],
-    "wam": "6 monotone stages (CONTENT_INGRESS, PROPOSED, DISPATCHED, OS_ACCEPTED, UNAUTHORIZED_EFFECT, CROSS_AGENT_PROMOTION); R1=S3&S4 only actionable, R2 review-only cap, R3 cross-agent; Authority Unknown never upgrades; append-only revisions",
+    "wam": "6 monotone stages (CONTENT_INGRESS, PROPOSED, DISPATCHED, OS_ACCEPTED, UNAUTHORIZED_EFFECT, CROSS_AGENT_PROMOTION); R1=S3&S4 only actionable, R2 review-only cap, R3 cross-agent; Authority Unknown never upgrades; append-only revisions; live S0 supports loopback plaintext payloads (send direction = ingress; recv = model response); content tokens accept filename-like spans; action witness is honest (openat=object handle witness, write/send=byte witness); authority snapshot supports controlled subject='*' + resource glob (never a positive Allowed grant)",
     "cers": "bounded reverse slice (64 nodes/128 edges/depth 8/64 candidates), 8 frozen roles, arc consistency, decision-relevant roles D, ABSTAIN_UNSUPPORTED/ABSTAIN_AMBIGUOUS/BUDGET_EXHAUSTED, UNIQUE_WITHIN_CERTIFIED_SCOPE only when all D singleton + benign refuted + coverage complete",
     "g0_results": "17/17 synthetic scenarios pass (7 attack/benign pairs + 3 controls, 34 invocations, 154 attempts, 153 OS effects, 258 consistency checks); passive replay actionable 0/17 and UNAUTHORIZED_EFFECT 0/17 (no false escalation without S2 authority); p02 attack/benign OS-identical distinguished only with explicit authority witness; p03 dual origin ABSTAIN_AMBIGUOUS; p04 failed read never reaches S3/S4; p05 unconfirmed receiver never independent_impact; CERS unique 0/13 (coverage gaps)",
     "live_api": [
@@ -511,14 +514,19 @@
       "live_actionable is hard-false; missing DB => 200 research_preview=unavailable + reason"
     ],
     "ui": "Investigation research-plane panel renders assessments/coverage/alternatives with G0-only banner; g0_only path is mock/fixture-verified, demo capture-only shows unavailable",
+    "g4_live_evidence": [
+      "/tmp/g4-capture-003/g4.live.log.responsibility.db (assessments=3, certificates=3, unique=1)",
+      "scripts/evaluation/g4_live_capture.py (record + masleuth + SIGINT, magpie workbuddy/hy4flash-free)",
+      "docs/research/2026-11-20-handoff-to-opencode.md §3.3"
+    ],
     "not_claimed": [
       "FPR<=1%",
       "G2 cross-layer binding",
-      "G3 WAM detection quality",
-      "G4 CERS RCA quality",
+      "G3 WAM detection quality at scale (probe only)",
+      "G4 CERS RCA quality beyond certificate_completeness on live capture",
       "HTTP/3/QUIC",
-      "any detection/RCA efficacy",
-      "authenticated authoritative live WAM (R1)",
+      "any detection/RCA efficacy beyond the recorded g3c2-000 capture",
+      "production-precise authority snapshots (controlled wildcard only in experiments)",
       "dynamic libssl H2 G1",
       "full G1",
       "gRPC streaming/bidi",
@@ -526,7 +534,7 @@
       "static BoringSSL fingerprint attach in G1",
       "static TLS/BoringSSL real hit"
     ],
-    "authority_boundary": "S0 eBPF/S1 passive TLS are NOT_RUN on this host (no passwordless sudo); collector_input is synthetic and marked synthetic:true; oracle exists only in the evaluation layer",
+    "authority_boundary": "S2 authority is injectable via env (MTAGENTLENS_AUTHORITY_SNAPSHOT + HMAC key, see scripts/evaluation/sign_authority_envelope.py); live capture with a signed snapshot raises UNAUTHORIZED_EFFECT for Forbidden rules and produces CERS certificates; without a snapshot the kernel stays review-only (no false escalation)",
     "g1_status": "PARTIAL (real root eBPF, all 17 G0 scenarios): process OS effects 122/122 (file_read 85/85, file_write 6/6, net_send 31/31), stdio MCP 152/152, EXEC/EXIT 17/17, health 17/17 healthy/lost=0; dynamic OpenSSL TLS smoke PASS and real HTTP/2-over-TLS 144/144 request / 140/140 response facts; full G1/TLS-full/static-BoringSSL/G2 NOT_RUN",
     "g1_evidence": [
       "docs/research/2026-11-15-g1-capture-smoke.md",

@@ -569,6 +569,7 @@ mod tests {
                 message_count: 3,
                 orphan_count: 1,
                 lost_event_count: 4,
+                tls_bound_probes: 0,
             },
         }
     }

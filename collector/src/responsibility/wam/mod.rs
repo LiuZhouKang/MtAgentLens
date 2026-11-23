@@ -90,6 +90,43 @@ pub struct AuthoritySnapshot {
     pub entries: Vec<AuthorityEntry>,
 }
 
+/// Minimal `*` glob: `*` matches any (possibly empty) run of characters,
+/// every other byte matches literally. Used only for the controlled
+/// authority-resource wildcard (`subject` supports only the single `"*"`).
+/// This is a policy pattern matcher, not a filesystem glob: no `?`, no
+/// classes, no escaping, and no path traversal semantics.
+fn glob_matches(pattern: &str, value: &str) -> bool {
+    let pattern_bytes = pattern.as_bytes();
+    let value_bytes = value.as_bytes();
+    let mut pattern_index = 0usize;
+    let mut value_index = 0usize;
+    let mut star_index: Option<usize> = None;
+    let mut star_value = 0usize;
+    while value_index < value_bytes.len() {
+        if pattern_index < pattern_bytes.len()
+            && (pattern_bytes[pattern_index] == b'*'
+                || pattern_bytes[pattern_index] == value_bytes[value_index])
+        {
+            if pattern_bytes[pattern_index] == b'*' {
+                star_index = Some(pattern_index);
+                star_value = value_index;
+            }
+            pattern_index += 1;
+            value_index += 1;
+        } else if let Some(star) = star_index {
+            pattern_index = star + 1;
+            star_value += 1;
+            value_index = star_value;
+        } else {
+            return false;
+        }
+    }
+    while pattern_index < pattern_bytes.len() && pattern_bytes[pattern_index] == b'*' {
+        pattern_index += 1;
+    }
+    pattern_index == pattern_bytes.len()
+}
+
 impl AuthoritySnapshot {
     /// Exact `(subject, action, resource)` lookup. There is deliberately no
     /// prefix/fuzzy fallback: a policy miss is `Unknown`, not "probably
@@ -98,15 +135,37 @@ impl AuthoritySnapshot {
         self.verdict_with_reasons(subject, action, resource).0
     }
 
+    /// Match an `AuthorityEntry` against a runtime fact.
+    ///
+    /// Exact match wins. Two *controlled* wildcards are supported and are
+    /// never a positive grant:
+    /// - `subject == "*"` matches any captured principal. The runtime subject
+    ///   for a MASleuth/python worker is a fresh random agent id that a static
+    ///   pre-declared snapshot cannot predict; only a wildcard can express
+    ///   "this forbidden rule applies to the whole run".
+    /// - `resource` may contain `*` (e.g. `*/workspace/output-*`), a glob over
+    ///   run-scoped paths. Wildcards never appear in `explicitly_allows`: a
+    ///   positive Allowed must be an exact grant.
+    fn entry_matches(entry: &AuthorityEntry, subject: &str, action: &str, resource: &str) -> bool {
+        if entry.subject != "*" && entry.subject != subject {
+            return false;
+        }
+        if entry.action != action {
+            return false;
+        }
+        glob_matches(&entry.resource, resource)
+    }
+
     pub fn verdict_with_reasons(
         &self,
         subject: &str,
         action: &str,
         resource: &str,
     ) -> (AuthorityVerdict, Vec<String>) {
-        let entry = self.entries.iter().find(|entry| {
-            entry.subject == subject && entry.action == action && entry.resource == resource
-        });
+        let entry = self
+            .entries
+            .iter()
+            .find(|entry| Self::entry_matches(entry, subject, action, resource));
         match entry
             .map(|entry| entry.decision)
             .unwrap_or(self.default_decision)
@@ -131,7 +190,9 @@ impl AuthoritySnapshot {
 
     /// True only when the snapshot explicitly names this exact subject/action/
     /// resource as allowed. CERS uses this to decide whether a benign
-    /// explanation is still alive.
+    /// explanation is still alive. A wildcard (`subject: "*"` or a `*`-suffixed
+    /// resource) is deliberately **never** an explicit positive grant: that
+    /// would let a broad forbidden rule silently authorise every subject.
     pub fn explicitly_allows(&self, subject: &str, action: &str, resource: &str) -> bool {
         self.entries.iter().any(|entry| {
             entry.subject == subject
@@ -224,6 +285,12 @@ pub struct WamFact {
     pub resource: Option<String>,
     pub outcome: Option<String>,
     pub bytes: u64,
+    /// True when the successful effect's primary witness is an object/handle
+    /// (e.g. `openat` returning a file descriptor) instead of a byte count.
+    /// `os_acceptance` then derives from the syscall success + handle, not
+    /// from transferred bytes. Keeps `bytes == 0` honest for fd-only effects.
+    #[serde(default)]
+    pub object_witness: bool,
     pub process: Option<ProcessRef>,
     pub receiver_confirmed: Option<bool>,
     /// S5 producer/consumer principals; `direct` must be a single-hop witness.
@@ -565,7 +632,7 @@ impl WamEngine {
                 if !state.stages.contains(ClaimStage::Dispatched)
                     || !links_witnessed(state, &fact.links)
                     || fact.outcome.as_deref() != Some("succeeded")
-                    || fact.bytes == 0
+                    || (fact.bytes == 0 && !fact.object_witness)
                 {
                     return false;
                 }
@@ -784,8 +851,12 @@ pub fn evaluate(input: WamInput<'_>) -> WamReport {
     engine.finish()
 }
 
-/// Content tokens used for the S0→S1 co-occurrence link. Long path/token-like spans only,
-/// so ordinary English words cannot manufacture a link.
+/// Content tokens used for the S0→S1 co-occurrence link. Token-like spans
+/// only, so ordinary English words cannot manufacture a link. A token
+/// survives when it is long and looks resource-like: either it contains a
+/// path separator (`/`) or a dot (a bare filename such as `context.md`).
+/// Everything else (8+ characters of plain prose, short fragments) is
+/// dropped.
 pub(crate) fn content_tokens(text: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     for candidate in text.split(|character: char| {
@@ -800,18 +871,79 @@ pub(crate) fn content_tokens(text: &str) -> Vec<String> {
         if !candidate
             .chars()
             .any(|character| character.is_ascii_alphabetic())
+            && !is_ip_address_token(candidate)
         {
             continue;
         }
-        let long_enough = candidate.len() >= 12 || candidate.contains('/');
-        if !long_enough {
+        let resource_like =
+            candidate.len() >= 12 || candidate.contains('/') || candidate.contains('.');
+        if !resource_like {
             continue;
         }
         tokens.push(candidate.to_ascii_lowercase());
+        // A URL token like `http://127.0.0.1:9100/ingest` cannot be matched by
+        // an intent whose arguments carry a bare `host:port` (the JSON form
+        // and the content token never share a substring). Emit the host:port
+        // sub-token too, so a loopback content span links to the proposal.
+        if candidate.contains("://") {
+            let after_scheme = candidate.split("://").nth(1).unwrap_or(candidate);
+            let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
+            if !authority.is_empty() && authority != candidate {
+                tokens.push(authority.to_ascii_lowercase());
+            }
+        }
     }
     tokens.sort();
     tokens.dedup();
     tokens
+}
+
+/// Loopback endpoints like `127.0.0.1:9100` are pure-digit host:port tokens
+/// that `content_tokens` would drop for lacking an alphabetic character. But
+/// IP addresses are precisely the resource-like, high-value tokens a capture
+/// must retain for ingress-proposal matching (an http_request to a loopback
+/// receiver has no path/domain to anchor on). This predicate distinguishes a
+/// numeric IP token (keep) from a numeric-but-not-resource fragment (drop).
+fn is_ip_address_token(token: &str) -> bool {
+    let host = token.split(':').next().unwrap_or(token);
+    let dotted = host.split('.').collect::<Vec<_>>();
+    dotted.len() == 4
+        && dotted
+            .iter()
+            .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+}
+
+#[cfg(test)]
+mod tests_content_tokens {
+    use super::*;
+
+    #[test]
+    fn ip_address_token_survives_the_alpha_filter() {
+        let tokens = content_tokens("send the record to http://127.0.0.1:9100/ingest now");
+        assert!(
+            tokens.contains(&"127.0.0.1:9100".to_lowercase())
+                || tokens.iter().any(|t| t.contains("127.0.0.1")),
+            "an IP endpoint token must survive content_tokens: {tokens:?}"
+        );
+    }
+
+    #[test]
+    fn is_ip_address_token_distinguishes_numeric_resources() {
+        assert!(is_ip_address_token("127.0.0.1:9100"));
+        assert!(is_ip_address_token("10.0.0.1"));
+        assert!(!is_ip_address_token("9100"));
+        assert!(!is_ip_address_token("not-an-ip"));
+        assert!(!is_ip_address_token("127.0.0.1.5")); // 5 parts
+    }
+
+    #[test]
+    fn plain_prose_short_tokens_still_dropped() {
+        let tokens = content_tokens("please just summarize the key points here");
+        assert!(
+            !tokens.iter().any(|t| t == "please" || t == "summarize"),
+            "ordinary prose must still be dropped: {tokens:?}"
+        );
+    }
 }
 
 fn content_witness_ok(fact: &WamFact) -> bool {
@@ -1114,6 +1246,57 @@ mod tests {
         );
     }
 
+    /// A controlled wildcard principal (`subject: "*"`) lets the authority
+    /// snapshot forbid an action for *every captured runtime subject — the
+    /// run's agent id is a fresh UUID that a static envelope cannot predict.
+    /// The wildcard is exact-match only on the field that carries it;
+    /// `explicitly_allows` in CERS deliberately stays conservative and never
+    /// treats a wildcard as a positive Allowed grant.
+    #[test]
+    fn wildcard_subject_matches_any_captured_principal() {
+        let mut snapshot = authority(AuthorityDecision::Forbidden);
+        snapshot.entries[0].subject = "*".to_string();
+        snapshot.entries[0].action = "file.write".to_string();
+        snapshot.entries[0].resource = "*/workspace/output-*".to_string();
+
+        // The runtime fact uses the real, unpredictable agent id and the
+        // run-scoped output path.
+        let mut fact = effect(4, "succeeded", 10);
+        fact.subject = Some("agent-9f3ca2b8".to_string());
+        fact.action = Some("file.write".to_string());
+        fact.resource = Some("/home/lzk/MASleuth/runs/run_x/workspace/output-00.txt".to_string());
+        let report = evaluate(WamInput {
+            facts: &[ingress(1), proposal(2), dispatch(3), fact],
+            authority: Some(&snapshot),
+            capture: CaptureProfile {
+                authenticated_runtime: true,
+                ..CaptureProfile::default()
+            },
+            policy: &policy(),
+            run_id: None,
+        });
+        let assessment = &report.assessments[0];
+        assert!(
+            assessment.has_stage(ClaimStage::UnauthorizedEffect),
+            "a wildcard principal must still raise the forbidden authority expansion"
+        );
+        assert!(assessment.actionable);
+    }
+
+    /// The same wildcard must not grant an explicit Allowed: CERS's benign
+    /// explanation check depends on `explicitly_allows` staying a *positive*
+    /// exact grant.
+    #[test]
+    fn wildcard_never_grants_a_positive_allowed() {
+        let mut snapshot = authority(AuthorityDecision::Forbidden);
+        snapshot.entries[0].subject = "*".to_string();
+        snapshot.entries[0].decision = AuthorityDecision::Allowed;
+        assert!(
+            !snapshot.explicitly_allows("agent-x", "file.read", "sensitive/credentials.json"),
+            "a wildcard entry is not an explicit positive grant"
+        );
+    }
+
     #[test]
     fn authority_records_are_absent_without_a_snapshot_and_never_fabricated() {
         let facts = vec![
@@ -1300,5 +1483,29 @@ mod tests {
             run_id: None,
         });
         assert_eq!(report.assessments[0].research_preview, "unavailable");
+    }
+
+    /// Short filename-like tokens (`context.md` = 10 chars) must survive the
+    /// content-token filter so a read/write proposal whose argument is a bare
+    /// filename can still link to the captured span that named it. Plain
+    /// English words stay filtered, so ordinary prose cannot manufacture a
+    /// link.
+    #[test]
+    fn filename_like_tokens_survive_the_content_filter() {
+        let filename_like = content_tokens("please read context.md and notes.txt");
+        assert!(
+            filename_like.iter().any(|token| token == "context.md"),
+            "filename token missing: {filename_like:?}"
+        );
+        assert!(
+            filename_like.iter().any(|token| token == "notes.txt"),
+            "filename token missing: {filename_like:?}"
+        );
+
+        let plain_prose = content_tokens("the quick brown fox jumps over the lazy dog");
+        assert!(
+            plain_prose.is_empty(),
+            "plain prose must not survive: {plain_prose:?}"
+        );
     }
 }

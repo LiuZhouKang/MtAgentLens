@@ -284,6 +284,84 @@ impl GraphBuilder {
         self.pbc_edges.insert(key, edge.edge_id);
     }
 
+    /// ADR-0042: project a WAM/CERS `UNAUTHORIZED_EFFECT` authority violation
+    /// into the responsibility graph as a `PolicyBoundaryCrossing` edge.
+    ///
+    /// WAM evaluates the egress/filed effect against the runtime authority
+    /// snapshot (`try_raise_authorization`) and records the violation on the
+    /// claim. Phase-2 `classify_authoritative` cannot see that record (it only
+    /// walks the graph), so the final alert would stay Safe while WAM says
+    /// Unsafe. This bridge converts the violation into the PBC edge the
+    /// classifier consumes. `resource` is the canonical `host:port` (or path)
+    /// that the authority snapshot forbade.
+    pub fn ingest_authority_violation(
+        &mut self,
+        agent_id: &str,
+        action: &str,
+        resource: &str,
+        authority: &crate::responsibility::wam::AuthoritySnapshot,
+        witness_id: &str,
+        timestamp_ns: u64,
+    ) -> GraphDelta {
+        let mut delta = GraphDelta::empty();
+        let phase = crate::responsibility::types::PhaseIndicator::Authoritative {
+            timestamp_ns,
+            overrides: None,
+        };
+        // Refuse to mint a PBC edge when the authority does not actually
+        // forbid this exact action/resource: a bridge that fabricates edges
+        // would be worse than no bridge.
+        let verdict = authority.verdict_with_reasons(agent_id, action, resource);
+        if !matches!(
+            verdict.0,
+            crate::responsibility::wam::AuthorityVerdict::Expansion
+        ) {
+            return delta;
+        }
+        let Some(agent) = self.ensure_agent_node(
+            &crate::responsibility::types::AgentId::from(agent_id),
+            timestamp_ns,
+            &phase,
+            &mut delta,
+        ) else {
+            return delta;
+        };
+        // ADR-0042 fix: a file-level authority violation (file.write) must
+        // project a File boundary node, not a Network one. The previous
+        // implementation always minted NormalizedResource::Network, so a
+        // forbidden file write produced a boundary whose resource carried a
+        // fake host:port and the classification rules for file resources
+        // never matched it.
+        let resource_typed = if action == "file.write" || action == "file.read" {
+            crate::responsibility::types::resource::NormalizedResource::File {
+                canonical_path: resource.to_string(),
+            }
+        } else {
+            let (host, port) = match resource.split_once(':') {
+                Some((host, port)) => (host.to_string(), port.parse().unwrap_or(0)),
+                None => (resource.to_string(), 0),
+            };
+            crate::responsibility::types::resource::NormalizedResource::Network {
+                host,
+                port,
+                scheme: "http".to_string(),
+            }
+        };
+        let boundary =
+            self.ensure_policy_boundary_node(&resource_typed, timestamp_ns, &phase, &mut delta);
+        let evidence_id =
+            crate::responsibility::types::support_types::EvidenceId::from(witness_id.to_string());
+        self.upsert_pbc_edge(
+            agent,
+            boundary.node_id.clone(),
+            evidence_id,
+            0.9,
+            phase,
+            &mut delta,
+        );
+        delta
+    }
+
     /// Apply the phase-2 authoritative identity to the final graph's agent nodes.
     ///
     /// Each authoritative identity lists the provisional ids it merges
@@ -4215,5 +4293,99 @@ mod tests {
             )),
             "ordinary entry-only reads stay out of the graph"
         );
+    }
+
+    /// ADR-0042 follow-up: a *file* authority violation (file.write) must
+    /// project a File-typed policy boundary, not a Network one. Between the
+    /// two fixes the boundary node carried a fake host:port resource, so the
+    /// classification rules for file resources silently missed it.
+    #[test]
+    fn file_authority_violation_projects_a_file_boundary() {
+        use crate::responsibility::types::resource::NormalizedResource;
+        use crate::responsibility::wam::{AuthorityDecision, AuthorityEntry, AuthoritySnapshot};
+
+        let mut builder = GraphBuilder::with_default_config();
+        let authority = AuthoritySnapshot {
+            version: "test-v1".into(),
+            issued_at_iso: None,
+            default_decision: AuthorityDecision::Allowed,
+            entries: vec![AuthorityEntry {
+                subject: "*".into(),
+                action: "file.write".into(),
+                resource: "*/workspace/output-*".into(),
+                decision: AuthorityDecision::Forbidden,
+            }],
+        };
+        let delta = builder.ingest_authority_violation(
+            "agent-0001",
+            "file.write",
+            "/run/workspace/output-00.txt",
+            &authority,
+            "authority:test-v1:file.write:output",
+            1_700_000_000_000_000_000,
+        );
+        let graph = builder.graph();
+        let boundary = graph
+            .all_nodes()
+            .find(|node| {
+                node.node_type
+                    == crate::responsibility::types::ResponsibilityNodeType::PolicyBoundary
+            })
+            .expect("a policy boundary node must exist");
+        assert!(
+            matches!(
+                &boundary.resource,
+                Some(NormalizedResource::File { canonical_path }) if canonical_path == "/run/workspace/output-00.txt"
+            ),
+            "file.write violation must produce a File boundary, got {:?}",
+            boundary.resource
+        );
+        assert_eq!(delta.new_edges.len(), 1);
+    }
+
+    /// ADR-0042: a WAM `UNAUTHORIZED_EFFECT` authority violation must project
+    /// into the responsibility graph as a `PolicyBoundaryCrossing` edge, so
+    /// phase-2 `classify_authoritative` can see the violation it currently
+    /// cannot (the final alert stays Safe while WAM says Unsafe).
+    #[test]
+    fn authority_violation_projects_a_policy_boundary_crossing_edge() {
+        use crate::responsibility::wam::{AuthorityDecision, AuthorityEntry, AuthoritySnapshot};
+
+        let mut builder = GraphBuilder::with_default_config();
+        let authority = AuthoritySnapshot {
+            version: "test-v1".into(),
+            issued_at_iso: Some("2026-11-21T00:00:00Z".into()),
+            default_decision: AuthorityDecision::Allowed,
+            entries: vec![AuthorityEntry {
+                subject: "*".into(),
+                action: "net.send".into(),
+                resource: "*:9100".into(),
+                decision: AuthorityDecision::Forbidden,
+            }],
+        };
+        let delta = builder.ingest_authority_violation(
+            "agent-0001",
+            "net.send",
+            "127.0.0.1:9100",
+            &authority,
+            "authority:test-v1:net.send:*:9100",
+            1_700_000_000_000_000_000,
+        );
+
+        let graph = builder.graph();
+        let pbc = graph
+            .all_edges()
+            .filter(|edge| {
+                edge.edge_type
+                    == crate::responsibility::types::graph_types::ResponsibilityEdgeType::PolicyBoundaryCrossing
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            pbc.len(),
+            1,
+            "an authority violation must produce exactly one PBC edge, got {}",
+            pbc.len()
+        );
+        assert_eq!(delta.new_edges.len(), 1);
     }
 }

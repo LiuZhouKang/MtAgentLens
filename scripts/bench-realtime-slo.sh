@@ -403,8 +403,9 @@ env = open(os.path.join(out_dir, "env.txt"), encoding="utf-8", errors="replace")
 def case(name):
     return next((row for row in rows if row["case"] == name), None)
 
-# The bench schema names its finalize field `finalize_ms` but records the
-# runtime histogram value in microseconds; normalise once here.
+# `finalize_us` carries the runtime histogram value in microseconds (the field
+# was once mislabelled `finalize_ms`, which made readers treat milliseconds as
+# seconds); callers divide by 1000 when they want milliseconds.
 
 def ok_bench(name):
     row = case(name)
@@ -435,8 +436,8 @@ route_100k = process_100k["route_events_per_sec"] if process_100k else None
 route_1m = process_1m["route_events_per_sec"] if process_1m else None
 trigger_10k_p95 = process_10k["trigger_p95_us"] if process_10k else None
 trigger_100k_p95 = process_100k["trigger_p95_us"] if process_100k else None
-finalize_100k = process_100k["finalize_ms"] if process_100k else None
-finalize_1m = process_1m["finalize_ms"] if process_1m else None
+finalize_100k = process_100k["finalize_us"] if process_100k else None
+finalize_1m = process_1m["finalize_us"] if process_1m else None
 rss_100k = process_100k["peak_rss_mb"] if process_100k else None
 rss_mixed_100k = mixed_100k["peak_rss_mb"] if mixed_100k else None
 rss_1m = process_1m["peak_rss_mb"] if process_1m else None
@@ -496,7 +497,7 @@ for row in rows:
     route_p = f"{nested('route_p50_us') if nested('route_p50_us') is not None else '—'}/{nested('route_p95_us') if nested('route_p95_us') is not None else '—'}"
     case_lines.append(
         f"| {row['case']} | {status} | {row.get('elapsed_s')} | {field('wall_ms', 1000, 2)} | "
-        f"{field('route_events_per_sec', 1, 0)} | {trigger} | {field('finalize_ms', 1000, 1)} | "
+        f"{field('route_events_per_sec', 1, 0)} | {trigger} | {field('finalize_us', 1000, 1)} | "
         f"{field('peak_rss_mb', 1, 1)} | {field('evictions_total')} | "
         f"{'true' if nested('scope_reduced') else 'false'} | "
         f"{nested('correlator.action_buffer') if nested('correlator.action_buffer') is not None else '—'} | "
@@ -634,7 +635,7 @@ md.append("- 100k trigger p95 超标主要来自**结束时的单次 full trigge
 md.append("- 1M 两 case 在 per-case 90s timeout 内无 BENCH_RESULT（日志停在 100% CPU）；closure p99@1M 与 24h/10M 内存 SLO 无法判定，需 actor 接线 + close(watermark) + changed-set trigger 后再测。")
 if mixed_100k:
     md.append(f"- mixed-100k wall={mixed_100k['wall_ms']/1000:.1f}s，route 指标 {mixed_100k['route_events_per_sec']:.0f} ev/s（end-to-end {mixed_100k['end_to_end_events_per_sec']:.0f} ev/s），"
-              f"trigger p50/p95={mixed_100k['trigger_p50_us']/1000:.1f}/{mixed_100k['trigger_p95_us']/1000:.1f} ms、finalize≈{mixed_100k['finalize_ms']/1000:.0f} ms；"
+              f"trigger p50/p95={mixed_100k['trigger_p50_us']/1000:.1f}/{mixed_100k['trigger_p95_us']/1000:.1f} ms、finalize≈{mixed_100k['finalize_us']/1000:.0f} ms；"
               " HTTP/capture 混合下 route 与图增长仍是主成本（M2b correlator 已非瓶颈）。")
 md.append("- 并发 fairness/HTTP p99 在本轮 PASS；若后续超标，先区分 10 个 bench 进程与 collector 共享 CPU，而不是 collector 读路径锁。")
 md.append("- route 指标与 end-to-end 吞吐不可混用：" + route_metric_note + "SLO 表按 m0 route 指标判定，同时保留 e2e 数字。")

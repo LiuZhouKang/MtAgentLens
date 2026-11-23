@@ -61,7 +61,7 @@ struct {
 
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
-    __uint(max_entries, 5);
+    __uint(max_entries, 6);
     __type(key, __u32);
     __type(value, struct send_miss_sample);
 } send_miss_by_op SEC(".maps");
@@ -70,6 +70,24 @@ struct {
  * attached. When false, send-family events are not staged at all and the
  * userspace diagnostic names the coverage gap instead of silently dropping. */
 bool send_meta_ready = false;
+/* Mirror map for the recv family (ADR-0039): socket metadata resolved by the
+ * probe_sock_recvmsg kprobe, consumed at sys_exit to decide whether a staged
+ * recv buffer belongs to a loopback peer (payload capture). Same value type
+ * as send_meta; the two maps are kept separate so a recv cannot be attached to
+ * a send metadata slot (TID reuse between the two probes is unsynchronised). */
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 8192);
+    __type(key, __u32);
+    __type(value, struct send_meta);
+} recv_meta_map SEC(".maps");
+/* Writable from userspace after load: true only when the probe_sock_recvmsg
+ * kprobe attached. When false, recv buffers are never staged and the userspace
+ * diagnostic names the coverage gap (mirror of send_meta_ready). */
+bool recv_meta_ready = false;
+/* Diagnostics: prove the recv kprobe is firing and the cache is written. */
+__u64 recv_meta_probe_calls = 0;
+__u64 recv_meta_probe_updates = 0;
 /* write(2)/writev(2) on connected sockets (Node/libuv, OpenSSL socket BIO). */
 bool socket_write_ready = false;
 /* Diagnostics: prove the kprobe is firing and the cache is written. */
@@ -270,6 +288,86 @@ struct {
     __type(value, struct event);
 } pending_syscalls SEC(".maps");
 
+/* True when an AF_INET/AF_INET6 peer address is a loopback address:
+ * 127.0.0.0/8 for IPv4 (stored network byte order), ::1 for IPv6. */
+static __always_inline bool is_loopback_peer(__u16 family, __u32 addr,
+                                             const __u8 addr6[16])
+{
+    if (family == MTL_AF_INET) {
+        /* 127.0.0.1 in network byte order stored little-endian is
+         * 0x0100007f on x86; the high byte is the first octet. Any
+         * 127.x.x.x is loopback, so mask the first octet. */
+        return (addr & 0x000000ffU) == 0x7fU;
+    }
+    if (family == MTL_AF_INET6) {
+        /* ::1 is all zeros except the last byte. */
+        int i;
+        for (i = 0; i < 15; i++)
+            if (addr6[i] != 0)
+                return false;
+        return addr6[15] == 1;
+    }
+    return false;
+}
+
+/* Emit a loopback HTTP payload event (ADR-0035).
+ *
+ * Called from complete_syscall after the send-family metadata is resolved,
+ * only when the peer is loopback and a userspace buffer pointer was staged.
+ * The payload event is a separate ring-buffer entry; the normal NETWORK_SEND
+ * event is emitted exactly as before whether or not a payload follows.
+ */
+static __always_inline void emit_loopback_payload(struct event *meta_event,
+                                                  const void *user_buf,
+                                                  __u32 requested_len,
+                                                  bool recv_dir)
+{
+    struct payload_event *pe;
+    pid_t pid = bpf_get_current_pid_tgid() >> 32;
+    struct task_struct *task;
+    __u32 copy_len;
+
+    if (!user_buf || requested_len == 0)
+        return;
+    /* Reserve the full entry (header + buf). The buf bytes that are not
+     * copied stay untouched; buf_size bounds what consumers read, so a
+     * 8 KiB memset is unnecessary and would fail BPF compilation (clang
+     * turns a large __builtin_memset into a libcall). Only the header is
+     * zeroed; tls_capture uses the same header-zero + bounded-buf pattern. */
+    pe = bpf_ringbuf_reserve(&rb, sizeof(*pe), 0);
+    if (!pe) {
+        inc_dropped(DROP_RINGBUF_FULL);
+        return;
+    }
+    __builtin_memset(pe, 0,
+                     __builtin_offsetof(struct payload_event, buf));
+    pe->type = EVENT_TYPE_NETWORK_PAYLOAD;
+    pe->recv_dir = recv_dir;
+    pe->pid = pid;
+    pe->ppid = 0;
+    pe->timestamp_ns = bpf_ktime_get_ns();
+    task = (struct task_struct *)bpf_get_current_task();
+    pe->ppid = BPF_CORE_READ(task, real_parent, tgid);
+    pe->start_time_ns = BPF_CORE_READ(task, group_leader, start_time);
+    pe->parent_start_time_ns = BPF_CORE_READ(task, real_parent,
+                                             group_leader, start_time);
+    bpf_get_current_comm(&pe->comm, sizeof(pe->comm));
+    pe->family = meta_event->net_op.family;
+    pe->port = meta_event->net_op.port;
+    pe->addr = meta_event->net_op.addr;
+    pe->len = requested_len;
+    copy_len = requested_len > MAX_PAYLOAD_LEN ? MAX_PAYLOAD_LEN : requested_len;
+    pe->buf_size = copy_len;
+    if (copy_len > 0) {
+        if (bpf_probe_read_user(pe->buf, copy_len, user_buf) < 0) {
+            inc_dropped(DROP_PAYLOAD_READ_FAILED);
+            bpf_ringbuf_discard(pe, 0);
+            return;
+        }
+    }
+    bpf_ringbuf_submit(pe, 0);
+}
+
 static __always_inline int stage_syscall(struct event *e)
 {
     __u32 tid = (__u32)bpf_get_current_pid_tgid();
@@ -335,6 +433,17 @@ int complete_syscall(struct trace_event_raw_sys_exit *ctx)
             e->net_op.peer_source = meta->peer_source;
             __builtin_memcpy(e->net_op.addr6, meta->addr6,
                              sizeof(e->net_op.addr6));
+            /* Loopback payload capture (ADR-0035): only when the socket peer
+             * resolved to a loopback address and a userspace buffer pointer
+             * was staged at enter. Everything else emits NETWORK_SEND exactly
+             * as before — the payload path never changes the metadata event. */
+            if (e->net_op.payload_ptr != 0 &&
+                is_loopback_peer(e->net_op.family, e->net_op.addr,
+                                 e->net_op.addr6)) {
+                emit_loopback_payload(
+                    e, (const void *)(unsigned long)e->net_op.payload_ptr,
+                    e->net_op.len, false);
+            }
             bpf_map_delete_elem(&send_meta_map, &tid);
         } else {
             /* A successful send-family syscall that reached the socket layer
@@ -367,6 +476,37 @@ int complete_syscall(struct trace_event_raw_sys_exit *ctx)
         (e->net_op.op == NET_OP_SEND || e->net_op.op == NET_OP_SENDMSG ||
          e->net_op.op == NET_OP_SENDTO))
         bpf_map_delete_elem(&send_meta_map, &tid);
+
+    /* recv-family loopback payload capture (ADR-0039). The staged user buffer
+     * is filled by the syscall, so the emitted bytes are [0, ret) — ret is
+     * the number of bytes actually received. The peer is resolved from the
+     * recv_meta kprobe; a non-loopback peer (or a failed syscall) discards. */
+    if (e->type == EVENT_TYPE_NETWORK_OPERATION && e->net_op.op == NET_OP_RECV) {
+        struct send_meta *meta = bpf_map_lookup_elem(&recv_meta_map, &tid);
+        if (meta) {
+            e->net_op.family = meta->family;
+            e->net_op.supported = meta->supported;
+            e->net_op.addr = meta->addr;
+            e->net_op.port = meta->port;
+            e->net_op.peer_source = meta->peer_source;
+            __builtin_memcpy(e->net_op.addr6, meta->addr6,
+                             sizeof(e->net_op.addr6));
+            if (e->net_op.payload_ptr != 0 && e->syscall_ret > 0 &&
+                is_loopback_peer(e->net_op.family, e->net_op.addr,
+                                 e->net_op.addr6)) {
+                emit_loopback_payload(
+                    e, (const void *)(unsigned long)e->net_op.payload_ptr,
+                    (__u32)e->syscall_ret, true);
+            }
+            bpf_map_delete_elem(&recv_meta_map, &tid);
+        } else {
+            /* A successful recv reaching the socket layer must have metadata;
+             * missing it is a measured loss (mirror of the send path). */
+            if (e->syscall_ret >= 0)
+                inc_dropped(DROP_RECV_META_MISSING);
+            bpf_map_delete_elem(&recv_meta_map, &tid);
+        }
+    }
     bpf_map_delete_elem(&pending_syscalls, &tid);
     bpf_ringbuf_submit(e, 0);
     return 0;
@@ -975,6 +1115,39 @@ int BPF_KPROBE(probe_sock_sendmsg, struct socket *sock, struct msghdr *msg)
     return 0;
 }
 
+/* kprobe on the common READ path: recv/recvfrom/recvmsg on a connected socket.
+ * Resolves the peer (family/addr/port) from the socket, mirroring
+ * probe_sock_sendmsg. On sys_exit the staged recv buffer is emitted as a
+ * loopback payload only when this metadata says the peer is on the loopback
+ * interface (ADR-0039). The msghdr argument exists for recvmsg; the peer is
+ * read from the socket itself, so a connected socket never needs msg_name. */
+SEC("kprobe")
+int BPF_KPROBE(probe_sock_recvmsg, struct socket *sock, struct msghdr *msg)
+{
+    __u32 tid = (__u32)bpf_get_current_pid_tgid();
+    struct sock *sk;
+    struct send_meta meta = {};
+
+    recv_meta_probe_calls++;
+    if (!recv_meta_ready)
+        return 0;
+    if (!sock)
+        return 0;
+    sk = BPF_CORE_READ(sock, sk);
+    if (!sk)
+        return 0;
+
+    meta.family = (__u16)BPF_CORE_READ(sk, __sk_common.skc_family);
+    meta.peer_source = NET_PEER_NONE;
+    /* recvmsg may carry no msg_name; the connected socket peer is sufficient
+     * for loopback classification. Fall back to the socket only. */
+    meta_peer_from_sk(&meta, sk, meta.family);
+
+    if (bpf_map_update_elem(&recv_meta_map, &tid, &meta, BPF_ANY) == 0)
+        recv_meta_probe_updates++;
+    return 0;
+}
+
 /* Common NETWORK_OPERATION event allocation for connect and send-family. */
 static __always_inline struct event *network_event_begin(__u8 op)
 {
@@ -1204,7 +1377,8 @@ static __always_inline __u32 sendmsg_total_len(const void *umsg)
 /* Stage a send-family event whose family/peer is only known after the kernel
  * socket layer runs (send(2), sendmsg(2), sendto(NULL)). The exit hook fills
  * the peer from send_meta_map or drops the event (AF_UNIX / no metadata). */
-static __always_inline int stage_socket_send(__u8 op, int sockfd, __u32 len)
+static __always_inline int stage_socket_send(__u8 op, int sockfd, __u32 len,
+                                      const void *buf)
 {
     __u32 tid = (__u32)bpf_get_current_pid_tgid();
     struct event *e;
@@ -1218,7 +1392,72 @@ static __always_inline int stage_socket_send(__u8 op, int sockfd, __u32 len)
     e->net_op.op = op;
     e->net_op.sockfd = sockfd;
     e->net_op.len = len;
+    /* Loopback payload capture (ADR-0035): remember the userspace buffer only
+     * when the destination is a loopback peer; the peer is resolved at
+     * sys_exit from the socket, so the pointer is staged and consumed there.
+     * A NULL buf (some sendmsg paths) is a skipped capture, counted at exit. */
+    e->net_op.payload_ptr = (unsigned long long)(unsigned long)buf;
     return stage_syscall(e);
+}
+
+/* Stage a recv-family syscall for loopback payload capture (ADR-0039).
+ *
+ * Unlike send, the userspace buffer is *empty* at enter and is filled by the
+ * syscall; the emitted bytes are therefore read at sys_exit when the data is
+ * resident. We stage the buffer pointer and the maximum length so exit can
+ * copy the received bytes [0, ret) into the payload event. The recv metadata
+ * (peer/loopback) comes from the probe_sock_recvmsg kprobe, mirrored from the
+ * send path. */
+static __always_inline int stage_socket_recv(int sockfd, __u32 len,
+                                             const void *buf)
+{
+    __u32 tid = (__u32)bpf_get_current_pid_tgid();
+    struct event *e;
+
+    if (!recv_meta_ready)
+        return 0;
+    bpf_map_delete_elem(&recv_meta_map, &tid);
+    e = network_event_begin(NET_OP_RECV);
+    if (!e)
+        return 0;
+    e->net_op.op = NET_OP_RECV;
+    e->net_op.sockfd = sockfd;
+    e->net_op.len = len;
+    /* The buffer pointer is staged unconditionally; the peer is resolved at
+     * sys_exit and only a loopback peer emits a payload (mirror of send). */
+    e->net_op.payload_ptr = (unsigned long long)(unsigned long)buf;
+    return stage_syscall(e);
+}
+
+static __always_inline int trace_recvfrom(struct trace_event_raw_sys_enter *ctx)
+{
+    /* recvfrom(int sockfd, void *buf, size_t len, int flags,
+     *          struct sockaddr *src_addr, socklen_t *addrlen)
+     * The src_addr belongs to the caller's buffer; the connected socket peer
+     * is resolved from the socket at exit, so buf/len are all we stage. */
+    return stage_socket_recv((int)ctx->args[0], (__u32)ctx->args[2],
+                             (const void *)ctx->args[1]);
+}
+
+static __always_inline int trace_recv(struct trace_event_raw_sys_enter *ctx)
+{
+    /* recv(int sockfd, void *buf, size_t len, int flags) */
+    return stage_socket_recv((int)ctx->args[0], (__u32)ctx->args[2],
+                             (const void *)ctx->args[1]);
+}
+
+/* Forward declaration: defined after the recv family (sendmsg_first_iov sits
+ * below trace_recvmsg). recvmsg uses the same userspace-msghdr helpers. */
+static __always_inline const void *sendmsg_first_iov(const void *umsg);
+
+static __always_inline int trace_recvmsg(struct trace_event_raw_sys_enter *ctx)
+{
+    /* recvmsg(int sockfd, struct msghdr *msg, int flags).
+     * Use the first iovec base and aggregate length of the *userspace* msghdr
+     * (glibc layout, same offsets as sendmsg_first_iov/sendmsg_total_len). */
+    return stage_socket_recv((int)ctx->args[0],
+                             sendmsg_total_len((const void *)ctx->args[1]),
+                             sendmsg_first_iov((const void *)ctx->args[1]));
 }
 
 static __always_inline int trace_sendto(struct trace_event_raw_sys_enter *ctx)
@@ -1236,21 +1475,49 @@ static __always_inline int trace_sendto(struct trace_event_raw_sys_enter *ctx)
 	if (addr && addrlen >= 2)
 		return trace_network(addr, addrlen, NET_OP_SENDTO, (int)ctx->id);
 	return stage_socket_send(NET_OP_SENDTO, (int)ctx->args[0],
-				 (__u32)ctx->args[2]);
+				 (__u32)ctx->args[2], (const void *)ctx->args[1]);
 }
 
 static __always_inline int trace_send(struct trace_event_raw_sys_enter *ctx)
 {
 	/* send(int sockfd, const void *buf, size_t len, int flags) */
 	return stage_socket_send(NET_OP_SEND, (int)ctx->args[0],
-				 (__u32)ctx->args[2]);
+				 (__u32)ctx->args[2], (const void *)ctx->args[1]);
+}
+
+/* Return the first iovec base of a *userspace* struct msghdr, or NULL.
+ * sendmsg(2) receives the glibc layout (msg_iov at offset 16, iov_base at
+ * iov[0]), not the kernel vmlinux msghdr — reading the kernel layout here
+ * would mis-read the user pointer. The offsets match sendmsg_total_len below.
+ * Only the first iovec is read: httpx sends one contiguous HTTP payload, so
+ * the first iov carries the request; a missing or unreadable iov skips the
+ * payload capture (counted at exit), never fabricates one. */
+__always_inline const void *sendmsg_first_iov(const void *umsg)
+{
+    void *iov = NULL;
+
+    if (!umsg)
+        return NULL;
+    if (bpf_probe_read_user(&iov, sizeof(iov),
+                            (const char *)umsg + 16) != 0)
+        return NULL;
+    if (!iov)
+        return NULL;
+    {
+        void *base = NULL;
+
+        if (bpf_probe_read_user(&base, sizeof(base), iov) != 0)
+            return NULL;
+        return base;
+    }
 }
 
 static __always_inline int trace_sendmsg(struct trace_event_raw_sys_enter *ctx)
 {
 	/* sendmsg(int sockfd, const struct msghdr *msg, int flags) */
 	return stage_socket_send(NET_OP_SENDMSG, (int)ctx->args[0],
-				 sendmsg_total_len((const void *)ctx->args[1]));
+				 sendmsg_total_len((const void *)ctx->args[1]),
+				 sendmsg_first_iov((const void *)ctx->args[1]));
 }
 
 /* One architecture-provided syscall-number dispatch keeps entry/exit on the
@@ -1297,6 +1564,15 @@ int enter_syscall(struct trace_event_raw_sys_enter *ctx)
 #endif
 #ifdef __NR_sendmsg
     case __NR_sendmsg: return trace_sendmsg(ctx);
+#endif
+#ifdef __NR_recvfrom
+    case __NR_recvfrom: return trace_recvfrom(ctx);
+#endif
+#ifdef __NR_recv
+    case __NR_recv: return trace_recv(ctx);
+#endif
+#ifdef __NR_recvmsg
+    case __NR_recvmsg: return trace_recvmsg(ctx);
 #endif
     default: return 0;
     }

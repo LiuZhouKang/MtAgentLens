@@ -1326,6 +1326,7 @@ mod tests {
                 tls_session_count: 2,
                 message_count: 0,
                 orphan_count: 0,
+                tls_bound_probes: 0,
                 lost_event_count: 0,
             },
         };

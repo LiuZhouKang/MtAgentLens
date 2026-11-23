@@ -21,6 +21,13 @@ const COMMANDS = [
     href: '/investigations',
   },
   { id: 'traces', label: '追踪', desc: 'Span 瀑布 + 进程树', keys: 'gt', href: '/traces' },
+  {
+    id: 'g4',
+    label: '研究 · G4 证书',
+    desc: '跨 run CERS 证书浏览',
+    keys: 'gr',
+    href: '/research/g4',
+  },
 ] as const;
 
 export function CommandPalette({ onClose }: { onClose: () => void }) {

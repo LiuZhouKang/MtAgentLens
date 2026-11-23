@@ -13,9 +13,15 @@ def _require(condition, message):
 
 
 def _snapshot(value):
-    _require(isinstance(value, dict) and set(value) == {
+    # `boot_time_ns` is optional so captures recorded before it was added stay
+    # readable; a reader that needs the epoch<->monotonic bridge must check for
+    # it explicitly instead of assuming it exists.
+    _require(isinstance(value, dict) and set(value) in ({
         'schema', 'pid', 'procfs_pid', 'procfs_start_ticks', 'nspid', 'boot_id',
-        'namespaces', 'time_offsets_ns', 'pid_space_status'}, 'Invalid collector process context')
+        'namespaces', 'time_offsets_ns', 'pid_space_status'},
+        {'schema', 'pid', 'procfs_pid', 'procfs_start_ticks', 'nspid', 'boot_id',
+         'namespaces', 'time_offsets_ns', 'pid_space_status', 'boot_time_ns'}),
+        'Invalid collector process context')
     _require(value['schema'] == 'mtagentlens.collector-process/v1', 'Unsupported collector process context')
     _require(type(value['pid']) is int and value['pid'] > 0, 'Invalid collector pid')
     for field in ('procfs_pid', 'procfs_start_ticks'):
@@ -41,6 +47,9 @@ def _snapshot(value):
     offsets = value['time_offsets_ns']
     _require(isinstance(offsets, dict) and set(offsets) == {'monotonic', 'boottime'} and
              all(offset is None or type(offset) is int for offset in offsets.values()), 'Invalid collector time offsets')
+    if 'boot_time_ns' in value:
+        _require(type(value['boot_time_ns']) is int and value['boot_time_ns'] > 0,
+                 'Invalid collector boot instant')
     status = value['pid_space_status']
     _require(status in ('observed', 'unavailable', 'pid_space_mismatch'), 'Invalid collector context status')
     if status == 'observed':

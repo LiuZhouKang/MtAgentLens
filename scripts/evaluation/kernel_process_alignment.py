@@ -125,7 +125,21 @@ def align_kernel_processes(rows, context, mappings):
             if offset is None:
                 reasons.append('runner_clock_offset_unavailable')
             if not reasons:
+                # The launch window is built from epoch timestamps, but
+                # `process_namespace_mappings.start_time_ns` is kernel
+                # `task_struct.start_time`: nanoseconds on CLOCK_MONOTONIC
+                # (since boot, ~1e14). `timens_offsets` is a *time namespace*
+                # offset and reads 0/0 on a normal host, so subtracting it
+                # cannot bridge the clocks — the range test then never matches
+                # and every actor reports `no_matching_kernel_process` on
+                # exactly the hosts this is meant to run on. The collector's
+                # recorded boot instant is the actual epoch<->monotonic bridge.
                 window = [attempt['timestamp_ns']-offset, row['timestamp_ns']-offset]
+                # The collector records the boot instant on the epoch clock;
+                # that value is the epoch<->monotonic bridge.
+                boot_time_ns = (before or {}).get('boot_time_ns')
+                if boot_time_ns:
+                    window = [max(0, window[0]-boot_time_ns), max(0, window[1]-boot_time_ns)]
                 tgid = observation['target']['nspid'][-1]
                 for record in mappings['records']:
                     mapped = record['pid_namespace']

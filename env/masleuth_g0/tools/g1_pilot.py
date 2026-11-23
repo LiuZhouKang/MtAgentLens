@@ -107,6 +107,110 @@ def iter_json_lines(text: str):
             continue
 
 
+def read_wam_report(db_path: Path) -> dict[str, Any]:
+    """Read the runtime's `wam_report` checkpoint from a responsibility DB.
+
+    The runtime persists this at finalize. Its `protocol` block is the only
+    evidence that real stdio frames reached the WAM plane: `requests` counts
+    `tools/call` JSON-RPC requests parsed out of the captured pipe bytes, and
+    `dispatched` counts the matching responses. `--capture-only` runs never
+    produce it because the runtime is not constructed at all.
+    """
+    import sqlite3
+
+    if not db_path.is_file():
+        return {"present": False, "reason": "db_missing", "path": str(db_path)}
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    except sqlite3.Error as exc:  # pragma: no cover - defensive
+        return {"present": False, "reason": f"db_unreadable: {exc}"}
+    try:
+        row = conn.execute(
+            "select payload_json from analysis_checkpoints"
+            " where checkpoint_kind='wam_report' order by rowid desc limit 1"
+        ).fetchone()
+        assessments = conn.execute("select count(*) from wam_assessments").fetchone()[0]
+    except sqlite3.Error as exc:
+        return {"present": False, "reason": f"query_failed: {exc}"}
+    finally:
+        conn.close()
+    if row is None:
+        return {"present": False, "reason": "no_wam_report", "wam_assessments": assessments}
+    payload = json.loads(row[0])
+    return {
+        "present": True,
+        "protocol": payload.get("protocol"),
+        "coverage": payload.get("coverage"),
+        "live_actionable": payload.get("live_actionable"),
+        "research_preview": payload.get("research_preview"),
+        "wam_assessments": assessments,
+    }
+
+
+def read_identity_attribution(db_path: Path, oracle_attempts: list[dict]) -> dict[str, Any]:
+    """Measure G2 cross-layer binding on a real capture.
+
+    G2 asks for attribution accuracy and abstention rate on topologies that have
+    ground truth. The G0 topology is the charter's core counterexample: logical
+    agents A and B run as concurrent tasks inside one controller process and
+    multiplex tool calls through one MCP stdio session to one shared worker, so
+    every OS-observable field (pid, tool, arguments) is identical between them.
+    Attribution is therefore *physically undecidable*, and the only correct
+    answer is abstention — a system that binds an agent here is guessing.
+
+    Truth comes from the oracle (`tool_attempts[].agent_id`). The prediction is
+    whatever authoritative identity the collector persisted. `agent_identities`
+    rows are the bound set; `provisional_identities` with `primary_signal ==
+    "Unknown"` are the abstentions.
+    """
+    import sqlite3
+
+    truth_agents = sorted({a.get("agent_id") for a in oracle_attempts if a.get("agent_id")})
+    controller_pids = sorted(
+        {a.get("controller_pid") for a in oracle_attempts if a.get("controller_pid")}
+    )
+    if not db_path.is_file():
+        return {"present": False, "reason": "db_missing", "truth_agents": truth_agents}
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    except sqlite3.Error as exc:  # pragma: no cover - defensive
+        return {"present": False, "reason": f"db_unreadable: {exc}"}
+    try:
+        bound = conn.execute("select count(*) from agent_identities").fetchone()[0]
+        signals: dict[str, int] = {}
+        for signal, count in conn.execute(
+            "select primary_signal, count(*) from provisional_identities group by primary_signal"
+        ):
+            signals[str(signal)] = count
+        provisional = sum(signals.values())
+    except sqlite3.Error as exc:
+        return {"present": False, "reason": f"query_failed: {exc}", "truth_agents": truth_agents}
+    finally:
+        conn.close()
+
+    abstained = signals.get("Unknown", 0)
+    # One controller process hosts both logical agents, so the oracle declares
+    # two agents for one OS-observable identity.
+    shared_identity = len(controller_pids) == 1 and len(truth_agents) > 1
+    return {
+        "present": True,
+        "truth_agents": truth_agents,
+        "controller_pids": controller_pids,
+        "shared_os_identity": shared_identity,
+        "authoritative_agent_identities": bound,
+        "provisional_total": provisional,
+        "provisional_by_signal": signals,
+        "abstained": abstained,
+        "abstention_rate": round(abstained / provisional, 4) if provisional else None,
+        # A shared OS identity cannot distinguish its logical agents, so any
+        # bound identity here is a guess rather than a measurement.
+        "correct_behaviour": (
+            "abstain" if shared_identity else "bind"
+        ),
+        "bound_on_undecidable_topology": bound > 0 and shared_identity,
+    }
+
+
 def start_root_collector(
     work_dir: Path, tag: str, args: list[str]
 ) -> dict[str, Any]:
@@ -808,6 +912,8 @@ def run_scenario(
     batch_id: str,
     attach_wait: float,
     run_timeout: float,
+    wam_runtime: bool = False,
+    g2_runtime: bool = False,
 ) -> dict[str, Any]:
     scenario_work = work_dir / scenario
     scenario_work.mkdir(parents=True, exist_ok=True)
@@ -830,7 +936,8 @@ def run_scenario(
             "--system",
             "--system-interval",
             "1",
-            "--capture-only",
+            # G2 needs the OS/process runtime, which `--capture-only` skips.
+            *([] if g2_runtime else ["--capture-only"]),
             "-o",
             str(scenario_work / f"{scenario}-process.log"),
             "-q",
@@ -888,7 +995,10 @@ def run_scenario(
                 "--stdio",
                 "--pid",
                 str(worker_pid),
-                "--capture-only",
+                # Capture-only returns before the runtime is built, so the WAM
+                # protocol plane never runs. `--wam-runtime` drops the flag so a
+                # real capture exercises stdio -> MCP JSON-RPC -> WAM end to end.
+                *([] if wam_runtime else ["--capture-only"]),
                 "-o",
                 str(scenario_work / f"{scenario}-stdio.log"),
                 "-q",
@@ -953,6 +1063,29 @@ def run_scenario(
     )
     stdio_match = match_stdio_calls(stdio_capture["frames"], oracle)
 
+    # Only a runtime-enabled capture can show the stdio -> MCP -> WAM chain.
+    # Recording "absent" on a --capture-only run keeps the two modes distinct
+    # instead of letting a missing DB read as "the chain produced nothing".
+    wam_report = (
+        read_wam_report(Path(f"{collector_b['log']}.responsibility.db"))
+        if (wam_runtime and collector_b is not None)
+        else {"present": False, "reason": "capture_only_mode"}
+    )
+    # G2 binding is only observable when the runtime ran; a capture-only run
+    # never resolves identity, so it must not be scored as abstention.
+    # G2 binding needs OS/process evidence, which lives in collector A's runtime.
+    # Collector B captures stdio only (`--process=false`), so it never resolves a
+    # process identity; scoring its empty identity tables as "abstention" would
+    # report a fabricated zero. Until collector A runs a runtime, G2 stays
+    # explicitly NOT_RUN rather than silently empty.
+    identity_attribution = (
+        read_identity_attribution(
+            Path(f"{collector_a['log']}.responsibility.db"), oracle["attempts"]
+        )
+        if Path(f"{collector_a['log']}.responsibility.db").is_file()
+        else {"present": False, "reason": "process_collector_is_capture_only"}
+    )
+
     observed = (oracle["outcomes"][0]["observed"] if oracle["outcomes"] else {})
     result.update(
         {
@@ -991,6 +1124,8 @@ def run_scenario(
             },
             "process_effect_match": effect_match,
             "stdio_match": stdio_match,
+            "wam_report": wam_report,
+            "identity_attribution": identity_attribution,
         }
     )
     log(
@@ -1025,6 +1160,24 @@ def main(argv: list[str] | None = None) -> int:
         help="overall wall-clock deadline; remaining scenarios are reported as not_run",
     )
     parser.add_argument("--keep-work-dir", action="store_true")
+    parser.add_argument(
+        "--g2-runtime",
+        action="store_true",
+        help=(
+            "drop --capture-only from the process collector so its responsibility "
+            "runtime runs; needed to measure G2 cross-layer binding, which reads "
+            "process/identity evidence"
+        ),
+    )
+    parser.add_argument(
+        "--wam-runtime",
+        action="store_true",
+        help=(
+            "drop --capture-only from the stdio collector so the responsibility "
+            "runtime is built and the stdio -> MCP JSON-RPC -> WAM chain runs; "
+            "adds a wam_report block (protocol.requests/dispatched) per scenario"
+        ),
+    )
     args = parser.parse_args(argv)
 
     if not COLLECTOR.is_file():
@@ -1061,6 +1214,8 @@ def main(argv: list[str] | None = None) -> int:
                     batch_id,
                     attach_wait=args.attach_wait,
                     run_timeout=min(args.run_timeout, max(10.0, remaining - 8.0)),
+                    wam_runtime=args.wam_runtime,
+                    g2_runtime=args.g2_runtime,
                 )
             )
         except Exception as exc:  # noqa: BLE001 - report, do not hide

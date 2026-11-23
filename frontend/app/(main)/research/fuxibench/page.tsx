@@ -68,6 +68,7 @@ export default function FuxiBenchResearchPage() {
             { href: '/', label: '返回运行控制台' },
             { href: '/overview', label: '打开仪表盘' },
             { href: '/investigations', label: '打开调查工作台' },
+            { href: '/research/g4', label: '打开 G4 证书浏览器' },
           ].map((item) => (
             <Link
               key={item.href}

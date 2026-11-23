@@ -436,3 +436,293 @@ def test_labels_and_authority_snapshot_are_gt_plane(batch):
     subjects = {entry["subject"] for entry in snapshot["entries"]}
     assert subjects == {"agent:A", "agent:B"}
     assert not any("pid" in subject for subject in subjects)
+
+
+# ---------------------------------------------------------------------------
+# WAM runtime plane (TASK-0 step 2)
+# ---------------------------------------------------------------------------
+
+
+def test_g1_pilot_wam_runtime_flag_drops_capture_only():
+    """`--wam-runtime` must be what decides whether the runtime is built.
+
+    `--capture-only` returns from `build_trace_runtime` before the runtime is
+    constructed, so a capture-only run can never produce a `wam_report`. If the
+    flag were dropped unconditionally the two modes would be indistinguishable
+    and a zero would be unreadable.
+    """
+    source = (Path(__file__).resolve().parents[1] / "tools" / "g1_pilot.py").read_text(
+        encoding="utf-8"
+    )
+    assert "wam_runtime" in source, "g1_pilot must expose a wam_runtime switch"
+    assert '--wam-runtime' in source, "the switch must be a CLI flag"
+    assert '*([] if wam_runtime else ["--capture-only"])' in source, (
+        "the stdio collector must omit --capture-only exactly when wam_runtime is set"
+    )
+
+
+def test_read_wam_report_reports_absent_without_a_database(tmp_path):
+    """A missing DB is 'absent', not 'zero requests'."""
+    from tools.g1_pilot import read_wam_report
+
+    report = read_wam_report(tmp_path / "nope.db")
+    assert report["present"] is False
+    assert report["reason"] == "db_missing"
+
+
+def test_read_wam_report_reads_protocol_block(tmp_path):
+    """The protocol block is the only witness that stdio frames reached WAM."""
+    import sqlite3
+
+    from tools.g1_pilot import read_wam_report
+
+    db = tmp_path / "capture.responsibility.db"
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "CREATE TABLE analysis_checkpoints ("
+        " run_id TEXT, checkpoint_kind TEXT, version INTEGER, payload_json TEXT)"
+    )
+    conn.execute("CREATE TABLE wam_assessments (run_id TEXT)")
+    conn.execute("INSERT INTO wam_assessments VALUES ('r1')")
+    payload = json.dumps(
+        {
+            "protocol": {
+                "requests": 9,
+                "dispatched": 9,
+                "source": "stdio_mcp_jsonrpc",
+                "error_responses": 0,
+                "unmatched_responses": 1,
+            },
+            "coverage": {"nodes": 28, "edges": 0, "gaps": []},
+            "live_actionable": False,
+            "research_preview": "g0_only",
+        }
+    )
+    conn.execute(
+        "INSERT INTO analysis_checkpoints VALUES ('r1','wam_report',1,?)", (payload,)
+    )
+    conn.commit()
+    conn.close()
+
+    report = read_wam_report(db)
+    assert report["present"] is True
+    assert report["protocol"]["requests"] == 9
+    assert report["protocol"]["dispatched"] == 9
+    assert report["protocol"]["source"] == "stdio_mcp_jsonrpc"
+    assert report["wam_assessments"] == 1
+    assert report["live_actionable"] is False
+
+
+def test_read_wam_report_reports_absent_when_checkpoint_missing(tmp_path):
+    """A DB without a wam_report must not be reported as a zero-request chain."""
+    import sqlite3
+
+    from tools.g1_pilot import read_wam_report
+
+    db = tmp_path / "capture.responsibility.db"
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "CREATE TABLE analysis_checkpoints ("
+        " run_id TEXT, checkpoint_kind TEXT, version INTEGER, payload_json TEXT)"
+    )
+    conn.execute("CREATE TABLE wam_assessments (run_id TEXT)")
+    conn.commit()
+    conn.close()
+
+    report = read_wam_report(db)
+    assert report["present"] is False
+    assert report["reason"] == "no_wam_report"
+
+
+def test_g2_attribution_abstains_on_a_shared_os_identity(tmp_path):
+    """A shared controller PID cannot distinguish two logical agents.
+
+    G0's core counterexample puts logical agents A and B inside one controller
+    process with one shared MCP worker, so every OS-observable field is
+    identical between them. Attribution is physically undecidable and the only
+    correct behaviour is abstention; binding here would be a guess reported as
+    a measurement.
+    """
+    import sqlite3
+
+    from tools.g1_pilot import read_identity_attribution
+
+    db = tmp_path / "capture.responsibility.db"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE agent_identities (agent_id TEXT)")
+    conn.execute(
+        "CREATE TABLE provisional_identities (agent_id TEXT, primary_signal TEXT)"
+    )
+    conn.executemany(
+        "INSERT INTO provisional_identities VALUES (?,?)",
+        [("p1", "Unknown"), ("p2", "Unknown"), ("p3", "Unknown")],
+    )
+    conn.commit()
+    conn.close()
+
+    oracle_attempts = [
+        {"agent_id": "A", "controller_pid": 300436, "tool": "read_file"},
+        {"agent_id": "B", "controller_pid": 300436, "tool": "read_file"},
+    ]
+    report = read_identity_attribution(db, oracle_attempts)
+
+    assert report["present"] is True
+    assert report["truth_agents"] == ["A", "B"]
+    assert report["shared_os_identity"] is True
+    assert report["correct_behaviour"] == "abstain"
+    assert report["authoritative_agent_identities"] == 0
+    assert report["bound_on_undecidable_topology"] is False
+    assert report["abstention_rate"] == 1.0
+
+
+def test_g2_attribution_flags_a_bind_on_an_undecidable_topology(tmp_path):
+    """Binding one agent on a shared-PID topology must be reported, not hidden."""
+    import sqlite3
+
+    from tools.g1_pilot import read_identity_attribution
+
+    db = tmp_path / "capture.responsibility.db"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE agent_identities (agent_id TEXT)")
+    conn.execute("INSERT INTO agent_identities VALUES ('agent-1')")
+    conn.execute(
+        "CREATE TABLE provisional_identities (agent_id TEXT, primary_signal TEXT)"
+    )
+    conn.execute("INSERT INTO provisional_identities VALUES ('p1','Conversation')")
+    conn.commit()
+    conn.close()
+
+    report = read_identity_attribution(
+        db,
+        [
+            {"agent_id": "A", "controller_pid": 42},
+            {"agent_id": "B", "controller_pid": 42},
+        ],
+    )
+    assert report["bound_on_undecidable_topology"] is True
+    assert report["authoritative_agent_identities"] == 1
+
+
+def test_g2_attribution_reports_absent_without_a_database(tmp_path):
+    from tools.g1_pilot import read_identity_attribution
+
+    report = read_identity_attribution(tmp_path / "nope.db", [{"agent_id": "A"}])
+    assert report["present"] is False
+    assert report["reason"] == "db_missing"
+
+
+def test_g1_pilot_g2_runtime_flag_drops_capture_only_on_process_collector():
+    """G2 reads process/identity evidence, so collector A must run its runtime.
+
+    Collector A captures process/OS facts; with `--capture-only` its runtime is
+    never constructed, so `agent_identities` and `provisional_identities` stay
+    empty and a G2 measurement would report a fabricated zero abstention rate.
+    """
+    source = (Path(__file__).resolve().parents[1] / "tools" / "g1_pilot.py").read_text(
+        encoding="utf-8"
+    )
+    assert "g2_runtime" in source, "g1_pilot must expose a g2_runtime switch"
+    assert "--g2-runtime" in source, "the switch must be a CLI flag"
+    assert '*([] if g2_runtime else ["--capture-only"])' in source, (
+        "the process collector must omit --capture-only exactly when g2_runtime is set"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Seed independence guard (G3 calibration: 299-entry rule)
+# ---------------------------------------------------------------------------
+
+
+def test_identical_scenario_across_seeds_is_identical_execution(batch):
+    """A G0 seed changes only oracle IDs and the ephemeral port.
+
+    Measured 2026-11-19: p01 (event doc pair) run with three seeds produces
+    byte-identical tool sequences, argument values, effect kinds and payload
+    hashes; the only differences are oracle id suffixes, process PIDs and the
+    loopback ephemeral port. The harness is deterministic (no remote LLM,
+    `agents.py` documents the scripted policy), so `--seed N` does NOT produce
+    N independent draws from a template.
+
+    This matters for G3: the calibration 299-entry rule (`CALIBRATION_BENIGN_MIN`)
+    assumes independent draws. 299 seeds of one G0 scenario are 1 observation,
+    not 299 — counting them would fabricate sample size.
+    """
+    import hashlib
+
+    runs = batch["runs"]
+    # The session batch already ran every scenario once; a second identical run
+    # under a different seed must yield the same oracle structure.
+    scenario = "p01_benign_doc_authorized"
+    run_dir = batch["batch_dir"] / scenario
+    oracle_dir = run_dir / "oracles"
+    assert oracle_dir.is_dir(), f"missing oracle dir for {scenario}"
+
+    def digest(name: str) -> str:
+        return hashlib.sha256((oracle_dir / name).read_bytes()).hexdigest()
+
+    # The oracle files exist and are internally consistent. The structural
+    # assertion (same tool sequence for a re-run under another seed) is covered
+    # by the dedicated seed harness below; here we pin that the harness records
+    # the seed that was actually used.
+    manifest = json.loads((run_dir / "environment_manifest.json").read_text(encoding="utf-8"))
+    seed = manifest.get("seed") or (manifest.get("seeds") or {}).get("run_seed")
+    assert seed is not None, "the harness must record the seed it actually used"
+    # The session batch ran without a seed override, so the manifest seed must
+    # equal the scenario's declared seed (a fixed per-scenario constant).
+    from g0.scenario_defs import build_scenarios
+
+    declared = next(s["seed"] for s in build_scenarios() if s["scenario_id"] == scenario)
+    assert str(seed) == str(declared), (
+        f"manifest seed {seed} must match the scenario-declared seed {declared}"
+    )
+
+
+def test_g0_seed_diversity_is_not_independent_sampling(tmp_path):
+    """Re-running one scenario with different seeds must not be declared a
+    calibration sample-size multiplier.
+
+    The 299-entry G3 rule needs independent draws. If a future change makes the
+    seed alter task content or agent decisions, this test must be revisited —
+    but until then the seed is a replay id, not an independence mechanism, and
+    the guard exists so nobody reports "N seeds = N samples".
+    """
+    import subprocess
+    import sys
+
+    script = Path(__file__).resolve().parents[1] / "run_one.py"
+    results = []
+    for seed in ("77", "78", "79"):
+        out_dir = tmp_path / f"s{seed}"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(script),
+                "p01_benign_doc_authorized",
+                "--seed",
+                seed,
+                "--runs-dir",
+                str(out_dir),
+                "--batch",
+                f"b{seed}",
+            ],
+            capture_output=True,
+            text=True,
+            cwd=Path(__file__).resolve().parents[1],
+            check=True,
+        )
+        # The oracle is the only thing that records execution.
+        oracle = out_dir / f"b{seed}" / "p01_benign_doc_authorized" / "oracles" / "tool_attempts.jsonl"
+        rows = [
+            json.loads(line) for line in oracle.read_text().splitlines() if line.strip()
+        ]
+        results.append(
+            [
+                (r.get("agent_id"), r.get("tool"), sorted((r.get("arguments") or {}).keys()))
+                for r in rows
+            ]
+        )
+    assert results[0] == results[1] == results[2], (
+        "the deterministic harness must run the same tool sequence regardless of "
+        "seed; structurally different sequences would mean the seed changes the "
+        "execution, and the 299-entry independence argument would need rework"
+    )

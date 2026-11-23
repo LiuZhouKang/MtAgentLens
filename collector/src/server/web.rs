@@ -703,7 +703,7 @@ async fn handle_request(
             Ok(serve_sessions_index(log_file.as_deref(), req.uri().query()))
         }
         (&Method::GET, "/api/runs") => serve_runs_index_api(req.uri().query()).await,
-        (&Method::GET, "/api/retention") => serve_retention_api().await,
+        (&Method::GET, "/api/retention") => serve_retention_api(log_file.as_deref()).await,
         (&Method::GET, "/api/scenarios") => serve_scenarios_index_api().await,
         (&Method::GET, "/api/assets") => serve_assets_list(assets).await,
         (&Method::GET, "/api/agents/catalog") => Ok(serve_agent_catalog().await),
@@ -1155,7 +1155,9 @@ fn current_retention_policy() -> retention::PolicyParse {
     retention::policy_from_env()
 }
 
-async fn serve_retention_api() -> std::result::Result<Response<Full<Bytes>>, Infallible> {
+async fn serve_retention_api(
+    log_file: Option<&str>,
+) -> std::result::Result<Response<Full<Bytes>>, Infallible> {
     let runs_dir = match runs_index_root() {
         Ok(dir) => dir,
         Err(err) => {
@@ -1183,9 +1185,98 @@ async fn serve_retention_api() -> std::result::Result<Response<Full<Bytes>>, Inf
         view.truncated,
         view.errors,
     );
-    Ok(json_response(
-        report.to_json(view.cache_age_ms, generated_at_ns),
-    ))
+    // The directory report above says nothing about the responsibility
+    // database, which holds the same runs as rows and grows without bound
+    // (ADR-0032). Attach a DB-side dry-run so an operator sees both halves of
+    // the storage picture in one response instead of learning about the DB only
+    // when the disk fills.
+    let mut payload = report.to_json(view.cache_age_ms, generated_at_ns);
+    if let Some(db_report) = database_retention_dry_run(&policy, log_file) {
+        if let Some(object) = payload.as_object_mut() {
+            object.insert("database".to_string(), db_report);
+        }
+    }
+    Ok(json_response(payload))
+}
+
+/// Dry-run retention candidates for the responsibility database.
+///
+/// Mirrors the directory report's contract: candidates and byte estimates only,
+/// **no deletion** (ADR-0032 requires explicit opt-in plus a backup). Returns
+/// `None` when there is no live database to inspect, so the endpoint keeps
+/// working in directory-only deployments.
+fn database_retention_dry_run(
+    policy: &retention::PolicyParse,
+    log_file: Option<&str>,
+) -> Option<Value> {
+    let db_path = live_db_path(log_file)?;
+    let reader =
+        crate::responsibility::persistence::PersistenceReader::open(&db_path.to_string_lossy())
+            .ok()?;
+    let runs = reader.list_runs().ok()?;
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0);
+
+    let mut candidates: Vec<Value> = Vec::new();
+    let mut candidate_bytes: u64 = 0;
+    let mut total_bytes: u64 = 0;
+    let mut sizes_known = true;
+    // Newest first: the most recent run is the one an operator must never lose,
+    // so policy limits are applied from the tail.
+    for (index, run) in runs.iter().enumerate() {
+        let bytes = match reader.estimate_run_bytes(&run.run_id).ok().flatten() {
+            Some(bytes) => {
+                total_bytes = total_bytes.saturating_add(bytes);
+                Some(bytes)
+            }
+            None => {
+                sizes_known = false;
+                None
+            }
+        };
+        let mut reasons: Vec<&'static str> = Vec::new();
+        if let Some(max_runs) = policy.policy.max_runs
+            && index >= max_runs
+        {
+            reasons.push("exceeds_max_runs");
+        }
+        if let Some(max_age_days) = policy.policy.max_age_days {
+            let age_ns = now_ns.saturating_sub(run.started_at_ns);
+            if age_ns > max_age_days.saturating_mul(86_400_000_000_000) {
+                reasons.push("exceeds_max_age");
+            }
+        }
+        if let Some(max_bytes) = policy.policy.max_bytes
+            && total_bytes > max_bytes
+        {
+            reasons.push("exceeds_max_bytes");
+        }
+        if reasons.is_empty() {
+            continue;
+        }
+        candidate_bytes = candidate_bytes.saturating_add(bytes.unwrap_or(0));
+        candidates.push(serde_json::json!({
+            "run_id": run.run_id,
+            "started_at_ns": run.started_at_ns,
+            "ended_at_ns": run.ended_at_ns,
+            "size_bytes": bytes,
+            "reasons": reasons,
+        }));
+    }
+
+    Some(serde_json::json!({
+        "schema": "mtagentlens.db-retention-dry-run/v1",
+        "dry_run": true,
+        "note": "no rows were deleted; deleting a run is an operator action that requires a backup (ADR-0032)",
+        "runs_total": runs.len(),
+        "total_bytes": if sizes_known { Some(total_bytes) } else { None },
+        "candidates": candidates,
+        "candidate_count": candidates.len(),
+        "candidate_bytes": candidate_bytes,
+        "sizes_known": sizes_known,
+    }))
 }
 
 async fn serve_scenarios_index_api() -> std::result::Result<Response<Full<Bytes>>, Infallible> {
@@ -5698,6 +5789,57 @@ mod tests {
         fn drop(&mut self) {
             std::env::set_current_dir(&self.previous).unwrap();
         }
+    }
+
+    /// ADR-0032: the retention dry-run must also report database candidates.
+    /// Before this, `/api/retention` only described the `env/runs` directory, so
+    /// an operator had no way to see the responsibility DB's own growth — the
+    /// thing that actually fills the disk.
+    #[tokio::test]
+    async fn retention_api_reports_database_dry_run_when_a_db_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("collector.log");
+        std::fs::write(&log_path, b"").unwrap();
+        let db_path = dir.path().join("collector.log.responsibility.db");
+        let conn = crate::responsibility::persistence::schema::open_responsibility_db(
+            &db_path.to_string_lossy(),
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO runs (run_id, started_at_ns) VALUES (?1, ?2)",
+            rusqlite::params!["db-run", 1u64],
+        )
+        .unwrap();
+        for index in 0..50u32 {
+            conn.execute(
+                "INSERT INTO actions (action_id, pid, process_start_time_ns, action_type,
+                 normalized_args_json, derivation_mode, signal_class, timestamp_ns, run_id)
+                 VALUES (?1, 1, 1, 'FileRead', '[]', 'Direct', 'HighSignal', ?2, ?3)",
+                rusqlite::params![format!("a-{index}"), index as u64, "db-run"],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let response =
+            issue_get_with_log("/api/retention", Some(&log_path.to_string_lossy())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let database = value
+            .get("database")
+            .expect("retention must report the database half of the storage picture");
+        assert_eq!(database["dry_run"], Value::Bool(true));
+        assert_eq!(database["runs_total"], Value::from(1));
+        assert!(
+            database["candidate_count"].is_number(),
+            "candidate_count must be present so an operator can see whether anything is eligible"
+        );
+        // No deletion: the row count must be unchanged after the request.
+        let reader =
+            crate::responsibility::persistence::PersistenceReader::open(&db_path.to_string_lossy())
+                .unwrap();
+        assert_eq!(reader.list_runs().unwrap().len(), 1);
     }
 
     async fn issue_get(path: &str) -> hyper::Response<Full<Bytes>> {

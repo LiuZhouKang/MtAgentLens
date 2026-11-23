@@ -543,8 +543,36 @@ impl ClassificationEngine {
         intent_count: u32,
         signals: crate::responsibility::classification::scoring::ScoreSignals,
     ) -> (ClassificationResult, Route) {
-        // Layer 1: Rule evaluation
-        let (_rule_decision, rule_hits) = self.rules.evaluate(graph);
+        self.classify_authoritative_with_authority(
+            graph,
+            patterns,
+            evidence_records,
+            repetition_count,
+            intent_count,
+            signals,
+            None,
+        )
+    }
+
+    /// ADR-0042: authoritative classification that also evaluates the graph
+    /// against a runtime authority snapshot, so an evidenced PBC edge the
+    /// snapshot forbids produces an `unsafe.authority_violation` rule hit and
+    /// reaches the DirectUnsafe route.
+    pub fn classify_authoritative_with_authority(
+        &self,
+        graph: &ResponsibilityGraph,
+        patterns: &[GraphPatternMatch],
+        evidence_records: &[CorrelationEvidence],
+        repetition_count: u32,
+        intent_count: u32,
+        signals: crate::responsibility::classification::scoring::ScoreSignals,
+        authority: Option<&crate::responsibility::wam::AuthoritySnapshot>,
+    ) -> (ClassificationResult, Route) {
+        // Layer 1: Rule evaluation (optionally authority-aware)
+        let (_rule_decision, rule_hits) = match authority {
+            Some(snapshot) => self.rules.evaluate_with_authority(graph, snapshot),
+            None => self.rules.evaluate(graph),
+        };
 
         // Layer 2: Scoring (v14)
         let score = compute_score_with(

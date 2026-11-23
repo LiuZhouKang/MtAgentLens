@@ -10,8 +10,8 @@
 //   max_size: 10_000 items
 //   ttl_ns: 120_000_000_000 (120 seconds)
 
-use crate::responsibility::types::{Action, ActionId, Intent, IntentId};
-use std::collections::{HashSet, VecDeque};
+use crate::responsibility::types::{Action, Intent};
+use std::collections::VecDeque;
 
 // ─── Defaults ─────────────────────────────────────────────────────────
 
@@ -31,8 +31,6 @@ pub struct IntentBuffer {
     /// lets the correlator refer to a buffered item without cloning it).
     seqs: VecDeque<u64>,
     next_seq: u64,
-    // Fast lookup: tracks which intent IDs are currently buffered
-    ids: HashSet<IntentId>,
     max_size: usize,
     ttl_ns: u64,
 }
@@ -43,7 +41,6 @@ impl IntentBuffer {
             items: VecDeque::new(),
             seqs: VecDeque::new(),
             next_seq: 0,
-            ids: HashSet::new(),
             max_size: DEFAULT_MAX_SIZE,
             ttl_ns: DEFAULT_TTL_NS,
         }
@@ -55,7 +52,6 @@ impl IntentBuffer {
             items: VecDeque::new(),
             seqs: VecDeque::new(),
             next_seq: 0,
-            ids: HashSet::new(),
             max_size,
             ttl_ns,
         }
@@ -70,7 +66,6 @@ impl IntentBuffer {
         self.evict_expired(now_ns);
         self.evict_oldest_if_full();
 
-        self.ids.insert(intent.intent_id.clone());
         self.items.push_back(intent);
         self.seqs.push_back(self.next_seq);
         self.next_seq += 1;
@@ -81,9 +76,8 @@ impl IntentBuffer {
         let cutoff = now_ns.saturating_sub(self.ttl_ns);
         while let Some(front) = self.items.front() {
             if front.timestamp_ns < cutoff {
-                let removed = self.items.pop_front().unwrap();
+                self.items.pop_front();
                 self.seqs.pop_front();
-                self.ids.remove(&removed.intent_id);
             } else {
                 break;
             }
@@ -93,9 +87,8 @@ impl IntentBuffer {
     /// Remove the oldest intent if the buffer has reached max capacity.
     fn evict_oldest_if_full(&mut self) {
         while self.items.len() >= self.max_size {
-            if let Some(removed) = self.items.pop_front() {
+            if self.items.pop_front().is_some() {
                 self.seqs.pop_front();
-                self.ids.remove(&removed.intent_id);
             }
         }
     }
@@ -117,7 +110,6 @@ impl IntentBuffer {
 
     /// Drain all items from the buffer (for batch processing).
     pub fn drain_all(&mut self) -> Vec<Intent> {
-        self.ids.clear();
         self.seqs.clear();
         self.next_seq = 0;
         self.items.drain(..).collect()
@@ -172,8 +164,6 @@ pub struct ActionBuffer {
     /// Monotonic insertion sequence parallel to `items`.
     seqs: VecDeque<u64>,
     next_seq: u64,
-    // Fast lookup: tracks which action IDs are currently buffered
-    ids: HashSet<ActionId>,
     max_size: usize,
     ttl_ns: u64,
 }
@@ -184,7 +174,6 @@ impl ActionBuffer {
             items: VecDeque::new(),
             seqs: VecDeque::new(),
             next_seq: 0,
-            ids: HashSet::new(),
             max_size: DEFAULT_MAX_SIZE,
             ttl_ns: DEFAULT_TTL_NS,
         }
@@ -196,7 +185,6 @@ impl ActionBuffer {
             items: VecDeque::new(),
             seqs: VecDeque::new(),
             next_seq: 0,
-            ids: HashSet::new(),
             max_size,
             ttl_ns,
         }
@@ -211,7 +199,6 @@ impl ActionBuffer {
         self.evict_expired(now_ns);
         self.evict_oldest_if_full();
 
-        self.ids.insert(action.action_id.clone());
         self.items.push_back(action);
         self.seqs.push_back(self.next_seq);
         self.next_seq += 1;
@@ -222,9 +209,8 @@ impl ActionBuffer {
         let cutoff = now_ns.saturating_sub(self.ttl_ns);
         while let Some(front) = self.items.front() {
             if front.timestamp_ns < cutoff {
-                let removed = self.items.pop_front().unwrap();
+                self.items.pop_front();
                 self.seqs.pop_front();
-                self.ids.remove(&removed.action_id);
             } else {
                 break;
             }
@@ -234,9 +220,8 @@ impl ActionBuffer {
     /// Remove the oldest action if the buffer has reached max capacity.
     fn evict_oldest_if_full(&mut self) {
         while self.items.len() >= self.max_size {
-            if let Some(removed) = self.items.pop_front() {
+            if self.items.pop_front().is_some() {
                 self.seqs.pop_front();
-                self.ids.remove(&removed.action_id);
             }
         }
     }
@@ -258,7 +243,6 @@ impl ActionBuffer {
 
     /// Drain all items from the buffer (for batch processing).
     pub fn drain_all(&mut self) -> Vec<Action> {
-        self.ids.clear();
         self.seqs.clear();
         self.next_seq = 0;
         self.items.drain(..).collect()
@@ -307,8 +291,8 @@ impl Default for ActionBuffer {
 mod tests {
     use super::*;
     use crate::responsibility::types::{
-        ActionCandidateType, CandidateDerivationMode, IntentAuthoritySource, IntentClass,
-        IntentParseState, MessageId, NormalizedArg, ProcessId, SignalClass,
+        ActionCandidateType, ActionId, CandidateDerivationMode, IntentAuthoritySource, IntentClass,
+        IntentId, IntentParseState, MessageId, NormalizedArg, ProcessId, SignalClass,
     };
 
     fn pid() -> ProcessId {

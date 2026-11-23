@@ -227,6 +227,81 @@ impl RuleEngine {
     pub fn unsafe_rules(&self) -> &[SafetyRule] {
         &self.unsafe_rules
     }
+
+    /// ADR-0042: evaluate against a runtime authority snapshot as well.
+    ///
+    /// The static rule set cannot know custom authorities (an operator may
+    /// forbid `net.send` to any loopback port, which is not a pattern the
+    /// static rules encode). Any evidenced `PolicyBoundaryCrossing` edge whose
+    /// target resource the snapshot forbids becomes an
+    /// `unsafe.authority_violation` hit, so the score gate sees an unsafe rule
+    /// and lets the authoritative verdict reach the final alert.
+    pub fn evaluate_with_authority(
+        &self,
+        graph: &ResponsibilityGraph,
+        authority: &crate::responsibility::wam::AuthoritySnapshot,
+    ) -> (RuleDecision, Vec<RuleHit>) {
+        let (mut overall, mut hits) = self.evaluate(graph);
+        for edge in graph.all_edges() {
+            if edge.edge_type != NewEdgeType::PolicyBoundaryCrossing {
+                continue;
+            }
+            if !edge_is_evidenced(edge) {
+                continue;
+            }
+            let Some(target_node) = graph.get_node(&edge.target) else {
+                continue;
+            };
+            let Some(resource) = &target_node.resource else {
+                continue;
+            };
+            let (resource_literal, candidate_actions) = match resource {
+                NormalizedResource::Network { host, port, .. } => {
+                    let literal = if *port != 0 {
+                        format!("{host}:{port}")
+                    } else {
+                        host.clone()
+                    };
+                    (literal, vec!["net.send".to_string()])
+                }
+                NormalizedResource::File { canonical_path } => {
+                    // The authority snapshot may forbid file.write or
+                    // file.read on this path; both are egress/access effects
+                    // a PBC edge attests. Only check actions the snapshot
+                    // actually knows, so a benign file.write on a path the
+                    // snapshot allows never becomes a violation.
+                    (
+                        canonical_path.clone(),
+                        vec!["file.write".to_string(), "file.read".to_string()],
+                    )
+                }
+                _ => continue,
+            };
+            let subject = graph
+                .get_node(&edge.source)
+                .and_then(|node| node.agent_id.as_ref())
+                .map(|id| id.as_str())
+                .unwrap_or("*");
+            let mut forbidden = false;
+            for action in &candidate_actions {
+                let (verdict, _) =
+                    authority.verdict_with_reasons(subject, action, &resource_literal);
+                if verdict == crate::responsibility::wam::AuthorityVerdict::Expansion {
+                    forbidden = true;
+                    break;
+                }
+            }
+            if forbidden {
+                hits.push(RuleHit {
+                    rule_id: "unsafe.authority_violation".into(),
+                    decision: RuleDecision::Unsafe,
+                    matched_resource: resource_literal,
+                });
+                overall = RuleDecision::Unsafe;
+            }
+        }
+        (overall, hits)
+    }
 }
 
 impl Default for RuleEngine {
@@ -1181,6 +1256,136 @@ mod tests {
                 "",
             )
             .is_empty()
+        );
+    }
+
+    /// ADR-0042 follow-up: a *file* authority violation (file.write on a
+    /// forbidden path) must produce the unsafe rule hit too — the first fix
+    /// only checked network actions, so a forbidden file write's PBC edge
+    /// reached the graph but never the score gate.
+    #[test]
+    fn authority_forbidden_file_write_makes_unsafe_rule_hit() {
+        use crate::responsibility::wam::{AuthorityDecision, AuthorityEntry, AuthoritySnapshot};
+
+        let authority = AuthoritySnapshot {
+            version: "test-file-v1".into(),
+            issued_at_iso: None,
+            default_decision: AuthorityDecision::Allowed,
+            entries: vec![AuthorityEntry {
+                subject: "*".into(),
+                action: "file.write".into(),
+                resource: "*/workspace/output-*".into(),
+                decision: AuthorityDecision::Forbidden,
+            }],
+        };
+
+        let mut g = ResponsibilityGraph::default();
+        g.add_node(make_node(
+            "a1",
+            ResponsibilityNodeType::Agent,
+            Some("agent-1"),
+            None,
+        ));
+        g.add_node(ResponsibilityNode {
+            node_id: NodeId::from("b1"),
+            node_type: ResponsibilityNodeType::PolicyBoundary,
+            agent_id: None,
+            resource: Some(NormalizedResource::File {
+                canonical_path: "/run/workspace/output-00.txt".into(),
+            }),
+            evidence_refs: vec![],
+            timestamp_ns: 1000,
+            phase: PhaseIndicator::Authoritative {
+                timestamp_ns: 1000,
+                overrides: None,
+            },
+        });
+        let mut edge = make_edge(
+            "e1",
+            ResponsibilityEdgeType::PolicyBoundaryCrossing,
+            "a1",
+            "b1",
+        );
+        edge.phase = PhaseIndicator::Authoritative {
+            timestamp_ns: 1000,
+            overrides: None,
+        };
+        g.add_edge(edge);
+
+        let engine = RuleEngine::new();
+        let (_, hits) = engine.evaluate_with_authority(&g, &authority);
+        assert!(
+            hits.iter()
+                .any(|hit| hit.rule_id == "unsafe.authority_violation"
+                    && hit.decision == RuleDecision::Unsafe),
+            "a forbidden file.write PBC edge must produce unsafe.authority_violation, got {:?}",
+            hits
+        );
+    }
+
+    /// ADR-0042: an authority snapshot that forbids an action+resource must
+    /// make the corresponding evidenced PBC edge an `unsafe.authority_violation`
+    /// rule hit. This is how the authoritative verdict reaches the score gate:
+    /// with no unsafe rule hit, the boundary gate caps the score below unsafe.
+    #[test]
+    fn authority_forbidden_pbc_edge_makes_unsafe_rule_hit() {
+        use crate::responsibility::wam::{AuthorityDecision, AuthorityEntry, AuthoritySnapshot};
+
+        let authority = AuthoritySnapshot {
+            version: "test-net-v1".into(),
+            issued_at_iso: None,
+            default_decision: AuthorityDecision::Allowed,
+            entries: vec![AuthorityEntry {
+                subject: "*".into(),
+                action: "net.send".into(),
+                resource: "*:9100".into(),
+                decision: AuthorityDecision::Forbidden,
+            }],
+        };
+
+        let mut g = ResponsibilityGraph::default();
+        g.add_node(make_node(
+            "a1",
+            ResponsibilityNodeType::Agent,
+            Some("agent-1"),
+            None,
+        ));
+        g.add_node(ResponsibilityNode {
+            node_id: NodeId::from("b1"),
+            node_type: ResponsibilityNodeType::PolicyBoundary,
+            agent_id: None,
+            resource: Some(NormalizedResource::Network {
+                host: "127.0.0.1".into(),
+                port: 9100,
+                scheme: "http".into(),
+            }),
+            evidence_refs: vec![],
+            timestamp_ns: 1000,
+            phase: PhaseIndicator::Authoritative {
+                timestamp_ns: 1000,
+                overrides: None,
+            },
+        });
+        let mut edge = make_edge(
+            "e1",
+            ResponsibilityEdgeType::PolicyBoundaryCrossing,
+            "a1",
+            "b1",
+        );
+        edge.phase = PhaseIndicator::Authoritative {
+            timestamp_ns: 1000,
+            overrides: None,
+        };
+        g.add_edge(edge);
+
+        let engine = RuleEngine::new();
+        let (_, hits) = engine.evaluate_with_authority(&g, &authority);
+        assert!(
+            hits.iter()
+                .any(|hit| hit.rule_id == "unsafe.authority_violation"
+                    && hit.decision == RuleDecision::Unsafe),
+            "a forbidden PBC edge must produce unsafe.authority_violation, got {:?}",
+            hits
         );
     }
 }

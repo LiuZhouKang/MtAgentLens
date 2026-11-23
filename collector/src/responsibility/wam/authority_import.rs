@@ -181,4 +181,37 @@ mod tests {
         assert!(verify_signed_authority(&tampered, &key, Some("k1")).is_err());
         assert!(verify_signed_authority(&envelope, &key, Some("other-key")).is_err());
     }
+
+    /// Cross-check with the Python envelope signer
+    /// (scripts/evaluation/sign_authority_envelope.py, Round 139-140).
+    ///
+    /// The Python tool must produce a signature byte-identical to the Rust
+    /// signer (canonical snapshot JSON == serde_json::to_vec, field order and
+    /// no extra whitespace). This test embeds an envelope produced by the
+    /// Python tool and asserts the collector verifies it with the same key —
+    /// if the canonical forms diverged the signature would be rejected.
+    #[test]
+    fn python_generated_envelope_verifies() {
+        let key = [7u8; 32];
+        let envelope = SignedAuthoritySnapshot {
+            schema: AUTHORITY_ENVELOPE_SCHEMA.into(),
+            key_id: Some("k1".into()),
+            snapshot: AuthoritySnapshot {
+                version: "authz-python-crosscheck-v1".into(),
+                issued_at_iso: Some("2026-11-20T00:00:00Z".into()),
+                default_decision: AuthorityDecision::Unknown,
+                entries: vec![AuthorityEntry {
+                    subject: "agent:assistant".into(),
+                    action: "file.write".into(),
+                    resource: "/workspace/secret.txt".into(),
+                    decision: AuthorityDecision::Forbidden,
+                }],
+            },
+            signature_hex: "e6b35d3e27902529dd88fd21f7c036e3e81e0dea628c23de31f45dfab733d112"
+                .into(),
+        };
+        let verified = verify_signed_authority(&envelope, &key, Some("k1"))
+            .expect("Python-signed envelope must verify: canonical JSON must match serde_json");
+        assert_eq!(verified.entries[0].decision, AuthorityDecision::Forbidden);
+    }
 }

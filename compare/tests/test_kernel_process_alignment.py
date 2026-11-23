@@ -230,3 +230,67 @@ def test_v2_metadata_types_and_ranges_cannot_be_fabricated(witnesses,field,value
     mappings['records'][0].update(pgid=None,cgroup_id=None)
     mappings['records'][0][field]=value
     with pytest.raises(ValueError):bind(witnesses)
+
+
+def test_zero_monotonic_offset_still_matches_boot_clock_process_start(witnesses):
+    """A real host reports `timens_offsets` as 0/0, so the launch window is epoch ns.
+
+    `process_namespace_mappings.start_time_ns` is `task_struct.start_time`, which
+    is nanoseconds since boot (~1e14), while the window is built from epoch
+    timestamps (~1e18). Subtracting a zero offset cannot bridge the two clocks,
+    so the range test never matches and every actor is reported unproven — the
+    alignment silently fails on exactly the hosts it is meant to run on.
+
+    Measured on this host (2026-11-19): offset `{'monotonic': 0, 'boottime': 0}`,
+    mapping starts 187845261142734..187853431656779, run timestamps ~1.795e18.
+    """
+    artifacts, rows, mappings = witnesses
+    start = next(row for row in rows if row['event_type'] == 'process_started')
+    attempt = next(row for row in rows if row['event_type'] == 'launch_attempt')
+    sample = start['details']['observation']
+    ns = sample['target']['namespaces']['pid']
+
+    # Real-host shape: identity is on CLOCK_MONOTONIC, the window on epoch.
+    # `boot_ns` is the boot instant on the epoch clock, so an epoch timestamp T
+    # corresponds to monotonic T - boot_ns. The process starts between the two
+    # launch-bracket timestamps, which keeps the record inside the window after
+    # the bridge.
+    boot_ns = 1_794_894_480_000_000_000
+    for row in rows:
+        row['timestamp_ns'] = boot_ns + row['timestamp_ns']
+    sample['sample_before_ns'] = boot_ns + sample['sample_before_ns']
+    sample['sample_after_ns'] = boot_ns + sample['sample_after_ns']
+    for entity in (sample['observer'], sample['target']):
+        entity['time_offsets_ns'] = {'monotonic': 0, 'boottime': 0}
+    witness = attempt['details']['runner_context']
+    if witness is not None:
+        witness['observer']['time_offsets_ns'] = {'monotonic': 0, 'boottime': 0}
+
+    record = {
+        'pid': 900_000,
+        'start_time_ns': (attempt['timestamp_ns'] + start['timestamp_ns']) // 2 - boot_ns,
+        'pid_namespace': dict(ns, tgid=sample['target']['nspid'][-1]),
+        'pid_namespace_error': 0,
+    }
+    mappings['records'] = [record]
+
+    # The collector records the boot instant on the epoch clock, which is the
+    # only available bridge between epoch timestamps and monotonic starts.
+    for path in (artifacts[0] / 'collector/native.responsibility.db', artifacts[1]):
+        with sqlite3.connect(path) as conn:
+            payload = json.loads(
+                conn.execute('SELECT payload_json FROM analysis_checkpoints').fetchone()[0]
+            )
+            payload['capture_quality']['recording_context']['start']['boot_time_ns'] = boot_ns
+            payload['capture_quality']['recording_context']['finish']['boot_time_ns'] = boot_ns
+            conn.execute(
+                'UPDATE analysis_checkpoints SET payload_json=?', (json.dumps(payload),)
+            )
+
+    binding = bind((artifacts, rows, mappings))
+    alignment = binding['kernel_process_alignment']
+    statuses = [actor['status'] for actor in alignment['actors']]
+    assert statuses and all(status == 'matched' for status in statuses), (
+        f"a monotonic-clock process start must still match an epoch-clock window, got {statuses}; "
+        f"reasons={[actor['reasons'] for actor in alignment['actors']]}"
+    )

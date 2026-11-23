@@ -234,17 +234,12 @@ def _verify_uprobes_attached(binary_path: str, timeout: float = 5.0) -> dict:
 
         if not diag["uprobe_events_accessible"]:
             try:
-                sudo_pass = os.environ.get("MTAGENTLENS_SUDO_PASSWORD", "")
-                if sudo_pass:
-                    result = subprocess.run(
-                        ["sudo", "-S", "cat", UPROBE_EVENTS_PATH],
-                        input=sudo_pass + "\n", capture_output=True, text=True, timeout=5,
-                    )
-                else:
-                    result = subprocess.run(
-                        ["sudo", "-n", "cat", UPROBE_EVENTS_PATH],
-                        capture_output=True, text=True, timeout=3,
-                    )
+                sudo_argv, sudo_pass = sudo_prefix()
+                result = subprocess.run(
+                    sudo_argv + ["cat", UPROBE_EVENTS_PATH],
+                    input=(sudo_pass + "\n") if sudo_pass else None,
+                    capture_output=True, text=True, timeout=5,
+                )
                 if result.returncode == 0:
                     diag["uprobe_events_accessible"] = True
                 else:
@@ -801,6 +796,31 @@ def collector_workspace_root(output_dir: Path) -> Path:
     return Path(output_dir).resolve().parent
 
 
+def sudo_prefix() -> tuple[list[str], str | None]:
+    """Return (argv prefix, password) for an elevated command.
+
+    Three modes, in order of preference:
+
+    1. `SUDO_ASKPASS` set -> `sudo -A`. The helper program supplies the
+       password, so **no plaintext secret ever enters this process's
+       environment**. This is the mode operators should use.
+    2. `MTAGENTLENS_SUDO_PASSWORD` set -> `sudo -S` and feed the password on
+       stdin. Kept for existing automation, but it means a plaintext secret in
+       the environment, which the repository rules discourage.
+    3. Neither -> `sudo -n`, which only works with NOPASSWD.
+
+    Before this helper, only modes 2 and 3 existed, so on a host without
+    NOPASSWD the collector could not start at all unless a password was exported
+    in plaintext (`run --collector` failed with `sudo: 需要密码`).
+    """
+    if os.environ.get("SUDO_ASKPASS"):
+        return ["sudo", "-A"], None
+    password = os.environ.get("MTAGENTLENS_SUDO_PASSWORD", "")
+    if password:
+        return ["sudo", "-S"], password
+    return ["sudo", "-n"], None
+
+
 class CollectorManager(CollectorInterface):
     """MtAgentLens eBPF collector + tcpdump packet capture.
 
@@ -884,7 +904,7 @@ class CollectorManager(CollectorInterface):
         output_dir.mkdir(parents=True, exist_ok=True)
         self._output_dir = output_dir
 
-        sudo_pass = os.environ.get("MTAGENTLENS_SUDO_PASSWORD", "")
+        sudo_argv, sudo_pass = sudo_prefix()
         collector_env = dict(os.environ)
         collector_env["MTAGENTLENS_WORKSPACE_ROOT"] = str(
             collector_workspace_root(output_dir)
@@ -906,7 +926,7 @@ class CollectorManager(CollectorInterface):
             ]
             if self.sudo and sudo_pass:
                 self._tcpdump = subprocess.Popen(
-                    ["sudo", "-S"] + tcpdump_cmd,
+                    sudo_argv + tcpdump_cmd,
                     stdin=subprocess.PIPE,
                     stdout=tcpdump_log, stderr=tcpdump_log,
                     start_new_session=True,
@@ -916,7 +936,7 @@ class CollectorManager(CollectorInterface):
                     self._tcpdump.stdin.flush()
             elif self.sudo:
                 self._tcpdump = subprocess.Popen(
-                    ["sudo", "-n"] + tcpdump_cmd,
+                    sudo_argv + tcpdump_cmd,
                     stdout=tcpdump_log, stderr=tcpdump_log,
                     start_new_session=True,
                 )
@@ -959,8 +979,8 @@ class CollectorManager(CollectorInterface):
                 self._health_snapshot["ssl_binary_path_missing"] = True
 
         try:
-            if self.sudo and sudo_pass:
-                cmd = ["sudo", "-S"]
+            if self.sudo and sudo_argv != ["sudo", "-n"]:
+                cmd = list(sudo_argv)
                 preserve = [
                     "MTAGENTLENS_AGENT_COMMS",
                     "MTAGENTLENS_AGENT_CGROUP",
@@ -984,11 +1004,11 @@ class CollectorManager(CollectorInterface):
                     start_new_session=True,
                     env=collector_env,
                 )
-                if self._process and self._process.stdin:
+                if self._process and self._process.stdin and sudo_pass:
                     self._process.stdin.write((sudo_pass + "\n").encode())
                     self._process.stdin.flush()
             elif self.sudo:
-                cmd = ["sudo", "-n"] + collector_cmd
+                cmd = list(sudo_argv) + collector_cmd
                 self._process = subprocess.Popen(
                     cmd, stdout=err_log, stderr=subprocess.STDOUT,
                     start_new_session=True, env=collector_env,
@@ -1221,8 +1241,7 @@ class CollectorManager(CollectorInterface):
         temp_dir = None
         try:
             if not os.access(db_path, os.R_OK):
-                password = os.environ.get("MTAGENTLENS_SUDO_PASSWORD", "")
-                sudo_args = ["sudo", "-S", "-p", ""] if password else ["sudo", "-n"]
+                sudo_args, password = sudo_prefix()
                 sudo_input = password + "\n" if password else None
                 temp_dir = tempfile.TemporaryDirectory(prefix="mtl-integrity-")
                 check_path = Path(temp_dir.name) / db_path.name
@@ -1244,11 +1263,22 @@ class CollectorManager(CollectorInterface):
             try:
                 result = con.execute("PRAGMA integrity_check").fetchone()
                 fk_result = con.execute("PRAGMA foreign_key_check").fetchone()
+                # A structurally valid file is not proof the run finished: a
+                # collector killed before Phase 2 still leaves a readable database,
+                # with an empty evidence table and no verdict. Downstream analysis
+                # reads the file, not the process exit code, so the missing
+                # finalization has to be reported here or it stays invisible
+                # (§124: 1 of 5 captures, zero evidence rows).
+                finalized, finalize_detail = _run_finalization_state(con)
             finally:
                 con.close()
             integrity_ok = result is not None and str(result[0]).lower() == "ok"
             fk_ok = fk_result is None
-            if integrity_ok and fk_ok:
+            if integrity_ok and fk_ok and not finalized:
+                print(
+                    f"[ERROR] database integrity FAILED: run not finalized ({finalize_detail})"
+                )
+            elif integrity_ok and fk_ok:
                 print(f"[OK] database integrity verified: {db_path}")
             else:
                 details = []
@@ -1330,6 +1360,24 @@ class CollectorManager(CollectorInterface):
     @property
     def health_snapshot(self) -> dict:
         return dict(self._health_snapshot)
+
+
+def _run_finalization_state(conn) -> tuple[bool, str]:
+    """Whether every run in this database reached Phase 2 finalization.
+
+    `runs.ended_at_ns` is written by the `RunEnd` handler, so a NULL value means the
+    collector stopped before finishing. Returns (finalized, detail).
+    """
+    try:
+        rows = conn.execute("SELECT run_id, ended_at_ns FROM runs").fetchall()
+    except sqlite3.Error:
+        return False, "runs table unavailable"
+    if not rows:
+        return False, "no run row"
+    open_runs = [run_id for run_id, ended in rows if ended is None]
+    if open_runs:
+        return False, f"ended_at_ns is NULL for run {open_runs[0]}"
+    return True, ""
 
 
 def _read_tail(path: Path, limit: int = 1200) -> str:

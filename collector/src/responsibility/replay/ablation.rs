@@ -1883,6 +1883,7 @@ mod tests {
             observations: Vec::new(),
             disable_patterns: false,
             classification_config: Default::default(),
+            authority: None,
             workspace_prefix: "/home/agent/project".into(),
             fallback_agent_id: Some(AgentId::from("agent-a")),
             timeline: Default::default(),

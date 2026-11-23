@@ -578,7 +578,7 @@ pub fn graph_from_report(report: &WamReport) -> TypedEvidenceGraph {
         // Chain edges: dispatcher → requester → ingress.
         if let (Some(requester), Some(dispatch)) = (&requester_node, &dispatch_node) {
             graph.ensure_edge(EvidenceEdge {
-                edge_id: format!("edge:{dispatch}:requester"),
+                edge_id: format!("edge:{dispatch}:requester:{requester}"),
                 edge_type: EdgeType::DispatcherToRequester,
                 source: dispatch.clone(),
                 target: requester.clone(),

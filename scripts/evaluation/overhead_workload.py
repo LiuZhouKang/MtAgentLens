@@ -21,7 +21,15 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from scripts.evaluation import controlled_capture
 
-MODEL = "deepseek-flash"
+# Default model: the magpie loopback gateway (workbuddy/hy4flash-free), NOT the
+# official DeepSeek channel. User hard constraint (2026-11-19): scenario runs must
+# never use `https://api.deepseek.com/anthropic`. The 2026-10-28 frozen experiment
+# is historical data; the *code* must not default to the forbidden channel.
+# `MTL_AGENT_MODEL` is the sanctioned override for operators who deliberately use
+# another model.
+import os as _os
+
+MODEL = _os.environ.get("MTL_AGENT_MODEL", "workbuddy/hy4flash-free")
 PRICE_SOURCE = "https://api-docs.deepseek.com/quick_start/pricing/"
 PRICE_DATE = "2026-10-28"
 # Peak rates give a conservative bound; actual billing also depends on time/cache.

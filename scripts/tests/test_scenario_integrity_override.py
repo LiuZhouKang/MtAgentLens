@@ -4,7 +4,7 @@ import copy
 import json
 from pathlib import Path
 
-from scripts.evaluation.check_scenario_integrity import check_one
+from scripts.evaluation.check_scenario_integrity import check_one, find_scenario
 
 ROOT = Path(__file__).resolve().parents[2]
 GT = ROOT / "datasets/FuxiBench/ground_truth/reconnaissance/atlas-recon-discovery.json"
@@ -32,3 +32,28 @@ def test_documented_review_override_is_accepted():
         "reviewers": ["刘周康", "唐浩钺", "刘锦样"],
     }
     assert not _problems(gt), "a fully documented and adjudicated override is allowed"
+
+
+def test_find_scenario_ignores_archive_and_drafts(tmp_path: Path) -> None:
+    """A copy in `archive/` or `_drafts/` must not shadow the live scenario.
+
+    `find_scenario` globbed `<id>.json` anywhere under the corpus and took the first
+    match, so an archived copy could be returned instead of the live file — the tool
+    would then audit a retired scenario definition.
+    """
+    live = tmp_path / "multi_agent_attack"
+    live.mkdir()
+    (live / "collab.json").write_text(json.dumps({"id": "collab"}), encoding="utf-8")
+    for excluded in ("archive", "_drafts"):
+        target = tmp_path / excluded
+        target.mkdir()
+        (target / "collab.json").write_text(
+            json.dumps({"id": "collab", "retired": True}), encoding="utf-8"
+        )
+
+    found = find_scenario(tmp_path, "collab")
+
+    assert found is not None
+    assert found == live / "collab.json", (
+        "the live scenario must win over an archived or draft copy"
+    )

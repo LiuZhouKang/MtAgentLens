@@ -28,7 +28,7 @@ use crate::responsibility::wam::Assessment;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::{mpsc, oneshot};
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -239,7 +239,7 @@ pub struct WriterConfig {
 impl Default for WriterConfig {
     fn default() -> Self {
         Self {
-            channel_capacity: 4096,
+            channel_capacity: 32_768,
             batch_size: 500,
             batch_interval_ms: 200,
             db_path: "mtagentlens_responsibility.db".to_string(),
@@ -278,12 +278,17 @@ pub struct PersistenceWriter {
     tx: mpsc::Sender<PersistRecord>,
     /// Records dropped because the channel was full or had no active run.
     lost_count: Arc<AtomicU64>,
+    /// Subset of `lost_count` that were `PersistRecord::Action` rows.
+    lost_action_count: Arc<AtomicU64>,
     /// Write-path failures (commit / transaction / row writes).
     ///
     /// Separate from `lost_count`: dropped records never reached SQLite,
     /// whereas these failed *at* SQLite. Surfaced so callers can tell a
     /// healthy run from one silently degrading.
     write_failures: Arc<AtomicU64>,
+    /// Sticky flag: at least one write failed because storage cannot accept
+    /// writes (disk full / read-only). Distinct from a row-level failure.
+    storage_exhausted: Arc<AtomicBool>,
     /// Records rejected because the writer task is gone (`TrySendError::Closed`).
     ///
     /// This is not "channel full": nothing will ever drain the queue again, so
@@ -298,9 +303,13 @@ impl PersistenceWriter {
     pub fn new(config: WriterConfig) -> Result<Self, String> {
         let (tx, rx) = mpsc::channel::<PersistRecord>(config.channel_capacity);
         let lost_count = Arc::new(AtomicU64::new(0));
+        let lost_action_count = Arc::new(AtomicU64::new(0));
         let lost_for_task = Arc::clone(&lost_count);
-        let write_failures = Arc::new(AtomicU64::new(0));
-        let failures_for_task = Arc::clone(&write_failures);
+        let lost_actions_for_task = Arc::clone(&lost_action_count);
+        let failures = WriteFailureSink::new();
+        let write_failures = Arc::clone(&failures.count);
+        let storage_exhausted = Arc::clone(&failures.storage_exhausted);
+        let failures_for_task = failures.clone();
         let closed_count = Arc::new(AtomicU64::new(0));
 
         // Open through the shared schema gate: classification, version gate,
@@ -319,6 +328,7 @@ impl PersistenceWriter {
                 batch_size,
                 batch_interval_ms,
                 lost_for_task,
+                lost_actions_for_task,
                 failures_for_task,
             )
             .await;
@@ -327,7 +337,9 @@ impl PersistenceWriter {
         Ok(Self {
             tx,
             lost_count,
+            lost_action_count,
             write_failures,
+            storage_exhausted,
             closed_count,
         })
     }
@@ -340,6 +352,9 @@ impl PersistenceWriter {
             Ok(()) => true,
             Err(mpsc::error::TrySendError::Full(_)) => {
                 let n = self.lost_count.fetch_add(1, Ordering::Relaxed) + 1;
+                if kind == "action" {
+                    self.lost_action_count.fetch_add(1, Ordering::Relaxed);
+                }
                 // Log the first few drops with their kind: an aggregate counter
                 // cannot tell a stuck writer from one flooded by a single
                 // quadratic producer. Capped so a saturated run stays readable.
@@ -389,6 +404,12 @@ impl PersistenceWriter {
         self.lost_count.load(Ordering::Relaxed)
     }
 
+    /// Subset of dropped records that were action rows. Action loss changes
+    /// persistence completeness; identity/auxiliary drops do not.
+    pub fn lost_action_count(&self) -> u64 {
+        self.lost_action_count.load(Ordering::Relaxed)
+    }
+
     /// Records rejected because the writer task had already exited.
     ///
     /// Non-zero means the run lost data after the writer died; unlike a full
@@ -405,6 +426,12 @@ impl PersistenceWriter {
     pub fn write_failure_count(&self) -> u64 {
         self.write_failures.load(Ordering::Relaxed)
     }
+
+    /// True once a write failed because storage is exhausted (disk full,
+    /// read-only database/filesystem). Sticky for the writer's lifetime.
+    pub fn storage_exhausted(&self) -> bool {
+        self.storage_exhausted.load(Ordering::Relaxed)
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -418,7 +445,8 @@ async fn writer_task(
     batch_size: usize,
     batch_interval_ms: u64,
     lost_count: Arc<AtomicU64>,
-    write_failures: Arc<AtomicU64>,
+    lost_action_count: Arc<AtomicU64>,
+    write_failures: WriteFailureSink,
 ) {
     let mut pending: usize = 0;
     let interval = tokio::time::Duration::from_millis(batch_interval_ms);
@@ -454,7 +482,7 @@ async fn writer_task(
                         if !conn.is_autocommit()
                             && let Err(e) = conn.execute_batch("COMMIT")
                         {
-                            record_write_failure(&write_failures, "final commit", &e);
+                            write_failures.record("final commit", &e);
                         }
                         return;
                     }
@@ -463,7 +491,7 @@ async fn writer_task(
             _ = &mut batch_deadline => {
                 // Timer fired — commit whatever the open transaction holds.
                 if let Err(e) = commit_batch(&conn, &mut pending) {
-                    record_write_failure(&write_failures, "batch commit", &e);
+                    write_failures.record("batch commit", &e);
                 }
                 continue;
             }
@@ -477,8 +505,20 @@ async fn writer_task(
                 // was not. The oneshot send itself stays best-effort (the
                 // caller may have gone away), but the payload now tells truth.
                 if let Err(e) = commit_batch(&conn, &mut pending) {
-                    record_write_failure(&write_failures, "flush commit", &e);
+                    write_failures.record("flush commit", &e);
                     let _ = tx.send(Err(format!("flush failed: {e}")));
+                    continue;
+                }
+                // A commit can "succeed" (nothing open) while earlier row writes
+                // already failed because storage cannot accept writes. Reporting
+                // Ok there would tell the caller its data is durable when it is
+                // not — the exact silent-failure ADR-0031 forbids. The sticky
+                // flag is the source of truth for "cannot persist".
+                if write_failures.storage_exhausted.load(Ordering::Relaxed) {
+                    let total = write_failures.count.load(Ordering::Relaxed);
+                    let _ = tx.send(Err(format!(
+                        "flush failed: storage exhausted, {total} write failure(s) could not be persisted"
+                    )));
                     continue;
                 }
                 let _ = tx.send(Ok(()));
@@ -491,14 +531,14 @@ async fn writer_task(
                 current_run_id = Some(run_id.clone());
                 // Commit pending batch first (belongs to previous run, if any)
                 if let Err(e) = commit_batch(&conn, &mut pending) {
-                    record_write_failure(&write_failures, "batch commit", &e);
+                    write_failures.record("batch commit", &e);
                 }
                 // Insert run row immediately so RunEnd can UPDATE it later
                 if let Err(e) = conn.execute(
                     "INSERT OR IGNORE INTO runs (run_id, started_at_ns) VALUES (?1, ?2)",
                     params![run_id, timestamp_ns as i64],
                 ) {
-                    record_write_failure(&write_failures, "insert run", &e);
+                    write_failures.record("insert run", &e);
                 }
                 continue;
             }
@@ -512,7 +552,7 @@ async fn writer_task(
                      mode = COALESCE(?3, mode) WHERE run_id = ?1",
                     params![run_id, scenario_id, mode],
                 ) {
-                    record_write_failure(&write_failures, "update run context", &e);
+                    write_failures.record("update run context", &e);
                 }
                 continue;
             }
@@ -522,13 +562,13 @@ async fn writer_task(
             } => {
                 // Run end is written immediately
                 if let Err(e) = commit_batch(&conn, &mut pending) {
-                    record_write_failure(&write_failures, "batch commit", &e);
+                    write_failures.record("batch commit", &e);
                 }
                 if let Err(e) = conn.execute(
                     "UPDATE runs SET ended_at_ns = ?1 WHERE run_id = ?2",
                     params![timestamp_ns as i64, run_id],
                 ) {
-                    record_write_failure(&write_failures, "update run end", &e);
+                    write_failures.record("update run end", &e);
                 }
                 continue;
             }
@@ -538,7 +578,7 @@ async fn writer_task(
                 verdict,
             } => {
                 if let Err(e) = commit_batch(&conn, &mut pending) {
-                    record_write_failure(&write_failures, "batch commit", &e);
+                    write_failures.record("batch commit", &e);
                 }
                 let decision = match verdict.decision {
                     crate::responsibility::types::AlertDecision::Safe => "Safe",
@@ -564,14 +604,14 @@ async fn writer_task(
                         run_id
                     ],
                 ) {
-                    record_write_failure(&write_failures, "update run final verdict", &e);
+                    write_failures.record("update run final verdict", &e);
                 }
                 continue;
             }
             PersistRecord::RunRecord(record) => {
                 // Commit pending batch first, then write run metadata immediately
                 if let Err(e) = commit_batch(&conn, &mut pending) {
-                    record_write_failure(&write_failures, "batch commit", &e);
+                    write_failures.record("batch commit", &e);
                 }
                 current_run_id = Some(record.run_id.clone());
                 if let Err(e) = conn.execute(
@@ -586,7 +626,7 @@ async fn writer_task(
                         record.collector_version,
                     ],
                 ) {
-                    record_write_failure(&write_failures, "insert run record", &e);
+                    write_failures.record("insert run record", &e);
                 }
                 continue;
             }
@@ -594,8 +634,14 @@ async fn writer_task(
                 let run_id = match &current_run_id {
                     Some(id) => id.clone(),
                     None => {
-                        // No active run — discard
+                        // No active run — discard, but classify it: an action
+                        // lost here is exactly as consequential as one lost to a
+                        // full channel, and `dropped_actions_before_writer` must
+                        // report it.
                         lost_count.fetch_add(1, Ordering::Relaxed);
+                        if record_kind(&other) == "action" {
+                            lost_action_count.fetch_add(1, Ordering::Relaxed);
+                        }
                         continue;
                     }
                 };
@@ -613,10 +659,10 @@ async fn writer_task(
                 if conn.is_autocommit()
                     && let Err(e) = conn.execute_batch("BEGIN TRANSACTION")
                 {
-                    record_write_failure(&write_failures, "begin transaction", &e);
+                    write_failures.record("begin transaction", &e);
                 }
                 if let Err(e) = write_record(&conn, &other, &run_id) {
-                    record_write_failure(&write_failures, record_kind(&other), &e);
+                    write_failures.record(record_kind(&other), &e);
                     continue;
                 }
             }
@@ -628,7 +674,7 @@ async fn writer_task(
         if pending >= batch_size
             && let Err(e) = commit_batch(&conn, &mut pending)
         {
-            record_write_failure(&write_failures, "batch commit", &e);
+            write_failures.record("batch commit", &e);
         }
     }
 }
@@ -1390,9 +1436,56 @@ fn record_kind(record: &PersistRecord) -> &'static str {
     }
 }
 
-fn record_write_failure(counter: &AtomicU64, what: &str, err: &dyn std::fmt::Display) {
-    let n = counter.fetch_add(1, Ordering::Relaxed) + 1;
-    eprintln!("persistence: {what} failed (total {n}): {err}");
+/// Shared write-failure state: a total counter plus a sticky "storage cannot
+/// accept writes" flag. The flag is what turns a transient-looking counter into
+/// an actionable health signal (disk full / read-only database).
+#[derive(Clone)]
+struct WriteFailureSink {
+    count: Arc<AtomicU64>,
+    storage_exhausted: Arc<AtomicBool>,
+}
+
+impl WriteFailureSink {
+    fn new() -> Self {
+        Self {
+            count: Arc::new(AtomicU64::new(0)),
+            storage_exhausted: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn record(&self, what: &str, err: &rusqlite::Error) {
+        let n = self.count.fetch_add(1, Ordering::Relaxed) + 1;
+        if is_storage_exhausted(err) {
+            self.storage_exhausted.store(true, Ordering::Relaxed);
+            eprintln!(
+                "persistence: {what} failed (total {n}): storage exhausted: {err}; \
+                 further writes cannot be persisted"
+            );
+        } else {
+            eprintln!("persistence: {what} failed (total {n}): {err}");
+        }
+    }
+}
+
+/// True when a SQLite error means the storage medium cannot accept writes
+/// (disk full, quota exceeded, read-only database/filesystem). These are not
+/// transient row-level failures: continuing to accept records only grows an
+/// in-memory backlog that can never be committed.
+///
+/// `SQLITE_CANTOPEN` is deliberately **not** included. It means the database
+/// could not be opened (missing directory, permissions, replaced file), which
+/// surfaces at `Connection::open` as a construction error rather than a
+/// per-write failure. Calling that "storage exhausted" would claim the medium is
+/// full when the real cause is configuration or corruption.
+fn is_storage_exhausted(err: &rusqlite::Error) -> bool {
+    use rusqlite::ErrorCode;
+    matches!(
+        err.sqlite_error_code(),
+        Some(ErrorCode::DiskFull | ErrorCode::ReadOnly)
+    ) || err
+        .to_string()
+        .to_ascii_lowercase()
+        .contains("disk i/o error")
 }
 
 /// Commit the current batch, closing whatever transaction is open.
@@ -2153,7 +2246,9 @@ mod tests {
         let writer = PersistenceWriter {
             tx,
             lost_count: Arc::new(AtomicU64::new(0)),
+            lost_action_count: Arc::new(AtomicU64::new(0)),
             write_failures: Arc::new(AtomicU64::new(0)),
+            storage_exhausted: Arc::new(AtomicBool::new(false)),
             closed_count: Arc::new(AtomicU64::new(0)),
         };
 
@@ -2168,6 +2263,386 @@ mod tests {
         assert_eq!(writer.channel_closed_count(), 1);
     }
 
+    /// Disk-full / read-only must be a sticky health state, not just a counter:
+    /// a run that can never persist again must be distinguishable from one that
+    /// had a transient row failure.
+    #[test]
+    fn storage_exhaustion_is_sticky_and_classified() {
+        let sink = WriteFailureSink::new();
+        let row_error = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code: rusqlite::ErrorCode::ConstraintViolation,
+                extended_code: 19,
+            },
+            Some("UNIQUE constraint failed".into()),
+        );
+        sink.record("action", &row_error);
+        assert_eq!(sink.count.load(Ordering::Relaxed), 1);
+        assert!(!sink.storage_exhausted.load(Ordering::Relaxed));
+
+        let disk_full = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code: rusqlite::ErrorCode::DiskFull,
+                extended_code: 13,
+            },
+            Some("database or disk is full".into()),
+        );
+        sink.record("batch commit", &disk_full);
+        assert_eq!(sink.count.load(Ordering::Relaxed), 2);
+        assert!(
+            sink.storage_exhausted.load(Ordering::Relaxed),
+            "disk full must set the sticky storage-exhausted flag"
+        );
+
+        let read_only = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code: rusqlite::ErrorCode::ReadOnly,
+                extended_code: 8,
+            },
+            Some("attempt to write a readonly database".into()),
+        );
+        assert!(is_storage_exhausted(&read_only));
+        assert!(!is_storage_exhausted(&row_error));
+    }
+
+    /// `SQLITE_CANTOPEN` is not storage exhaustion.
+    ///
+    /// It means the database could not be opened at all — a missing directory,
+    /// a permission problem, or a replaced file. That happens at
+    /// `Connection::open`, which the writer reports as a construction error, not
+    /// as a per-write failure. Classifying it as "storage exhausted" would claim
+    /// the medium is full when the real cause is configuration or corruption,
+    /// and would send an operator looking at disk space.
+    #[test]
+    fn cannot_open_is_not_classified_as_storage_exhaustion() {
+        let cannot_open = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error {
+                code: rusqlite::ErrorCode::CannotOpen,
+                extended_code: 14,
+            },
+            Some("unable to open database file".into()),
+        );
+        assert!(
+            !is_storage_exhausted(&cannot_open),
+            "an open failure is not a full disk; reporting it as one misdirects \
+             the operator"
+        );
+    }
+
+    /// A real SQLite `SQLITE_FULL` (not a hand-built error value) must set the
+    /// sticky flag and keep counting failures. The unit test above only proves
+    /// the classifier on constructed errors; this drives the actual
+    /// `writer_task` into a genuine out-of-pages condition so a regression in
+    /// the real error path cannot pass unnoticed.
+    #[tokio::test]
+    async fn real_sqlite_full_marks_storage_exhausted_and_keeps_counting() {
+        use tokio::time::{Duration, timeout};
+
+        let (_dir, path) = test_db_path();
+        let conn = super::super::schema::open_responsibility_db(&path).expect("open db");
+        // Leave almost no room: the next large rows cannot be written, so
+        // SQLite raises SQLITE_FULL on the real write/commit path.
+        let pages: i64 = conn
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .expect("page_count");
+        conn.execute_batch(&format!("PRAGMA max_page_count = {};", pages + 2))
+            .expect("set max_page_count");
+
+        let (tx, rx) = mpsc::channel::<PersistRecord>(64);
+        let lost = Arc::new(AtomicU64::new(0));
+        let failures = WriteFailureSink::new();
+        let probe = failures.clone();
+        let writer_path = path.clone();
+        let handle = tokio::spawn(writer_task(
+            conn,
+            writer_path,
+            rx,
+            1, // batch_size: commit every record so each attempt hits storage
+            5, // batch_interval_ms
+            lost,
+            Arc::new(AtomicU64::new(0)),
+            failures,
+        ));
+
+        // A run must be active first: rows without a current run are dropped
+        // before they ever reach SQLite, which would test the wrong path.
+        tx.send(PersistRecord::RunStart {
+            run_id: "run-full".into(),
+            timestamp_ns: 1,
+        })
+        .await
+        .expect("queue run start");
+        // Each row is ~64 KiB of text stored verbatim; a handful overflow the
+        // two pages left above the schema.
+        let blob = "z".repeat(64 * 1024);
+        for index in 0..16 {
+            tx.send(PersistRecord::AnalysisCheckpointSerialized {
+                run_id: "run-full".into(),
+                kind: format!("cp-{index}"),
+                version: 1,
+                encoded_payload: blob.clone(),
+            })
+            .await
+            .expect("queue checkpoint");
+        }
+        // Give the writer time to drain and hit the wall, then close the channel.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(tx);
+        timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("writer_task must terminate")
+            .expect("writer_task must not panic");
+
+        assert!(
+            probe.storage_exhausted.load(Ordering::Relaxed),
+            "a real SQLITE_FULL must set the sticky storage-exhausted flag"
+        );
+        assert!(
+            probe.count.load(Ordering::Relaxed) > 0,
+            "real disk-full failures must be counted, not silently swallowed"
+        );
+    }
+
+    /// Once storage is exhausted, a `flush()` must return `Err` even when there
+    /// is nothing left to commit: an `Ok` would tell finalize the run flushed
+    /// cleanly after its rows were rejected. Driven by the same real
+    /// `SQLITE_FULL` path, not a mock.
+    #[tokio::test]
+    async fn flush_reports_failure_when_storage_is_exhausted() {
+        use tokio::time::{Duration, timeout};
+
+        let (_dir, path) = test_db_path();
+        let conn = super::super::schema::open_responsibility_db(&path).expect("open db");
+        let pages: i64 = conn
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .expect("page_count");
+        conn.execute_batch(&format!("PRAGMA max_page_count = {};", pages + 2))
+            .expect("set max_page_count");
+
+        let (tx, rx) = mpsc::channel::<PersistRecord>(64);
+        let lost = Arc::new(AtomicU64::new(0));
+        let failures = WriteFailureSink::new();
+        let probe = failures.clone();
+        let writer_path = path.clone();
+        let handle = tokio::spawn(writer_task(
+            conn,
+            writer_path,
+            rx,
+            1,
+            5,
+            lost,
+            Arc::new(AtomicU64::new(0)),
+            failures,
+        ));
+
+        tx.send(PersistRecord::RunStart {
+            run_id: "run-full".into(),
+            timestamp_ns: 1,
+        })
+        .await
+        .expect("queue run start");
+        let blob = "z".repeat(64 * 1024);
+        for index in 0..16 {
+            tx.send(PersistRecord::AnalysisCheckpointSerialized {
+                run_id: "run-full".into(),
+                kind: format!("cp-{index}"),
+                version: 1,
+                encoded_payload: blob.clone(),
+            })
+            .await
+            .expect("queue checkpoint");
+        }
+        // Let the writes hit the wall.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            probe.storage_exhausted.load(Ordering::Relaxed),
+            "precondition: storage must already be exhausted"
+        );
+
+        // Now ask for a flush and demand an honest failure.
+        let (fut_tx, fut_rx) = oneshot::channel();
+        tx.send(PersistRecord::Flush(fut_tx))
+            .await
+            .expect("queue flush");
+        let flush_result = timeout(Duration::from_secs(5), fut_rx)
+            .await
+            .expect("flush reply must arrive")
+            .expect("flush reply channel");
+        assert!(
+            flush_result.is_err(),
+            "flush must report failure when storage is exhausted, got {flush_result:?}"
+        );
+
+        drop(tx);
+        timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("writer_task must terminate")
+            .expect("writer_task must not panic");
+    }
+
+    /// The writer must survive a transient lock from another connection.
+    ///
+    /// SQLite returns `SQLITE_BUSY` immediately when no busy timeout is set, so
+    /// a concurrent reader holding a lock turns one write attempt into a
+    /// counted failure — and enough of them make a healthy run look degraded.
+    /// The connection must wait for the lock instead.
+    #[tokio::test]
+    async fn writer_waits_for_a_transient_lock_instead_of_failing() {
+        use std::time::Duration;
+        use tokio::time::timeout;
+
+        let (_dir, path) = test_db_path();
+        let writer = PersistenceWriter::new(WriterConfig {
+            db_path: path.clone(),
+            batch_size: 1,
+            batch_interval_ms: 5,
+            ..WriterConfig::default()
+        })
+        .expect("writer");
+        writer
+            .write_blocking(PersistRecord::RunStart {
+                run_id: "run-busy".into(),
+                timestamp_ns: 1,
+            })
+            .await;
+        writer.flush().await.expect("initial flush");
+
+        // Hold an exclusive lock on the same database from another connection,
+        // then release it after a delay that a busy timeout should cover.
+        let blocker_path = path.clone();
+        let blocker = tokio::task::spawn_blocking(move || {
+            let conn = Connection::open(&blocker_path).expect("blocker conn");
+            conn.execute_batch("BEGIN IMMEDIATE")
+                .expect("begin immediate");
+            std::thread::sleep(Duration::from_millis(150));
+            conn.execute_batch("COMMIT").expect("release lock");
+        });
+        // Give the blocker time to take the lock.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        writer
+            .write_blocking(PersistRecord::AnalysisCheckpointSerialized {
+                run_id: "run-busy".into(),
+                kind: "cp-during-lock".into(),
+                version: 1,
+                encoded_payload: "during-lock".into(),
+            })
+            .await;
+        let flush = timeout(Duration::from_secs(10), writer.flush()).await;
+        blocker.await.expect("blocker task");
+
+        assert!(
+            matches!(flush, Ok(Ok(()))),
+            "the write must wait for the transient lock instead of failing: {flush:?}"
+        );
+        assert_eq!(
+            writer.write_failure_count(),
+            0,
+            "a transient lock must not be reported as a write failure"
+        );
+        // Pin the effective busy timeout: this test's waiting behaviour depends
+        // on it, so a future change that drops it must fail here rather than
+        // silently turn transient locks into counted write failures.
+        let probe = Connection::open(&path).expect("probe");
+        let busy: i64 = probe
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .expect("busy_timeout");
+        assert!(
+            busy >= 1_000,
+            "the writer connection must wait at least 1s for a lock, got {busy}ms"
+        );
+    }
+
+    /// A record that reaches the writer task with no active run is dropped
+    /// there, not in `write()`. That path must classify the record too:
+    /// otherwise `dropped_actions_before_writer` under-reports action loss and
+    /// an operator cannot tell which kind of record was lost.
+    #[tokio::test]
+    async fn writer_task_drop_without_active_run_classifies_action_rows() {
+        use tokio::time::{Duration, timeout};
+
+        let (_dir, path) = test_db_path();
+        let conn = super::super::schema::open_responsibility_db(&path).expect("open db");
+        let (tx, rx) = mpsc::channel::<PersistRecord>(64);
+        let lost = Arc::new(AtomicU64::new(0));
+        let lost_actions = Arc::new(AtomicU64::new(0));
+        let failures = WriteFailureSink::new();
+        let handle = tokio::spawn(writer_task(
+            conn,
+            path.clone(),
+            rx,
+            1,
+            5,
+            lost.clone(),
+            lost_actions.clone(),
+            failures,
+        ));
+
+        // No RunStart: the writer has no run context, so both records are
+        // dropped inside the task. The action must be counted as an action.
+        let action: Action = serde_json::from_value(serde_json::json!({
+            "action_id":"a-lost", "process_id":{"pid":42,"start_time_ns":1},
+            "action_type":"FileRead","normalized_args":[],"derivation_mode":"Direct",
+            "signal_class":"HighSignal","timestamp_ns":100,"outcome":"failed",
+            "syscall_ret":-13,"syscall_name":"openat"
+        }))
+        .expect("action");
+        tx.send(PersistRecord::Action(action))
+            .await
+            .expect("queue action");
+        tx.send(PersistRecord::Intent(captured_intent("i-lost")))
+            .await
+            .expect("queue intent");
+        drop(tx);
+        timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("writer_task must terminate")
+            .expect("writer_task must not panic");
+
+        assert_eq!(
+            lost.load(Ordering::Relaxed),
+            2,
+            "both context-free records must be counted as lost"
+        );
+        assert_eq!(
+            lost_actions.load(Ordering::Relaxed),
+            1,
+            "the action dropped inside the writer task must be counted as an action; \
+             otherwise dropped_actions_before_writer under-reports action loss"
+        );
+    }
+
+    /// A full channel drops records without blocking. Action rows are a
+    /// distinct subset: losing them changes persistence completeness, while an
+    /// identity/auxiliary drop does not.
+    #[test]
+    fn full_channel_counts_action_drops_separately() {
+        let (tx, _rx) = mpsc::channel::<PersistRecord>(1);
+        let writer = PersistenceWriter {
+            tx,
+            lost_count: Arc::new(AtomicU64::new(0)),
+            lost_action_count: Arc::new(AtomicU64::new(0)),
+            write_failures: Arc::new(AtomicU64::new(0)),
+            storage_exhausted: Arc::new(AtomicBool::new(false)),
+            closed_count: Arc::new(AtomicU64::new(0)),
+        };
+        // Fill the single slot so both following sends are dropped.
+        assert!(writer.write(PersistRecord::RunEnd {
+            run_id: "r1".to_string(),
+            timestamp_ns: 1,
+        }));
+        assert!(!writer.write(PersistRecord::RunEnd {
+            run_id: "r2".to_string(),
+            timestamp_ns: 2,
+        }));
+        assert_eq!(writer.lost_persist_count(), 1);
+        assert_eq!(
+            writer.lost_action_count(),
+            0,
+            "identity/run drops are not actions"
+        );
+    }
+
     /// A closed channel means the writer task is gone: nothing will drain the
     /// queue, so every write is lost. It must be counted separately from a
     /// full channel, otherwise finalize reports "flushed cleanly".
@@ -2178,7 +2653,9 @@ mod tests {
         let writer = PersistenceWriter {
             tx,
             lost_count: Arc::new(AtomicU64::new(0)),
+            lost_action_count: Arc::new(AtomicU64::new(0)),
             write_failures: Arc::new(AtomicU64::new(0)),
+            storage_exhausted: Arc::new(AtomicBool::new(false)),
             closed_count: Arc::new(AtomicU64::new(0)),
         };
 

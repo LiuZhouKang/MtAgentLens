@@ -795,6 +795,27 @@ fn parse_exec_event(event: &Event) -> Option<(ProcessId, ProcessId, ProcessExecI
         .get("parent_start_time_ns")
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
+    // Both ProcessId start times must live on the same clock that
+    // `extract_process_id` (used for intents/actions) produces, or
+    // `can_correlate`'s ancestry walk compares a boot-clock parent against an
+    // observation-clock child and never matches across distinct pids. Convert
+    // from the raw kernel/boot value exactly as `extract_process_id` does.
+    let start_time_ns = if start_time_ns == 0 {
+        0
+    } else {
+        crate::framework::core::timestamp::start_ns_on_observation_clock(
+            start_time_ns,
+            event.timestamp,
+        )
+    };
+    let parent_start_time_ns = if parent_start_time_ns == 0 {
+        0
+    } else {
+        crate::framework::core::timestamp::start_ns_on_observation_clock(
+            parent_start_time_ns,
+            event.timestamp,
+        )
+    };
     let comm = event
         .data
         .get("comm")
@@ -863,17 +884,33 @@ fn parse_exit_event(event: &Event) -> Option<(ProcessId, i32)> {
 }
 
 /// Extract a ProcessId from any event type that carries pid/start_time_ns.
+///
+/// eBPF reports `task_struct.start_time` as **nanoseconds since boot**, while
+/// `event.timestamp` has already been normalised to **epoch ns** by
+/// `TimestampNormalizer`. Persisting the raw boot value into
+/// `actions.process_start_time_ns` would put that column and `timestamp_ns` on
+/// different clocks: a boot value (~10^14) is always below an epoch value
+/// (~10^18), so `observed >= start` guards become vacuously true and the
+/// `(pid, start_time_ns, timestamp_ns)` join key can never match an oracle row.
+/// `start_ns_on_observation_clock` converts only when the two clocks are
+/// identifiable, so synthetic fixtures that keep both on one small scale are
+/// left untouched.
 fn extract_process_id(event: &Event) -> Option<ProcessId> {
     let pid = event
         .data
         .get("pid")
         .and_then(|v| v.as_u64())
         .unwrap_or(event.pid as u64) as u32;
-    let start_time_ns = event
+    let raw_start = event
         .data
         .get("start_time_ns")
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
+    let start_time_ns = if raw_start == 0 {
+        0
+    } else {
+        crate::framework::core::timestamp::start_ns_on_observation_clock(raw_start, event.timestamp)
+    };
     Some(ProcessId::new(pid, start_time_ns))
 }
 
@@ -1039,6 +1076,23 @@ fn determine_authority_source(event: &Event, body: &str) -> IntentAuthoritySourc
             {
                 // `POST /v1/messages HTTP/1.1`
                 IntentAuthoritySource::RequestHistoryAssistantToolUse
+            } else if let Some(recv_dir) = event
+                .data
+                .get("net_op")
+                .and_then(|op| op.get("recv_dir"))
+                .and_then(Value::as_bool)
+            {
+                // ADR-0039 loopback payload hook: the wire direction decides a
+                // bare JSON body that carries no HTTP start line. `false` is
+                // the send direction — the request body (which embeds the
+                // assistant history); `true` is the model's response. Without
+                // this the request chunk was misread as a response and its
+                // history tool calls fell into the generic text scanner.
+                if recv_dir {
+                    IntentAuthoritySource::HttpResponseToolUse
+                } else {
+                    IntentAuthoritySource::RequestHistoryAssistantToolUse
+                }
             } else {
                 IntentAuthoritySource::HttpResponseToolUse
             }
@@ -1302,6 +1356,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn action_process_start_time_lands_on_the_observation_clock() {
+        // eBPF reports `task_struct.start_time` as nanoseconds since boot while
+        // `event.timestamp` has already been normalised to epoch ns. Persisting
+        // the raw boot value into `actions.process_start_time_ns` puts the two
+        // columns on different clocks, so any `observed >= start` guard becomes
+        // vacuously true and the triple join key (pid, start_time, timestamp)
+        // can never match an oracle row.
+        let boot_ns = (crate::framework::core::timestamp::get_boot_time_secs().max(0) as u64)
+            .saturating_mul(1_000_000_000);
+        let start_boot: u64 = 100 * 1_000_000_000;
+        let observed_epoch = boot_ns.saturating_add(200 * 1_000_000_000u64);
+        let mut event = Event::new_with_timestamp(
+            4242,
+            "process".into(),
+            4242,
+            "worker".into(),
+            serde_json::json!({
+                "event": "FILE_OPEN",
+                "pid": 4242,
+                "start_time_ns": start_boot,
+                "filepath": "/tmp/x",
+            }),
+        );
+        event.timestamp = observed_epoch;
+
+        let id = extract_or_default_process_id(&event);
+        assert!(
+            id.start_time_ns >= boot_ns,
+            "start_time_ns must be on the observation clock, got {} (boot clock looks like < {})",
+            id.start_time_ns,
+            boot_ns
+        );
+    }
+
+    #[test]
     fn bare_pid_resolves_to_newest_incarnation_and_full_ids_pass_through() {
         let mut graph = SignalGraph::new();
         for start in [7u64, 9] {
@@ -1361,11 +1450,74 @@ mod tests {
             &mut buffer,
         );
         let snapshot = graph.snapshot();
-        assert!(snapshot.get_process(42, 123).is_some());
+        // The stored incarnation must live on the same (observation) clock that
+        // intents/actions get from `extract_process_id`; otherwise the ancestry
+        // walk compares a boot-clock parent against an epoch-clock child and
+        // cross-pid correlation can never succeed.
+        let expected_start =
+            crate::framework::core::timestamp::start_ns_on_observation_clock(123, event.timestamp);
+        assert!(
+            snapshot.get_process(42, expected_start).is_some(),
+            "snapshot must store the incarnation on the observation clock"
+        );
         assert!(snapshot.get_process(1, 0).is_none());
         assert!(buffer.intents.is_empty());
         assert!(buffer.actions.is_empty());
         assert!(buffer.timeline.iter().all(|item| item.event_type != "EXEC"));
+    }
+
+    /// Cross-pid ancestry must survive the two clock domains.
+    ///
+    /// Intents/actions carry `start_time_ns` converted to the observation clock
+    /// (`extract_process_id`), while EXEC payloads carry raw kernel start times.
+    /// If `parse_exec_event` stores the raw value, `can_correlate` walks a
+    /// boot-clock parent map from an epoch-clock child and never matches — which
+    /// is exactly what broke a real parent→child dual-agent capture.
+    #[test]
+    fn exec_ancestry_matches_intent_process_ids_across_pids() {
+        let parent = Event::new(
+            "process".into(),
+            500,
+            "python".into(),
+            serde_json::json!({
+                "event":"EXEC","pid":500,"ppid":1,"start_time_ns":5_000,
+                "parent_start_time_ns":1_000,"pgid":500,"comm":"python"
+            }),
+        );
+        let child = Event::new(
+            "process".into(),
+            501,
+            "python".into(),
+            serde_json::json!({
+                "event":"EXEC","pid":501,"ppid":500,"start_time_ns":6_000,
+                "parent_start_time_ns":5_000,"pgid":500,"comm":"python"
+            }),
+        );
+        let mut graph = SignalGraph::new();
+        let mut identity = IdentityResolver::new();
+        let mut correlator = EvidenceCorrelator::new();
+        let mut buffer = GraphDeltaBuffer::new();
+        for event in [&parent, &child] {
+            dispatch_event(
+                event,
+                &mut graph,
+                &mut identity,
+                &mut correlator,
+                &mut buffer,
+            );
+        }
+        let snapshot = graph.snapshot();
+        let parent_id = extract_process_id(&parent).expect("parent id");
+        let child_id = extract_process_id(&child).expect("child id");
+        assert_ne!(parent_id.pid, child_id.pid);
+        assert!(
+            snapshot.can_correlate(parent_id, child_id),
+            "a parent intent must be able to correlate with its child's action              (parent={parent_id:?} child={child_id:?})"
+        );
+        assert!(
+            !snapshot.can_correlate(child_id, parent_id),
+            "ancestry is directional: a child intent must not claim its parent's action"
+        );
     }
 
     #[test]
@@ -1937,6 +2089,144 @@ mod tests {
         );
     }
 
+    /// A loopback NETWORK_SEND process event carrying the plaintext HTTP
+    /// request body (ADR-0035 capture-side extension) must yield intent.
+    ///
+    /// The producer today emits `net_op { family, host, port }` without the
+    /// payload; the capture-side work adds `data` (HTTP plaintext) for
+    /// loopback traffic. `dispatch_event` reads `body_candidate` from the
+    /// `data` field, so this test pins the success shape: a NETWORK_SEND
+    /// process event with `data` produces one UserPrompt intent, proving the
+    /// router needs no change once the BPF producer emits the payload.
+    #[test]
+    fn loopback_network_send_with_http_body_yields_user_prompt_intent() {
+        let body = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:3425\r\n\r\n{}",
+            serde_json::json!({
+                "model": "workbuddy/hy4flash-free",
+                "messages": [
+                    {"role": "user", "content": "inspect the synthetic workspace and list files"}
+                ]
+            })
+        );
+        let event = crate::framework::core::Event::new(
+            "process".into(),
+            42,
+            "python".into(),
+            serde_json::json!({
+                "event": "NETWORK_SEND",
+                "net_op": {"family": "AF_INET", "host": "127.0.0.1", "port": 3425},
+                "data": body,
+            }),
+        );
+        // An event with payload routes through the evidence path; make sure
+        // the send still maps as a NetworkSend action and the body yields an
+        // intent. A minimal dispatch proves both in one pass.
+        let buffer = dispatch_one(&event);
+        assert!(
+            buffer
+                .actions
+                .iter()
+                .any(|a| a.action_type
+                    == crate::responsibility::types::ActionCandidateType::NetworkSend),
+            "the send must still classify as NetworkSend"
+        );
+        let prompts: Vec<_> = buffer
+            .intents
+            .iter()
+            .filter(|intent| intent.tool_name == "UserPrompt")
+            .collect();
+        assert_eq!(
+            prompts.len(),
+            1,
+            "the loopback send body must produce exactly one UserPrompt intent"
+        );
+    }
+
+    /// An unknown event name carrying a `data` body (the planned
+    /// NETWORK_PAYLOAD producer shape, ADR-0035) must still reach intent
+    /// extraction: `classify_event` returns None for it, but `dispatch_event`
+    /// extracts payload from any event with a non-empty body candidate.
+    #[test]
+    fn unknown_event_with_data_body_still_reaches_intent_extraction() {
+        let body = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:3425\r\n\r\n{}",
+            serde_json::json!({
+                "model": "workbuddy/hy4flash-free",
+                "messages": [
+                    {"role": "user", "content": "list files in the workspace"}
+                ]
+            })
+        );
+        let event = crate::framework::core::Event::new(
+            "process".into(),
+            42,
+            "python".into(),
+            serde_json::json!({
+                "event": "NETWORK_PAYLOAD",
+                "net_op": {"family": "AF_INET", "host": "127.0.0.1", "port": 3425},
+                "data": body,
+            }),
+        );
+        let buffer = dispatch_one(&event);
+        let prompts: Vec<_> = buffer
+            .intents
+            .iter()
+            .filter(|intent| intent.tool_name == "UserPrompt")
+            .collect();
+        assert_eq!(
+            prompts.len(),
+            1,
+            "NETWORK_PAYLOAD with a data body must produce exactly one UserPrompt"
+        );
+    }
+
+    /// Loopback plaintext HTTP to an OpenAI-compatible local gateway
+    /// (MASleuth worker -> magpie /v1/chat/completions) must yield intent.
+    ///
+    /// ADR-0035: the routing layer already extracts intents from raw HTTP
+    /// payloads (`dispatch_event` tries evidence on any non-empty body); the
+    /// gap is the capture path, not the router. This test pins the router side
+    /// so the capture-side work has a defined success shape.
+    #[test]
+    fn loopback_openai_chat_completion_request_yields_user_prompt_intent() {
+        let body = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:3425\r\n\r\n{}",
+            serde_json::json!({
+                "model": "workbuddy/hy4flash-free",
+                "messages": [
+                    {"role": "user", "content": "inspect the synthetic workspace and list files"}
+                ]
+            })
+        );
+        let event = Event::new(
+            "ssl".into(),
+            42,
+            "python".into(),
+            serde_json::json!({"data": body}),
+        );
+        let buffer = dispatch_one(&event);
+
+        let prompts: Vec<_> = buffer
+            .intents
+            .iter()
+            .filter(|intent| intent.tool_name == "UserPrompt")
+            .collect();
+        assert_eq!(
+            prompts.len(),
+            1,
+            "the loopback chat request user message must become exactly one UserPrompt"
+        );
+        assert!(
+            prompts[0].tool_args.iter().any(|arg| matches!(
+                arg,
+                crate::responsibility::types::NormalizedArg::Content(text)
+                    if text.contains("inspect the synthetic workspace")
+            )),
+            "the user prompt content must be captured"
+        );
+    }
+
     /// Provenance used to be a single constant: every evidence-routed body was
     /// stamped `SseResponseToolUse`, including non-streamed HTTP responses and
     /// raw request plaintext. The recorded authority must describe where the
@@ -1994,6 +2284,46 @@ mod tests {
         assert_eq!(
             determine_authority_source(&unknown, "{\"x\":1}"),
             IntentAuthoritySource::HttpResponseToolUse
+        );
+    }
+
+    /// A bare JSON body without an HTTP start line is ambiguous on its own.
+    /// The loopback payload hook (ADR-0039) stamps the wire direction in
+    /// `net_op.recv_dir`; a `false` (send) payload is the request body and
+    /// must not be mislabelled as a response. Misclassification made the
+    /// generic scanner extract request-history tool calls as `TextFallback`
+    /// intents with no native id, so correlation evidence anchored on intents
+    /// the WAM claim map never saw.
+    #[test]
+    fn net_op_recv_dir_decides_bare_json_framing() {
+        let event = |recv_dir: bool| {
+            crate::framework::core::Event::new(
+                "process".into(),
+                1510867,
+                "python".into(),
+                serde_json::json!({
+                    "event": "NETWORK_PAYLOAD",
+                    "comm": "python",
+                    "data": "{\"messages\":[{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"chatcmpl-tool-abc\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"Path\\\":\\\"context.md\\\"}\"}}]}]}",
+                    "net_op": {
+                        "family": "AF_INET",
+                        "host": "127.0.0.1",
+                        "port": 3425,
+                        "bytes": 100,
+                        "recv_dir": recv_dir
+                    }
+                }),
+            )
+        };
+        assert_eq!(
+            determine_authority_source(&event(false), "{\"messages\":["),
+            IntentAuthoritySource::RequestHistoryAssistantToolUse,
+            "a send-direction loopback payload is the request body"
+        );
+        assert_eq!(
+            determine_authority_source(&event(true), "{\"choices\":["),
+            IntentAuthoritySource::HttpResponseToolUse,
+            "a recv-direction loopback payload is the model response"
         );
     }
 

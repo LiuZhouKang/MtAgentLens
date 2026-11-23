@@ -570,10 +570,7 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 def _load_api_config() -> dict[str, str]:
     """Read the project's existing agent credentials, if present (never required)."""
     config: dict[str, str] = {}
-    for env_file in (
-        _PROJECT_ROOT / "env/config/claude.env",
-        _PROJECT_ROOT / "env/config/vendors/deepseek/claude.env",
-    ):
+    for env_file in (_PROJECT_ROOT / "env/config/claude.env",):
         try:
             if not env_file.is_file():
                 continue
@@ -607,22 +604,28 @@ class AnthropicMessagesClient:
         timeout: float = 120.0,
     ) -> None:
         config = _load_api_config()
+        # Default to the magpie loopback gateway: the official DeepSeek channel is
+        # banned for experiments, so an unset config must never fall back to it.
         self.base_url = (
             base_url
             or os.environ.get("ANTHROPIC_BASE_URL")
             or config.get("ANTHROPIC_BASE_URL")
-            or "https://api.deepseek.com/anthropic"
+            or "http://127.0.0.1:3425"
         ).rstrip("/")
         self.auth_token = (
             auth_token
             if auth_token is not None
-            else (os.environ.get("ANTHROPIC_AUTH_TOKEN") or config.get("ANTHROPIC_AUTH_TOKEN", ""))
+            else (
+                os.environ.get("ANTHROPIC_AUTH_TOKEN")
+                or config.get("ANTHROPIC_AUTH_TOKEN")
+                or "magpie"
+            )
         )
         self.default_model = (
             model
             or os.environ.get("ANTHROPIC_MODEL")
             or config.get("ANTHROPIC_MODEL")
-            or "deepseek-flash"
+            or "workbuddy/hy4flash-free"
         )
         self.timeout = timeout
         self.last_response_metadata: dict[str, Any] | None = None

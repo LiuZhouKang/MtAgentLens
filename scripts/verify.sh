@@ -134,6 +134,142 @@ else
   bad "mimalloc feature build failed"
 fi
 
+# ── Rust: memory budget (bounded buffers) ──────────────────────────────────
+note "memory budget"
+# The 300MB product target used to live only in documentation, so the four
+# unbounded-growth defects fixed on 2026-11-18 could be reintroduced silently.
+#
+# The budgets here are deliberately *tighter* than the 300MB product target.
+# At 300k events mixed measures ~129MB (6 runs: 127.7-129.7MB, 1.6% spread), so
+# a 300MB budget would leave 2.4x headroom and let a ~25MB regression pass
+# unnoticed. The tighter numbers keep ~1.4x margin over observed steady state
+# while still catching a regression of ~50MB.
+#
+# Two workloads are gated because they have different holders: `mixed` exercises
+# the general path, `request` is the path that carried the TLS-session leak
+# (measured 464MB before the fix). A mixed-only gate would not notice that class
+# of regression returning.
+#
+# The 300MB product target is validated separately by the long-form runs
+# recorded in docs/research/2026-11-16-realtime-slo.md (1M-20M); these gates
+# guard the *shape* (bounded buffers), not the absolute product number.
+MEMORY_GATE_EVENTS="${MTL_VERIFY_RSS_EVENTS:-300000}"
+
+memory_gate() {
+  local workload="$1" budget_mb="$2" log="/tmp/verify_memory_${1}.log"
+  if (cd collector && \
+      MTL_BENCH_RSS_BUDGET_MB="$budget_mb" \
+      MTL_BENCH_EVENTS="$MEMORY_GATE_EVENTS" \
+      MTL_BENCH_WORKLOAD="$workload" \
+      MTL_BENCH_DEBOUNCE_MS=2000 \
+      MTL_BENCH_TRIGGER_EVERY=50 \
+      MTL_RUNTIME_CORRELATOR_BUFFER_MAX=512 \
+      cargo test --release --test responsibility_bench responsibility_m0_bench \
+        -- --nocapture > "$log" 2>&1); then
+    ok "${workload}-${MEMORY_GATE_EVENTS} peak RSS <= ${budget_mb}MB"
+  else
+    grep -E "exceeds the|panicked" "$log" | head -3
+    bad "${workload} peak RSS exceeded ${budget_mb}MB (see $log)"
+  fi
+}
+
+memory_gate mixed "${MTL_VERIFY_RSS_BUDGET_MB:-180}"
+
+# `request` is gated by a *differential*, not an absolute budget.
+#
+# Its absolute peak at 300k is noisy (11 runs: 121.9-151.9MB, 22% spread), so any
+# absolute budget loose enough to avoid false positives (~240MB) is also too loose
+# to notice the TLS-session leak returning (~12MB at this size). The leak is a
+# function of *distinct connections*, so comparing "many connections" against
+# "one connection" isolates it: measured 141-150MB vs 111-114MB, a 30-39MB
+# spread that would grow by ~12MB if the session table leaked again.
+#
+# The budget is on the difference, with 1.5x margin over the observed worst case.
+memory_peak_mb() {
+  local fixed_conn="$1" events="$2"
+  # Parse in a small Python helper file-free way: no nested quotes, so the
+  # single-quoted program stays valid shell.
+  (cd collector && \
+    MTL_BENCH_FIXED_CONN="$fixed_conn" MTL_BENCH_EVENTS="$events" \
+    MTL_BENCH_WORKLOAD=request MTL_BENCH_DEBOUNCE_MS=2000 \
+    MTL_BENCH_TRIGGER_EVERY=50 MTL_RUNTIME_CORRELATOR_BUFFER_MAX=512 \
+    cargo test --release --test responsibility_bench responsibility_m0_bench \
+      -- --nocapture 2>&1) | python3 -c '
+import json, sys
+marker = "BENCH_RESULT "
+for line in sys.stdin:
+    if marker in line:
+        row = json.loads(line.split(marker, 1)[1])
+        print("%.1f" % row["peak_rss_mb"])
+        break
+'
+}
+
+memory_diff_gate() {
+  local events="$1" budget_mb="$2"
+  local many fixed delta
+  many="$(memory_peak_mb 0 "$events")"
+  fixed="$(memory_peak_mb 1 "$events")"
+  if [ -z "$many" ] || [ -z "$fixed" ]; then
+    bad "request differential memory gate could not read both runs (many='$many' fixed='$fixed')"
+    return
+  fi
+  delta="$(python3 -c "print(f'{float('$many') - float('$fixed'):.1f}')")"
+  if python3 -c "import sys; sys.exit(0 if float('$delta') <= float('$budget_mb') else 1)"; then
+    ok "request-${events} per-connection cost ${delta}MB <= ${budget_mb}MB"
+  else
+    bad "request per-connection cost ${delta}MB exceeds ${budget_mb}MB — a per-session table is probably unbounded again"
+  fi
+}
+
+memory_diff_gate "$MEMORY_GATE_EVENTS" "${MTL_VERIFY_RSS_DIFF_BUDGET_MB:-60}"
+
+# CPU-work regression gate for the TLS bookkeeping.
+#
+# Throughput is not gateable here: five identical runs measured 178k-209k ev/s
+# (17% spread). `tls_bound_probes` counts the exact number of map entries the
+# bound check walks, so a regression to per-event rescans becomes a deterministic
+# failure instead of a flaky timing assertion. Before the fix this counter grew
+# with (events x live sessions) and cost ~50% of the mixed bench's CPU.
+note "CPU work: TLS bound check"
+if (cd collector && \
+    cargo test --release --lib enforce_tls_bound_does_not_walk \
+      -- --nocapture > /tmp/verify_tls_work.log 2>&1 && \
+    cargo test --release --lib observe_tls_does_not_rescan \
+      -- --nocapture >> /tmp/verify_tls_work.log 2>&1 && \
+    cargo test --release --lib evicting_the_oldest_session \
+      -- --nocapture >> /tmp/verify_tls_work.log 2>&1); then
+  ok "TLS bookkeeping does not walk the session map per event or per eviction"
+else
+  grep -E "walked|took|panicked" /tmp/verify_tls_work.log | head -3
+  bad "TLS bound check is rescanning live sessions per event (see /tmp/verify_tls_work.log)"
+fi
+
+# Database write rate.
+#
+# The database has no retention policy: 72.6MB per 1M events means a 24h run at
+# 21k ev/s writes ~132GB. Retention is a product decision that needs an ADR, but
+# the *rate* must be guarded, or a change that widens rows per event would go
+# unnoticed until production disks fill.
+#
+# Bytes-per-event is a much cleaner signal than peak RSS: measured 107.3-107.5
+# over 5 runs (0.2% spread) versus 1.6-22% for memory. A 130 B/event budget
+# (1.21x) therefore catches a +21% row-width regression without false positives.
+if (cd collector && \
+    MTL_BENCH_DB_BYTES_PER_EVENT="${MTL_VERIFY_DB_BYTES_PER_EVENT:-130}" \
+    MTL_BENCH_EVENTS="$MEMORY_GATE_EVENTS" \
+    MTL_BENCH_WORKLOAD=mixed \
+    MTL_BENCH_DEBOUNCE_MS=2000 \
+    MTL_BENCH_TRIGGER_EVERY=50 \
+    MTL_RUNTIME_CORRELATOR_BUFFER_MAX=512 \
+    cargo test --release --test responsibility_bench responsibility_m0_bench \
+      -- --nocapture > /tmp/verify_db_rate.log 2>&1); then
+  ok "mixed-${MEMORY_GATE_EVENTS} DB write rate <= ${MTL_VERIFY_DB_BYTES_PER_EVENT:-130} B/event"
+else
+  grep -E "B/event|panicked" /tmp/verify_db_rate.log | head -3
+  bad "DB write rate grew (see /tmp/verify_db_rate.log)"
+fi
+
 # ── Rust: tests ─────────────────────────────────────────────────────────────
 note "rust tests"
 # The shared runner builds once, runs every test binary concurrently and
@@ -233,6 +369,30 @@ elif [ "$AUDIT_RC" -eq 0 ] && [ "${AUDIT_RAN:-0}" -ge 24 ]; then
 else
   printf '%s\n' "$AUDIT_TESTS" | tail -20
   bad "audit gate contract tests failed or ran fewer than 24 (ran=${AUDIT_RAN:-0}, rc=$AUDIT_RC)"
+fi
+
+# ── Structural contracts (fast, no external deps) ───────────────────────────
+#
+# These guard properties that nothing else in this gate covers, and each is under
+# two seconds. They were previously opt-in research tests, so a broken docs link and
+# a corpus walker that counted `archive/` copies both survived a green gate (§144).
+note "structural contracts"
+STRUCTURAL_TESTS=(
+  compare/tests/test_docs_links.py
+  scripts/tests/test_corpus_walkers_respect_exclusions.py
+  scripts/tests/test_scenario_inventory.py
+  scripts/tests/test_g4_doc_numbers_consistent.py
+  scripts/tests/test_adr_0033_consistency.py
+  scripts/tests/test_adr_0034_consistency.py
+  scripts/tests/test_capabilities_runnability_gap.py
+  scripts/tests/test_evaluation_importability.py
+)
+if STRUCTURAL_OUT=$("$PYTHON" -m pytest -q "${STRUCTURAL_TESTS[@]}" 2>&1); then
+  STRUCTURAL_RAN=$(printf '%s\n' "$STRUCTURAL_OUT" | sed -n 's/^\([0-9]\+\) passed.*/\1/p' | tail -1)
+  ok "docs links resolve; corpus walkers skip retired copies; ADR facts pinned (${STRUCTURAL_RAN:-0} tests)"
+else
+  printf '%s\n' "$STRUCTURAL_OUT" | tail -30
+  bad "structural contract tests failed — see output above"
 fi
 
 note "verification boundary"

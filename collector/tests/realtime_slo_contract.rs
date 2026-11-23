@@ -43,7 +43,7 @@ fn slo_results_cover_required_cases_and_fields() {
                 "wall_ms",
                 "route_events_per_sec",
                 "peak_rss_mb",
-                "finalize_ms",
+                "finalize_us",
                 "triggers",
             ] {
                 assert!(

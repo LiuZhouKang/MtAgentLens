@@ -1263,4 +1263,70 @@ mod tests {
         ));
         assert_eq!(claims[0].claim_state, ResponsibilityClaimState::Unproven);
     }
+
+    /// An edge with no evidence can only produce an `Unproven` claim, and
+    /// `upsert_provisional_pbc` is the one builder path that mints such edges
+    /// (`evidence_refs: vec![]`).
+    ///
+    /// This matters beyond the unit test: capture runs of the same scenario
+    /// produced `Unproven` shares between 13% and 73%, and `evidence/retention.rs`
+    /// only persists evidence cited by a claim — so a high `Unproven` share drops
+    /// nearly all evidence and the captured database looks empty. The state is a
+    /// function of whether the graph had an evidence-backed edge, not of run luck.
+    #[test]
+    fn a_provisional_edge_without_evidence_yields_an_unproven_claim() {
+        let mut g = ResponsibilityGraph::default();
+        g.add_node(make_agent_node("agent1", "agent-a"));
+        g.add_node(make_boundary_node("boundary1"));
+
+        // Same shape as `upsert_provisional_pbc`: no evidence refs at all.
+        let mut edge = make_edge(
+            "edge_provisional",
+            ResponsibilityEdgeType::PolicyBoundaryCrossing,
+            "agent1",
+            "boundary1",
+            0.90,
+        );
+        edge.evidence_refs = vec![];
+        g.add_edge(edge);
+
+        let claims = ClaimBuilder::build_claims(&g, &HashSet::new());
+        assert_eq!(claims.len(), 1);
+        assert_eq!(
+            claims[0].claim_state,
+            ResponsibilityClaimState::Unproven,
+            "an evidence-free edge must not be promoted by its confidence; 0.90 would \
+             otherwise map to Confirmed"
+        );
+
+        // And the severity cap applies: an unproven claim may not carry Critical.
+        assert_ne!(claims[0].severity, AlertSeverity::Critical);
+    }
+
+    /// The mirror case: the same edge *with* evidence is graded by confidence.
+    /// Without this pair the test above would pass even if every claim were
+    /// unconditionally Unproven.
+    #[test]
+    fn the_same_edge_with_evidence_is_graded_by_confidence() {
+        let mut g = ResponsibilityGraph::default();
+        g.add_node(make_agent_node("agent1", "agent-a"));
+        g.add_node(make_boundary_node("boundary1"));
+        let mut edge = make_edge(
+            "edge_with_evidence",
+            ResponsibilityEdgeType::PolicyBoundaryCrossing,
+            "agent1",
+            "boundary1",
+            0.90,
+        );
+        edge.evidence_refs = vec![EvidenceId::from("ev-1")];
+        g.add_edge(edge);
+
+        let claims = ClaimBuilder::build_claims(&g, &HashSet::new());
+        assert_eq!(claims.len(), 1);
+        assert_ne!(
+            claims[0].claim_state,
+            ResponsibilityClaimState::Unproven,
+            "an evidence-backed edge at 0.90 must be graded by confidence, not forced Unproven"
+        );
+    }
 }

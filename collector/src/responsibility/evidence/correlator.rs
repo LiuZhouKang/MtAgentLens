@@ -248,6 +248,20 @@ pub struct EvidenceCorrelator {
     oracle_mode: bool,
 }
 
+/// Per-action candidate fan-out for batch correlation (ADR-0040).
+///
+/// `1` (default) keeps the historical one-to-one attribution. `2..=8` keeps the
+/// top-K eligible intents per action so CERS can see competing candidate origins
+/// for the same effect. Read once per batch call; an experiment switch, not a
+/// hot-path knob.
+fn correlation_candidates_per_action() -> usize {
+    std::env::var("MTL_CORRELATION_CANDIDATES_PER_ACTION")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(1)
+        .clamp(1, 8)
+}
+
 impl EvidenceCorrelator {
     /// Create a new, empty correlator with default buffer sizes and TTLs.
     pub fn new() -> Self {
@@ -566,6 +580,10 @@ impl EvidenceCorrelator {
             "schema": "mtagentlens.correlator-index/v1",
             "intent_buffer": self.intent_buffer.len(),
             "action_buffer": self.action_buffer.len(),
+            // Dedupe memory for "has this (intent, action) pair already produced
+            // evidence?". Entries are never removed, so this grows with distinct
+            // pairs for the whole run — report it instead of hiding it.
+            "linked_evidence": self.linked_evidence.len(),
             "intents": self.intent_index.diagnostics(),
             "actions": self.action_index.diagnostics(),
         })
@@ -701,6 +719,29 @@ impl EvidenceCorrelator {
         actions: &[Action],
         snapshot: &SignalSnapshot,
     ) -> CorrelationResult {
+        self.correlate_batch_with_limit(
+            intents,
+            actions,
+            snapshot,
+            correlation_candidates_per_action(),
+        )
+    }
+
+    /// Batch correlation with an explicit per-action candidate cap.
+    ///
+    /// `max_candidates_per_action = 1` is the historical one-to-one behaviour.
+    /// Values > 1 keep the top-K eligible intents per action (ranked by match
+    /// level / confidence / time distance) so CERS can see competing candidate
+    /// origins for the same effect (ADR-0040). Defaults to 1; opt in with
+    /// `MTL_CORRELATION_CANDIDATES_PER_ACTION`.
+    pub(crate) fn correlate_batch_with_limit(
+        &self,
+        intents: &[Intent],
+        actions: &[Action],
+        snapshot: &SignalSnapshot,
+        max_candidates_per_action: usize,
+    ) -> CorrelationResult {
+        let max_candidates_per_action = max_candidates_per_action.clamp(1, 8);
         let mut evidence_list: Vec<CorrelationEvidence> = Vec::new();
         let mut non_links: Vec<NonLinkDiagnostic> = Vec::new();
         let mut linked_intents: HashSet<String> = HashSet::new();
@@ -727,8 +768,8 @@ impl EvidenceCorrelator {
             sequence: u64,
         }
 
-        let mut best_per_action: Vec<Option<BestCandidate>> =
-            (0..actions.len()).map(|_| None).collect();
+        let mut best_per_action: Vec<Vec<BestCandidate>> =
+            (0..actions.len()).map(|_| Vec::new()).collect();
         let mut accepted = 0u64;
 
         // Group actions by owning process. Phase-2 correlation used to call
@@ -808,21 +849,19 @@ impl EvidenceCorrelator {
                     (confidence.clamp(0.0, 1.0) * 1_000_000.0) as i64,
                     u64::MAX - time_delta,
                 );
-                let better = match &best_per_action[a_idx] {
-                    Some(existing) => rank > existing.rank,
-                    None => true,
+                let candidate = BestCandidate {
+                    intent_index: i_idx,
+                    action_index: a_idx,
+                    level,
+                    confidence,
+                    matched_fields,
+                    rank,
+                    sequence: accepted,
                 };
-                if better {
-                    best_per_action[a_idx] = Some(BestCandidate {
-                        intent_index: i_idx,
-                        action_index: a_idx,
-                        level,
-                        confidence,
-                        matched_fields,
-                        rank,
-                        sequence: accepted,
-                    });
-                }
+                let bucket = &mut best_per_action[a_idx];
+                bucket.push(candidate);
+                bucket.sort_unstable_by(|left, right| right.rank.cmp(&left.rank));
+                bucket.truncate(max_candidates_per_action);
                 accepted += 1;
             }
         }
@@ -1727,6 +1766,50 @@ mod tests {
         }
     }
 
+    /// Round 148 reproduction: a MASleuth write_file intent carries a RELATIVE
+    /// path ("output-00.txt") while the FileOpen action carries the ABSOLUTE
+    /// path ("/home/lzk/.../workspace/output-00.txt"). L4 basename must link
+    /// them (same process, 1ms apart). This pins the correlator's behaviour on
+    /// the exact g3-rv3 capture shape.
+    #[test]
+    fn relative_intent_path_links_to_absolute_action_path() {
+        let p = pid(1510867, 1795151734551808528);
+        let mut snap_g = SignalGraph::new();
+        snap_g.observe_exec(
+            p,
+            pid(1, 0),
+            ProcessExecInfo {
+                comm: "python".into(),
+                ..Default::default()
+            },
+            None,
+            1,
+        );
+        let snap = snap_g.snapshot();
+
+        let corr = EvidenceCorrelator::new();
+        let intents = vec![make_intent(
+            p,
+            "Write",
+            vec![NormalizedArg::Path("output-00.txt".into())],
+            1795151743325667967,
+        )];
+        let actions = vec![make_action(
+            p,
+            ActionCandidateType::FileWrite,
+            vec![NormalizedArg::Path(
+                "/home/lzk/MASleuth/runs/x/workspace/output-00.txt".into(),
+            )],
+            1795151743326965876,
+        )];
+
+        let result = corr.correlate_batch(&intents, &actions, &snap);
+        assert!(
+            !result.evidence.is_empty(),
+            "relative intent path must link to absolute action path via basename"
+        );
+    }
+
     #[test]
     fn test_correlate_batch_produces_refinements() {
         let p = pid(100, 1);
@@ -2514,6 +2597,59 @@ mod tests {
                 "before_scan": before,
                 "after_index": after,
             })
+        );
+    }
+
+    /// ADR-0040: with the fan-out switch on, one action keeps the top-K
+    /// candidate intents instead of only the best one. Default stays 1 so every
+    /// existing one-to-one expectation is unchanged.
+    #[test]
+    fn candidate_fan_out_keeps_top_k_intents_for_one_action() {
+        let agent = pid(700, 1);
+        let child = pid(701, 2);
+        let (_, snap) = build_snapshot(&[(child, agent)]);
+        let corr = EvidenceCorrelator::new();
+        let intents = vec![
+            make_intent(
+                agent,
+                "Write",
+                vec![NormalizedArg::Path("/data/shared.txt".into())],
+                1_000,
+            ),
+            make_intent(
+                agent,
+                "Write",
+                vec![NormalizedArg::Path("/data/shared.txt".into())],
+                2_000,
+            ),
+        ];
+        let actions = vec![make_action(
+            child,
+            ActionCandidateType::FileOpen,
+            vec![NormalizedArg::Path("/data/shared.txt".into())],
+            3_000,
+        )];
+
+        let one = corr.correlate_batch_with_limit(&intents, &actions, &snap, 1);
+        assert_eq!(
+            one.evidence.len(),
+            1,
+            "default keeps one candidate per action"
+        );
+
+        let two = corr.correlate_batch_with_limit(&intents, &actions, &snap, 2);
+        assert_eq!(
+            two.evidence.len(),
+            2,
+            "top-2 must keep both candidate intents"
+        );
+        let ids: std::collections::HashSet<&str> =
+            two.evidence.iter().map(|e| e.intent_id.as_str()).collect();
+        assert_eq!(ids.len(), 2);
+        assert!(
+            two.evidence
+                .iter()
+                .all(|e| e.action_id == actions[0].action_id)
         );
     }
 }

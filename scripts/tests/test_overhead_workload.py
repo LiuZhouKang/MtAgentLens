@@ -44,13 +44,13 @@ def test_agent_command_is_isolated_and_does_not_inherit_project_settings(tmp_pat
     assert "--no-session-persistence" in command
     assert command[command.index("--tools")+1] == "Bash"
     assert command[command.index("--output-format")+1] == "json"
-    assert command[command.index("--model")+1] == "deepseek-flash"
+    assert command[command.index("--model")+1] == workload.MODEL
     assert command[command.index("--max-budget-usd")+1] == "0.10"
 
 
 def test_native_model_usage_is_cumulative_and_failed_requests_keep_cost():
     payload={'type':'result','is_error':True,'usage':{'input_tokens':1},
-        'modelUsage':{'deepseek-flash':{'inputTokens':900,'outputTokens':700,
+        'modelUsage':{workload.MODEL:{'inputTokens':900,'outputTokens':700,
                 'cacheReadInputTokens':1000,'cacheCreationInputTokens':0}}}
     with pytest.raises(ValueError,match='failed'):
         workload.agent_usage(payload)

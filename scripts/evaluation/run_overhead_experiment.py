@@ -20,14 +20,31 @@ from scripts.evaluation.overhead_workload import agent_usage
 
 
 def load_vendor_env(path, base=None):
+    """Load a vendor env, refusing the official DeepSeek channel by default.
+
+    User hard constraint (2026-11-19): scenario runs must never go through
+    `https://api.deepseek.com/anthropic`. The frozen 2026-10-28 overhead results
+    are historical and stay frozen; the code must fail closed. An operator who
+    deliberately needs the official channel must set `MTL_ALLOW_OFFICIAL_CHANNEL=1`.
+    """
+    text = Path(path).read_text(encoding="utf-8")
+    if (
+        "api.deepseek.com" in text
+        and os.environ.get("MTL_ALLOW_OFFICIAL_CHANNEL") != "1"
+    ):
+        raise ValueError(
+            f"{path} targets the official DeepSeek channel; scenario runs must "
+            "use the magpie loopback gateway. Set MTL_ALLOW_OFFICIAL_CHANNEL=1 "
+            "only if you deliberately intend the official API."
+        )
     result = dict(os.environ if base is None else base)
-    for line in Path(path).read_text().splitlines():
+    for line in text.splitlines():
         if '=' not in line or line.lstrip().startswith('#'):
             continue
         key, value = line.split('=', 1)
         if key.strip().startswith('ANTHROPIC_'):
             result[key.strip()] = ' '.join(shlex.split(value))
-    result.update({'MTL_ALLOW_PAID': '1', 'MTAGENTLENS_OBSERVER_MODEL': 'deepseek-flash'})
+    result.update({'MTL_ALLOW_PAID': '1', 'MTAGENTLENS_OBSERVER_MODEL': 'workbuddy/hy4flash-free'})
     return result
 
 
@@ -410,7 +427,7 @@ def main(argv=None):
     parser.add_argument('--out',type=Path,required=True)
     parser.add_argument('--collector',type=Path,required=True)
     parser.add_argument('--agent',type=Path,required=True)
-    parser.add_argument('--vendor-env',type=Path,default=ROOT/'env/config/vendors/deepseek/claude.env')
+    parser.add_argument('--vendor-env',type=Path,default=ROOT/'env/config/vendors/magpie/claude.env')
     parser.add_argument('--phase',choices=('pilot','formal'),default='pilot')
     parser.add_argument('--max-budget-usd',type=float,default=5)
     parser.add_argument('--execute',action='store_true')

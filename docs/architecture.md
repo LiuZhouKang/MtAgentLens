@@ -10,7 +10,7 @@ MtAgentLens 从 Linux 进程、TLS 与 stdio 采集事实，在 Rust Collector �
 | Runner | 启动采集子进程，将行式 JSON 转为事件流；SystemRunner 从 `/proc` 采样 | [runners](../collector/src/framework/runners/mod.rs) |
 | Analyzer | 重组、解码、HTTP/SSE 解析、时间归一化、脱敏与日志输出；各来源的链由 CLI 组装 | [main.rs](../collector/src/main.rs)、[analyzers](../collector/src/framework/analyzers/mod.rs) |
 | 责任分析 | 摄入事实，维护信号、身份、责任图、证据和候选；必要时请求 Observer | [runtime.rs](../collector/src/responsibility/runtime/runtime.rs) |
-| 持久化 | 单写入通路保存运行、图、证据、裁决与回放 checkpoint | [writer.rs](../collector/src/responsibility/persistence/writer.rs) |
+| 持久化 | 单写入通路保存运行、图、证据、裁决与回放 checkpoint；通道默认 32768，`m0_metrics.persistence` 给出 `dropped_before_writer` / `dropped_actions_before_writer` / `write_failures` / `storage_exhausted`；存储失效后 `flush()` 返回 `Err` 而非伪成功（ADR-0030/0031，真实满盘复现见 SLO §33） | [writer.rs](../collector/src/responsibility/persistence/writer.rs) |
 | 服务与界面 | REST 查询、实时 SSE、内嵌静态页面 | [server](../collector/src/server/web.rs)、[frontend](../frontend/README.md) |
 
 采集程序源码分别为 `bpftools/tls_capture/tls_capture.bpf.c`、

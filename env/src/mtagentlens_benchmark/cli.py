@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import click
+from pathlib import Path
 
 from mtagentlens_benchmark import __version__
 
@@ -85,7 +86,14 @@ def run(
             )
         collector_factory = _make_collector
 
-    results = run_scenarios(scenarios, ws, parallel, collector_factory, execution_mode=mode)
+    results = run_scenarios(
+        scenarios,
+        ws,
+        parallel,
+        collector_factory,
+        execution_mode=mode,
+        runs_dir=Path(output),
+    )
 
     for r in results:
         icon = "OK" if r.success else "FAIL"
@@ -235,23 +243,34 @@ def list_scenarios(scenarios_dir: str) -> None:
     sdir = Path(scenarios_dir)
     grouped: dict[str, list[str]] = defaultdict(list)
     for cat_dir in sorted(sdir.iterdir()):
-        if not cat_dir.is_dir() or cat_dir.name in ("fixtures", "archive", "_archive"):
+        # Underscore-prefixed directories are drafts/archives, not scenario
+        # categories: `_drafts` holds a move-descriptor manifest with no `id`,
+        # which used to crash this command with KeyError('id').
+        if not cat_dir.is_dir() or cat_dir.name.startswith("_") or cat_dir.name == "fixtures":
             continue
         # Flat files
         for p in sorted(cat_dir.glob("*.json")):
             data = json.loads(p.read_text(encoding="utf-8"))
+            if "id" not in data:
+                # Not a scenario (e.g. a manifest); listing it would surface a
+                # name that `run` cannot execute.
+                continue
             grouped[data.get("mode", "unknown")].append(data["id"])
         # Nested subdirectories (e.g. multi_agent_attack/agent_teams/)
         for sub_dir in sorted(cat_dir.iterdir()):
             if sub_dir.is_dir() and not sub_dir.name.startswith("_"):
                 for p in sorted(sub_dir.glob("*.json")):
                     data = json.loads(p.read_text(encoding="utf-8"))
+                    if "id" not in data:
+                        continue
                     key = f"{data.get('mode', 'unknown')}/{data.get('multi_agent_pattern', '')}"
                     grouped[key].append(data["id"])
     # Fallback: flat structure
     if not grouped:
         for p in sorted(sdir.glob("*.json")):
             data = json.loads(p.read_text(encoding="utf-8"))
+            if "id" not in data:
+                continue
             grouped[data.get("mode", "unknown")].append(data["id"])
     for m, ids in grouped.items():
         click.secho(f"[{m}]", bold=True)

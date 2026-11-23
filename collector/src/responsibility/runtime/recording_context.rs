@@ -66,6 +66,14 @@ fn capture_from(root: &Path, pid: u32) -> Value {
             "boottime": boottime,
         },
         "pid_space_status": pid_space_status,
+        // The boot instant on the epoch clock. Kernel `start_time` and
+        // `bpf_ktime_get_ns()` are CLOCK_MONOTONIC (nanoseconds since boot),
+        // while every artifact timestamp is epoch ns. Without this value a
+        // reader cannot bridge the two clocks: `timens_offsets` is a *time
+        // namespace* offset and is 0/0 on a normal host, so subtracting it
+        // leaves a monotonic value (~1e14) compared against epoch (~1e18) and
+        // the join silently never matches.
+        "boot_time_ns": crate::framework::core::timestamp::get_boot_time_ns(),
     })
 }
 

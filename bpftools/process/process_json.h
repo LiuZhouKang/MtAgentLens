@@ -14,6 +14,7 @@
 #include <string.h>
 
 #include "json_escape.h"
+#include "payload_json.h"
 #include "process.h"
 
 static inline const char *file_op_event_name(int op)
@@ -253,6 +254,42 @@ static inline void print_network_event(const struct event *e, uint64_t timestamp
 	}
 	printf("}}");
 	printf("\n");
+	fflush(stdout);
+}
+
+/* NETWORK_PAYLOAD event (ADR-0035): loopback plaintext HTTP. The consumer
+ * routes it to intent extraction; `data`/`data_b64` carry the captured bytes
+ * exactly (RFC 4648, like the TLS payload path). The peer fields let the
+ * consumer anchor the payload to the send action. */
+static inline void print_payload_event(const struct payload_event *pe,
+				       uint64_t timestamp_ns)
+{
+	char host[INET6_ADDRSTRLEN];
+
+	printf("{\"timestamp\":%llu,", (unsigned long long)timestamp_ns);
+	printf("\"event\":\"NETWORK_PAYLOAD\",");
+	printf("\"comm\":");
+	json_print_str(pe->comm);
+	printf(",");
+	printf("\"pid\":%d,", pe->pid);
+	printf("\"start_time_ns\":%llu",
+	       (unsigned long long)pe->start_time_ns);
+	printf(",\"parent_start_time_ns\":%llu",
+	       (unsigned long long)pe->parent_start_time_ns);
+	printf(",\"net_op\":{\"family\":\"%s\"",
+	       net_family_name(pe->family));
+	if (pe->family == MTL_AF_INET) {
+		net_format_ipv4(pe->addr, host, sizeof(host));
+		printf(",\"host\":\"%s\",\"port\":%u", host,
+		       (unsigned)pe->port);
+	} else {
+		printf(",\"unsupported_family\":true");
+	}
+	printf(",\"bytes\":%u", pe->len);
+	printf(",\"recv_dir\":%s", pe->recv_dir ? "true" : "false");
+	printf("},");
+	json_print_payload_fields(stdout, pe->buf, pe->buf_size, pe->len);
+	printf("}\n");
 	fflush(stdout);
 }
 

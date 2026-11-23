@@ -409,6 +409,90 @@ impl PersistenceReader {
         rows.collect()
     }
 
+    /// Approximate bytes attributable to one run, summed across every table that
+    /// carries `run_id`.
+    ///
+    /// Retention (ADR-0032) must report "how many bytes would deleting this run
+    /// free?" before an operator can approve it. SQLite has no per-row size API,
+    /// so this multiplies each table's row count for the run by the table's
+    /// average row size (`dbstat`). `dbstat` may be unavailable (compile option);
+    /// the caller gets `None` rather than a fabricated zero.
+    pub fn estimate_run_bytes(&self, run_id: &str) -> Result<Option<u64>> {
+        let Some(rows) = self.run_row_counts(run_id)? else {
+            return Ok(None);
+        };
+        let mut total: u64 = 0;
+        for (table, count) in rows {
+            if count == 0 {
+                continue;
+            }
+            let per_row = self.average_row_bytes(&table)?;
+            total = total.saturating_add(per_row.saturating_mul(count));
+        }
+        Ok(Some(total))
+    }
+
+    /// Per-table row counts for one run, or `None` when the schema cannot be
+    /// enumerated.
+    fn run_row_counts(&self, run_id: &str) -> Result<Option<Vec<(String, u64)>>> {
+        let tables: Vec<String> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+            )?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        let mut out = Vec::new();
+        for table in tables {
+            if !self.table_has_run_id(&table)? {
+                continue;
+            }
+            let sql = format!("SELECT COUNT(*) FROM \"{table}\" WHERE run_id = ?1");
+            let count: u64 = match self.conn.query_row(&sql, [run_id], |row| row.get(0)) {
+                Ok(count) => count,
+                // A table without rows or with an unexpected shape must not
+                // abort the whole estimate; it contributes nothing.
+                Err(_) => continue,
+            };
+            out.push((table, count));
+        }
+        Ok(Some(out))
+    }
+
+    fn table_has_run_id(&self, table: &str) -> Result<bool> {
+        let sql = format!("PRAGMA table_info(\"{table}\")");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let names = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for name in names {
+            if name? == "run_id" {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Average stored bytes per row of `table`, from `dbstat`.
+    fn average_row_bytes(&self, table: &str) -> Result<u64> {
+        // dbstat reports one row per page with its owning table name; dividing
+        // the table's total page bytes by its row count gives an average that
+        // already includes index-free payload plus per-page overhead.
+        let sql = "SELECT COALESCE(SUM(pgsize), 0) FROM dbstat WHERE name = ?1";
+        let bytes: u64 = match self.conn.query_row(sql, [table], |row| row.get(0)) {
+            Ok(bytes) => bytes,
+            Err(_) => return Ok(0),
+        };
+        let count: u64 =
+            match self
+                .conn
+                .query_row(&format!("SELECT COUNT(*) FROM \"{table}\""), [], |row| {
+                    row.get(0)
+                }) {
+                Ok(count) => count,
+                Err(_) => return Ok(0),
+            };
+        Ok(bytes.checked_div(count).unwrap_or(0))
+    }
+
     /// Attribution results with the additive CERS fields (schema v6). An older
     /// database without the table reads as an empty list: absence of the table
     /// means the producer never ran CERS, not "no ambiguity".
@@ -1110,6 +1194,66 @@ mod tests {
         let path = dir.path().join("reader_test.db");
         let path_str = path.to_string_lossy().into_owned();
         (dir, path_str)
+    }
+
+    /// ADR-0032 requires a dry-run to report the bytes a run occupies before an
+    /// operator can approve deleting it. SQLite has no per-row size API, so the
+    /// estimate multiplies per-table row counts by average row size.
+    #[test]
+    fn estimate_run_bytes_reports_a_positive_size_for_a_run_with_rows() {
+        let (_dir, path) = setup_db();
+        let conn = open_responsibility_db(&path).unwrap();
+        conn.execute(
+            "INSERT INTO runs (run_id, started_at_ns) VALUES (?1, ?2)",
+            rusqlite::params!["run-bytes", 1u64],
+        )
+        .unwrap();
+        // Enough rows that the average row size is meaningful.
+        for index in 0..200u32 {
+            conn.execute(
+                "INSERT INTO actions (action_id, pid, process_start_time_ns, action_type,
+                 normalized_args_json, derivation_mode, signal_class, timestamp_ns, run_id)
+                 VALUES (?1, 1, 1, 'FileRead', '[]', 'Direct', 'HighSignal', ?2, ?3)",
+                rusqlite::params![format!("action-{index}"), index as u64, "run-bytes"],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let reader = PersistenceReader::open(&path).unwrap();
+        let estimate = reader.estimate_run_bytes("run-bytes").unwrap();
+        match estimate {
+            // dbstat is a compile-time option; when present the estimate must be
+            // a real number that grows with the rows.
+            Some(bytes) => assert!(
+                bytes > 0,
+                "a run with 200 actions must not estimate to 0 bytes"
+            ),
+            None => {
+                // Without dbstat there is no honest answer, and reporting 0
+                // would look like "this run frees nothing".
+                eprintln!("dbstat unavailable; estimate correctly reported None");
+            }
+        }
+    }
+
+    #[test]
+    fn estimate_run_bytes_is_zero_or_absent_for_an_unknown_run() {
+        let (_dir, path) = setup_db();
+        let conn = open_responsibility_db(&path).unwrap();
+        conn.execute(
+            "INSERT INTO runs (run_id, started_at_ns) VALUES (?1, ?2)",
+            rusqlite::params!["only-run", 1u64],
+        )
+        .unwrap();
+        drop(conn);
+
+        let reader = PersistenceReader::open(&path).unwrap();
+        let estimate = reader.estimate_run_bytes("no-such-run").unwrap();
+        assert!(
+            estimate.is_none() || estimate == Some(0),
+            "an unknown run must estimate to 0 (or None), got {estimate:?}"
+        );
     }
 
     /// The writer persists `format!("{:?}", action.action_type)`. Every

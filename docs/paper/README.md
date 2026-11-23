@@ -1,5 +1,19 @@
 # 论文工作区
 
+## v2 系统论文（当前，基于真实实证）
+
+- **[系统论文主稿 v2](v2/system-paper-v2.md)**：eBPF-grounded attack detection
+  and evidence-constrained RCA；300 条 calibration（FPR 0.994%）+ 双 Agent 竞争
+  候选实验（18/18 ABSTAIN_AMBIGUOUS）+ 否定性结论。**Status line 诚实声明**：
+  WAM-vs-baseline 与 CERS-vs-shortest-path（协议 §7.2）NOT_RUN，不宣称超越外部
+  基线。
+- **[复现附录 v2](v2/reproduction-appendix.md)**：每个数字的命令、来源报告与
+  数据完整性边界（DB gitignored，跨机需重采）。
+- **[Related Work 深度对照](v2/related-work-analysis.md)**：六个先驱 + 历史
+  ADR-0015 的逐项对照（C1–C3 轴、16 处 NOT_RUN 诚实标注）。
+
+## 历史投稿工作区（2026-10，保留原始语境）
+
 本目录保留论文原件、修订工作稿和主张依据。当前实验状态见[实验入口](../evaluation/CURRENT-EVIDENCE.md)；论文中的每个主张先对照[主张矩阵](claim-evidence-matrix.md)，逐条审稿依据见[回复证据](REVIEW-RESPONSE-EVIDENCE-2026-10-26.md)。
 
 ## 原件与工作稿

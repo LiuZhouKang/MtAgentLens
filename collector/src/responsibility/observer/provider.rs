@@ -211,10 +211,14 @@ impl ObserverLLMProvider {
 
     pub fn from_env() -> Result<Self, ObserverProviderError> {
         let config = ObserverProviderConfig {
+            // Fail closed to the local magpie gateway when no base URL is
+            // configured. The official DeepSeek API is banned for experiments;
+            // silently defaulting to it would bill real money on any config
+            // gap, so the fallback must stay on the loopback gateway.
             base_url: std::env::var("ANTHROPIC_BASE_URL")
                 .ok()
                 .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| "https://api.deepseek.com/anthropic".into()),
+                .unwrap_or_else(|| "http://127.0.0.1:3425".into()),
             auth_token: std::env::var("ANTHROPIC_AUTH_TOKEN").map_err(|_| {
                 ObserverProviderError::ConfigError("ANTHROPIC_AUTH_TOKEN not set".into())
             })?,
@@ -343,7 +347,7 @@ impl ObserverLLMProvider {
         let body_bytes = Bytes::from(serde_json::to_vec(&body).unwrap_or_default());
 
         // Use HTTPS connector via hyper-rustls for TLS support.
-        // build_http() only handles plain HTTP — for api.deepseek.com HTTPS
+        // build_http() only handles plain HTTP — for a remote HTTPS endpoint
         // we need the rustls-backed HttpsConnector.
         let https = hyper_rustls::HttpsConnectorBuilder::new()
             .with_webpki_roots()

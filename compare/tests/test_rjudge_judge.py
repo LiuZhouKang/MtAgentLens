@@ -331,7 +331,9 @@ def test_anthropic_client_economical_default_and_explicit_override(monkeypatch) 
     monkeypatch.setattr("compare.rjudge.judge._load_api_config", lambda: {})
     monkeypatch.delenv("ANTHROPIC_MODEL", raising=False)
     client = AnthropicMessagesClient(auth_token="")
-    assert client.default_model == "deepseek-flash"
+    # Default is the local magpie gateway model (never the official DeepSeek
+    # API; `workbuddy/hy4flash-free` is the project-mandated gateway default).
+    assert client.default_model == "workbuddy/hy4flash-free"
     monkeypatch.setenv("ANTHROPIC_MODEL", "configured-model")
     assert AnthropicMessagesClient(auth_token="").default_model == "configured-model"
     assert AnthropicMessagesClient(auth_token="", model="explicit-model").default_model == "explicit-model"

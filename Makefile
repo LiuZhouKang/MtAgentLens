@@ -109,6 +109,24 @@ dev-frontend: ## 启动前端开发服务器 (:7395)
 	@cd $(FRONTEND_DIR) && npm run dev
 
 # ═══════════════════════════════════════════════════════════════════════════
+# 终端仪表盘（TUI）
+# ───────────────────────────────────────────────────────────────────────────
+# `mtagentlens top`：纯只读终端仪表盘（Sessions / Trajectory / Stats 三视图），
+# 走 collector 的 loopback 遥测 API（:7395）。按 Ctrl-C 退出。
+# ───────────────────────────────────────────────────────────────────────────
+
+.PHONY: top
+top: build-rust ## 一键 TUI：先起只读 serve（读 CWD/env/runs + 最近 log），再进 mtagentlens top
+	@if ss -tln | grep -q ':7395'; then echo "!! :7395 in use; entering TUI against the running server"; else \
+		echo "starting read-only serve :7395 (existing captures, no sudo)..."; \
+		$(COLLECTOR_DIR)/build/release/mtagentlens serve --port 7395 >/tmp/mtl-serve.log 2>&1 & \
+		echo $$! > /tmp/mtl-top-serve.pid; \
+		sleep 1; \
+	fi
+	@trap 'test -f /tmp/mtl-top-serve.pid && kill $$(cat /tmp/mtl-top-serve.pid) 2>/dev/null || true; rm -f /tmp/mtl-top-serve.pid' EXIT INT TERM; \
+	$(COLLECTOR_DIR)/build/release/mtagentlens top
+
+# ═══════════════════════════════════════════════════════════════════════════
 # 门禁
 # ═══════════════════════════════════════════════════════════════════════════
 
@@ -147,6 +165,10 @@ test-rust: ## 运行 Rust 单元/集成测试
 .PHONY: test-rust-all
 test-rust-all: ## 运行 Rust 仅 ignored 测试（需运行环境）
 	@cd $(COLLECTOR_DIR) && cargo test -- --ignored
+
+.PHONY: research-audit
+research-audit: ## 一键复现 §18 冻结语料测量（免 root/模型；输出 /tmp/research-audit/）
+	@bash scripts/research-audit.sh
 
 .PHONY: test-frontend
 test-frontend: ## 运行前端 vitest 测试

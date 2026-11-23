@@ -416,7 +416,21 @@ mod tests {
     use std::path::{Path, PathBuf};
     use tempfile::TempDir;
 
-    const TS: u64 = 1_700_000_000_000_000_000;
+    /// Observation clock (epoch ns), anchored above the machine's boot time.
+    /// The producer reports `timestamp_ns` as epoch ns but `start_time_ns` as
+    /// nanoseconds since boot, so fixtures must not conflate the two clocks.
+    fn ts() -> u64 {
+        boot_ns() + 100_000_000_000
+    }
+
+    fn boot_ns() -> u64 {
+        crate::framework::core::timestamp::get_boot_time_ns()
+    }
+
+    /// Convert an epoch-ns intent into the boot-clock value the producer emits.
+    fn as_boot_ns(epoch_ns: u64) -> u64 {
+        epoch_ns.saturating_sub(boot_ns())
+    }
 
     fn temp_file(name: &str, content: &[u8]) -> (TempDir, PathBuf) {
         let dir = TempDir::new().unwrap();
@@ -447,9 +461,15 @@ mod tests {
         })
     }
 
+    /// Fixed epoch-ns value pinned by the cross-language golden fixture
+    /// (`tests/fixtures/call_observation_v1.json`). Observation-only events do
+    /// not carry a kernel boot timestamp, so they must stay independent of the
+    /// machine's boot time.
+    const GOLDEN_TS: u64 = 1_700_000_000_000_000_000;
+
     fn event(observations: &[Value]) -> Value {
         json!({
-            "timestamp_ns": TS,
+            "timestamp_ns": GOLDEN_TS,
             "pid": 42,
             "comm": "synthetic-agent",
             "source": "http_parser",
@@ -496,7 +516,7 @@ mod tests {
         assert!(!snapshot.rotated_logs_included);
 
         let legacy = json!({
-            "timestamp_ns": TS,
+            "timestamp_ns": ts(),
             "pid": 42,
             "comm": "synthetic-agent",
             "source": "process",
@@ -516,14 +536,14 @@ mod tests {
         );
         let snapshot = read(&path, false).unwrap();
         assert_eq!(snapshot.observations.len(), 1);
-        assert_eq!(snapshot.observations[0].timestamp_ns, TS.to_string());
+        assert_eq!(snapshot.observations[0].timestamp_ns, GOLDEN_TS.to_string());
         assert_eq!(snapshot.observations[0].pid, 42);
         assert_eq!(snapshot.observations[0].id, "run:1:0");
 
         let serialized = serde_json::to_value(&snapshot).unwrap();
         assert_eq!(
             serialized["observations"][0]["timestamp_ns"],
-            json!(TS.to_string())
+            json!(GOLDEN_TS.to_string())
         );
     }
 
@@ -550,7 +570,7 @@ mod tests {
     #[test]
     fn live_incomplete_tail_is_marked_and_archive_rejects_it() {
         let good = line(&event(&[observation()]));
-        let raw = format!("{good}\n{{\"timestamp_ns\":{TS},\"pid\":42");
+        let raw = format!("{good}\n{{\"timestamp_ns\":{},\"pid\":42", ts());
         let (_dir, path) = temp_file("growing.log", raw.as_bytes());
 
         let live = read(&path, true).unwrap();
@@ -736,7 +756,7 @@ mod tests {
 
     fn event_for(pid: u32, comm: &str, observations: &[Value]) -> Value {
         json!({
-            "timestamp_ns": TS,
+            "timestamp_ns": ts(),
             "pid": pid,
             "comm": comm,
             "source": "http_parser",
@@ -745,6 +765,8 @@ mod tests {
     }
 
     fn exec_event(pid: u32, ppid: u32, comm: &str, filename: &str, start_ns: u64) -> Value {
+        // `start_ns` is an epoch-ns intent; the producer emits the kernel boot
+        // clock for `start_time_ns`, so convert it here.
         json!({
             "timestamp_ns": start_ns,
             "pid": pid,
@@ -757,7 +779,7 @@ mod tests {
                 "comm": comm,
                 "filename": filename,
                 "full_command": format!("{filename} run"),
-                "start_time_ns": start_ns
+                "start_time_ns": as_boot_ns(start_ns)
             }
         })
     }
@@ -773,9 +795,9 @@ mod tests {
                     1,
                     "claude",
                     "/usr/local/bin/claude",
-                    TS - 10_000
+                    ts() - 10_000
                 )),
-                line(&exec_event(200, 100, "node", "/usr/bin/node", TS - 9_000)),
+                line(&exec_event(200, 100, "node", "/usr/bin/node", ts() - 9_000)),
                 line(&event_for(200, "node", &[observation()]))
             )
             .as_bytes(),
@@ -802,7 +824,7 @@ mod tests {
                     1,
                     "claude",
                     "/usr/local/bin/claude",
-                    TS - 10_000
+                    ts() - 10_000
                 )),
                 line(&event_for(42, "node", &[observation()]))
             )
@@ -842,7 +864,7 @@ mod tests {
                     1,
                     "claude",
                     "/usr/local/bin/claude",
-                    TS + 10_000
+                    ts() + 10_000
                 ))
             )
             .as_bytes(),
@@ -860,7 +882,7 @@ mod tests {
                 1,
                 "node",
                 "/usr/bin/node",
-                TS - 20_000 + generation * 100,
+                ts() - 20_000 + generation * 100,
             )));
             lines.push('\n');
         }

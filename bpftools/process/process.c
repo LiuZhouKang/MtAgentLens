@@ -624,6 +624,53 @@ static void attach_send_meta(struct process_bpf *skel)
 		"\"effect\":\"send/sendmsg/connected-sendto egress not captured\"}\n");
 }
 
+/* recv-family socket metadata (ADR-0039). The recv buffer is staged at
+ * sys_enter and emitted at sys_exit when the peer is loopback; the kprobe
+ * supplies the peer. Best-effort attach like send_meta, mirroring its
+ * coverage diagnostics.
+ */
+static struct bpf_link *recv_meta_links[2];
+static size_t recv_meta_link_count;
+
+static void attach_recv_meta(struct process_bpf *skel)
+{
+	static const char *const symbols[] = {
+		"sock_recvmsg",
+		"security_socket_recvmsg",
+	};
+	bool attached = false;
+
+	for (size_t i = 0; i < sizeof(symbols) / sizeof(symbols[0]); i++) {
+		struct bpf_link *link;
+
+		if (recv_meta_link_count >=
+		    sizeof(recv_meta_links) / sizeof(recv_meta_links[0]))
+			break;
+		link = bpf_program__attach_kprobe(
+			skel->progs.probe_sock_recvmsg, false, symbols[i]);
+		if (libbpf_get_error(link)) {
+			if (env.verbose)
+				fprintf(stderr,
+					"recv_meta: kprobe %s not attached\n",
+					symbols[i]);
+			continue;
+		}
+		recv_meta_links[recv_meta_link_count++] = link;
+		attached = true;
+	}
+	if (attached) {
+		skel->bss->recv_meta_ready = true;
+		fprintf(stderr,
+			"{\"event\":\"PROCESS_RECV_COVERAGE\",\"recv_meta_attached\":true,"
+			"\"hooks\":%zu,\"covers\":[\"recv\",\"recvfrom\",\"recvmsg\"]}\n",
+			recv_meta_link_count);
+		return;
+	}
+	fprintf(stderr,
+		"{\"event\":\"PROCESS_RECV_COVERAGE\",\"recv_meta_attached\":false,"
+		"\"effect\":\"loopback recv payload (response) not captured\"}\n");
+}
+
 /* write(2)/writev(2) on connected sockets (libuv/Node, OpenSSL BIO). */
 static struct bpf_link *socket_write_link;
 
@@ -941,6 +988,17 @@ static int handle_event(void *ctx, void *data, size_t data_sz)
 			print_network_event(e, timestamp_ns);
 			break;
 
+		case EVENT_TYPE_NETWORK_PAYLOAD:
+			/* Loopback plaintext HTTP payload (ADR-0035). Route through
+			 * the same network reporting gate so payload events follow
+			 * the exact tracking rules as the send they accompany. */
+			if (!should_report_network(tracker, e->pid)) {
+				break;
+			}
+			print_payload_event((const struct payload_event *)e,
+					    timestamp_ns);
+			break;
+
 		case EVENT_TYPE_FILE_OPERATION:
 			// Only handle FILE_OPEN events, skip FILE_CLOSE
 			if (!e->file_op.is_open) {
@@ -1124,6 +1182,7 @@ int main(int argc, char **argv)
 	attach_bash_readline(skel);
 	/* Best-effort: send/sendmsg coverage needs kernel send metadata. */
 	attach_send_meta(skel);
+	attach_recv_meta(skel);
 	/* Best-effort: write/writev-on-socket egress (Node/libuv, OpenSSL BIO). */
 	attach_socket_write(skel);
 

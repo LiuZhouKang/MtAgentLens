@@ -696,10 +696,18 @@ pub(crate) fn project_records(
             .get("ppid")
             .and_then(Value::as_u64)
             .and_then(|ppid| u32::try_from(ppid).ok());
-        let start_ns = data
-            .get("start_time_ns")
-            .and_then(Value::as_u64)
-            .unwrap_or(event.timestamp_ns);
+        // `start_time_ns` comes from `task_struct.start_time` (nanoseconds since
+        // boot) while every other timestamp in the artifact is epoch ns. Put it
+        // on the observation clock so the start guard, span ordering, span
+        // output and duration all agree. The helper converts only when the two
+        // clocks are identifiable; a missing value already is epoch.
+        let start_ns = match data.get("start_time_ns").and_then(Value::as_u64) {
+            Some(start) => crate::framework::core::timestamp::start_ns_on_observation_clock(
+                start,
+                event.timestamp_ns,
+            ),
+            None => event.timestamp_ns,
+        };
         let comm = data
             .get("comm")
             .and_then(Value::as_str)
@@ -2789,11 +2797,23 @@ mod tests {
         })
     }
 
+    /// Kernel boot clock, as the producer reports `start_time_ns`.
+    fn boot_ns() -> u64 {
+        crate::framework::core::timestamp::get_boot_time_ns()
+    }
+
+    /// Convert an epoch-ns value into the boot-clock value the producer emits.
+    fn as_boot_ns(epoch_ns: u64) -> u64 {
+        epoch_ns.saturating_sub(boot_ns())
+    }
+
     fn process_exec(ts: u64, pid: u32, ppid: u32, comm: &str) -> Value {
         serde_json::json!({
             "timestamp_ns": ts, "pid": pid, "comm": comm, "source": "process",
             "data": {"event": "EXEC", "pid": pid, "ppid": ppid, "comm": comm,
-                     "filename": format!("/usr/bin/{comm}"), "start_time_ns": ts}
+                     "filename": format!("/usr/bin/{comm}"),
+                     // The producer emits the kernel boot clock here, not epoch ns.
+                     "start_time_ns": ts}
         })
     }
 
@@ -2844,6 +2864,116 @@ mod tests {
             process_exec(1_000, pid, 1, "claude"),
             process_exec(1_001, pid + 1, pid, "node"),
         ]
+    }
+
+    /// The producer emits `start_time_ns` on the kernel boot clock while
+    /// `timestamp_ns` is epoch ns. A fixture that sets both to the same epoch
+    /// value hides the mismatch; a real artifact does not.
+    ///
+    /// Here the process starts 100s after boot and the request is observed at
+    /// boot+200s (epoch). The request is inside the process lifetime, so it
+    /// must attach to the same-pid process lane.
+    #[test]
+    fn request_attaches_to_the_process_lane_on_a_real_two_clock_artifact() {
+        let boot_ns = crate::framework::core::timestamp::get_boot_time_ns();
+        let proc_start_boot_ns = 100 * 1_000_000_000; // boot + 100s
+        let exec_epoch = boot_ns + proc_start_boot_ns;
+        let request_epoch = boot_ns + 200 * 1_000_000_000; // boot + 200s
+
+        let mut lines = vec![
+            // EXEC: observed at its own start, kernel start time on the boot clock.
+            serde_json::json!({
+                "timestamp_ns": exec_epoch, "pid": 4_101, "comm": "claude", "source": "process",
+                "data": {"event": "EXEC", "pid": 4_101, "ppid": 1, "comm": "claude",
+                         "filename": "/usr/bin/claude",
+                         "start_time_ns": proc_start_boot_ns}
+            }),
+        ];
+        lines.push(http_request(request_epoch, 4_101, 987, "/v1/messages"));
+        lines.push(http_response(
+            request_epoch + 1_000_000_000,
+            4_101,
+            987,
+            vec![observation("anthropic", "llm_response", "completed")],
+        ));
+
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let path =
+            std::env::temp_dir().join(format!("mtl-twoclock-{}-{n}.log", std::process::id()));
+        let body = lines
+            .iter()
+            .map(|line| serde_json::to_string(line).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&path, format!("{body}\n")).unwrap();
+        let run = project_events("run", &path);
+        let _ = std::fs::remove_file(&path);
+
+        let session = run.sessions.first().expect("one session");
+        let spans = &run.spans.get(&session.session_id).unwrap().spans;
+        let request_span = spans.iter().find(|span| span.kind == "CLIENT").unwrap();
+        assert_eq!(
+            span_link_basis(request_span),
+            Some("pid_process"),
+            "a request observed inside the process lifetime must attach to its process \
+             lane; comparing epoch ns against raw boot ns makes every request look \
+             older than the process and silently falls back to http_pairing"
+        );
+    }
+
+    /// The start guard must actually reject: a request observed *before* the
+    /// process started cannot belong to that process lane.
+    ///
+    /// `timestamp_ns` is epoch ns while `start_time_ns` is boot ns, so comparing
+    /// them raw makes `timestamp_ns >= start_ns` unconditionally true (epoch is
+    /// ~4 orders of magnitude larger). The request then attaches to a process
+    /// that had not started yet.
+    #[test]
+    fn request_observed_before_the_process_started_is_not_attached_to_its_lane() {
+        let boot_ns = crate::framework::core::timestamp::get_boot_time_ns();
+        let proc_start_boot_ns = 900 * 1_000_000_000; // boot + 900s
+        let exec_epoch = boot_ns + proc_start_boot_ns;
+        // Observed 800s BEFORE the process started.
+        let request_epoch = boot_ns + 100 * 1_000_000_000;
+
+        let mut lines = vec![serde_json::json!({
+            "timestamp_ns": exec_epoch, "pid": 4_102, "comm": "claude", "source": "process",
+            "data": {"event": "EXEC", "pid": 4_102, "ppid": 1, "comm": "claude",
+                     "filename": "/usr/bin/claude",
+                     "start_time_ns": proc_start_boot_ns}
+        })];
+        lines.push(http_request(request_epoch, 4_102, 987, "/v1/messages"));
+        lines.push(http_response(
+            request_epoch + 1_000_000_000,
+            4_102,
+            987,
+            vec![observation("anthropic", "llm_response", "completed")],
+        ));
+
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let path =
+            std::env::temp_dir().join(format!("mtl-prestart-{}-{n}.log", std::process::id()));
+        let body = lines
+            .iter()
+            .map(|line| serde_json::to_string(line).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&path, format!("{body}\n")).unwrap();
+        let run = project_events("run", &path);
+        let _ = std::fs::remove_file(&path);
+
+        let session = run.sessions.first().expect("one session");
+        let spans = &run.spans.get(&session.session_id).unwrap().spans;
+        let request_span = spans.iter().find(|span| span.kind == "CLIENT").unwrap();
+        assert_ne!(
+            span_link_basis(request_span),
+            Some("pid_process"),
+            "a request observed 800s before the process started must not attach to \
+             that process lane; the start guard is vacuous while it compares epoch ns \
+             against raw boot ns"
+        );
     }
 
     #[test]

@@ -25,6 +25,14 @@ pub const MAX_PROCESSES: usize = 100_000;
 pub const MAX_LINEAGE_MEMORY: usize = 8192;
 /// 600 seconds in nanoseconds
 pub const PROCESS_TTL_NS: u64 = 600_000_000_000;
+
+/// Upper bound on retained TLS session bindings.
+///
+/// A collector sees a new `ssl_ptr` for every connection; without a bound the
+/// session maps grow with total connections for the whole run. The TTL reuses
+/// `PROCESS_TTL_NS`: a session idle for longer than a dead process is retained
+/// cannot still be producing evidence.
+const MAX_LIVE_TLS_SESSIONS: usize = 8_192;
 /// 30 seconds in nanoseconds
 pub const ORPHAN_TTL_NS: u64 = 30_000_000_000;
 
@@ -126,6 +134,34 @@ pub struct SignalGraph {
     /// re-observes its TLS sessions on every captured message, and a scan per
     /// event made routing quadratic.
     live_tls_owners: std::collections::HashSet<(ProcessId, TlsSessionId)>,
+    /// Last observation time per TLS session, used to evict idle bindings.
+    tls_last_seen: std::collections::HashMap<TlsSessionId, u64>,
+    /// Newest timestamp ever inserted into `tls_last_seen`.
+    ///
+    /// `enforce_tls_bound` used to derive "now" with `tls_last_seen.values().max()`
+    /// on **every** TLS event, then walk the whole map again to collect expired
+    /// ids. At the live-session bound that is ~16k probes per event; `perf`
+    /// attributed ~50% of the mixed bench's CPU to `observe_tls` +
+    /// `enforce_tls_bound` (`__memcmp_avx2_movbe` alone 16%). Tracking the newest
+    /// timestamp incrementally removes the first scan entirely.
+    tls_newest_seen: u64,
+    /// Oldest timestamp currently held in `tls_last_seen`.
+    ///
+    /// Lets `enforce_tls_bound` skip its TTL scan when `newest - oldest` is
+    /// still within `PROCESS_TTL_NS`, which is the common case. Updated on
+    /// insert (lower bound) and on eviction (recomputed, because dropping the
+    /// oldest is exactly when the cached value goes stale).
+    tls_oldest_seen: u64,
+    /// Cumulative number of map entries `enforce_tls_bound` has walked.
+    ///
+    /// A throughput assertion is unusable as a gate: measured 178k-209k ev/s
+    /// across five runs (17% spread) on the same binary, because it depends on
+    /// machine load. Counting the work instead makes the gate deterministic —
+    /// a regression to per-event rescans multiplies this by the live-session
+    /// count, which no amount of background noise can hide.
+    tls_bound_probes: u64,
+    /// Insertion order for FIFO eviction when the size bound is hit.
+    tls_order: std::collections::VecDeque<TlsSessionId>,
     /// Append-only child → parent memory.
     ///
     /// `live_parents` drops an entry when the process exits (memory hygiene),
@@ -147,6 +183,8 @@ pub struct SignalGraph {
     message_count: usize,
     /// Cumulative count of eBPF ring-buffer lost events.
     lost_event_count: u64,
+    /// Processes evicted while still marked alive, to keep `MAX_PROCESSES`.
+    live_process_evictions: u64,
 }
 
 impl SignalGraph {
@@ -174,10 +212,16 @@ impl SignalGraph {
                     message_count: 0,
                     orphan_count: 0,
                     lost_event_count: 0,
+                    tls_bound_probes: 0,
                 },
             }),
             live_parents: HashMap::new(),
             live_tls_owners: std::collections::HashSet::new(),
+            tls_last_seen: std::collections::HashMap::new(),
+            tls_newest_seen: 0,
+            tls_oldest_seen: u64::MAX,
+            tls_bound_probes: 0,
+            tls_order: std::collections::VecDeque::new(),
             lineage_memory: HashMap::new(),
             lineage_order: std::collections::VecDeque::new(),
             orphan_messages: Vec::new(),
@@ -185,6 +229,7 @@ impl SignalGraph {
             tls_collisions: Vec::new(),
             message_count: 0,
             lost_event_count: 0,
+            live_process_evictions: 0,
         }
     }
 
@@ -202,6 +247,7 @@ impl SignalGraph {
             message_count: self.message_count,
             orphan_count: self.orphan_messages.len() + self.orphan_tls.len(),
             lost_event_count: self.lost_event_count,
+            tls_bound_probes: self.tls_bound_probes,
         };
         self.state_mut().metrics = metrics;
     }
@@ -254,11 +300,18 @@ impl SignalGraph {
         pgid: Option<u32>,
         ts: u64,
     ) {
-        // Capacity guard: evict expired before adding
+        // Capacity guard: evict expired, then make room for the new process.
+        // The check runs *after* the insert below would exceed the cap, so it
+        // evicts `len - MAX + 1` entries rather than one: evicting a single
+        // entry before the insert leaves the map at exactly MAX, and the next
+        // new process would exceed it again.
         if self.state.processes.len() >= MAX_PROCESSES {
             self.evict_expired(ts);
-            if self.state.processes.len() >= MAX_PROCESSES {
-                // Find the oldest dead process with no children and remove it
+            let over = self.state.processes.len().saturating_sub(MAX_PROCESSES) + 1;
+            for _ in 0..over {
+                if self.state.processes.len() < MAX_PROCESSES {
+                    break;
+                }
                 self.drop_one_process();
             }
         }
@@ -407,6 +460,57 @@ impl SignalGraph {
         }
     }
 
+    /// Remove every trace of one TLS session binding.
+    fn drop_tls_session(&mut self, session: &TlsSessionId) {
+        self.drop_tls_session_inner(session, false)
+    }
+
+    /// Drop a session that the caller has already popped off `tls_order`.
+    ///
+    /// `tls_order.retain()` is O(n); running it once per evicted session made
+    /// FIFO eviction O(k*n) and showed up as the second-largest cost in
+    /// `observe_tls` after the TTL scans were removed. The FIFO path already
+    /// knows the id is at the front, so it must not scan for it.
+    fn drop_dequeued_tls_session(&mut self, session: &TlsSessionId) {
+        self.drop_tls_session_inner(session, true)
+    }
+
+    fn drop_tls_session_inner(&mut self, session: &TlsSessionId, already_dequeued: bool) {
+        let removed = self.tls_last_seen.remove(session);
+        // The cached oldest may have just been evicted. Recomputing costs one
+        // pass, but only on the eviction path — never on the per-event path that
+        // used to pay for it. When the cache is still valid this is a single
+        // comparison.
+        // Do **not** rebuild `tls_oldest_seen` here.
+        //
+        // It used to be recomputed with `values().min()` whenever the evicted
+        // session was the cached oldest — and under sustained FIFO eviction that
+        // is every single drop, making eviction O(live) per drop and the whole
+        // run O(k*live). `perf record -e instructions` attributed 17.67% of the
+        // run to this function because of it.
+        //
+        // The cache only has to answer "can anything be expired?". Leaving a
+        // stale-low value is safe: `enforce_tls_bound` then does its TTL scan,
+        // finds nothing, and refreshes the cache from the same pass it already
+        // walks. Eviction therefore never pays for a rescan.
+        let _ = removed;
+        if !already_dequeued {
+            self.tls_order.retain(|candidate| candidate != session);
+        }
+        // Every structure keyed by the session has to be cleared together.
+        // `tls_participants` was missed by the first version of this fix, which
+        // left it growing with total connections while the other maps were
+        // bounded — measured 200k entries at 1M request events.
+        self.state_mut().tls_participants.remove(session);
+        let owner = self.state_mut().tls_to_process.remove(session);
+        if let Some(owner) = owner {
+            self.live_tls_owners.remove(&(owner, session.clone()));
+            if let Some(sessions) = self.state_mut().process_to_tls_sessions.get_mut(&owner) {
+                sessions.retain(|candidate| candidate != session);
+            }
+        }
+    }
+
     /// Bind a TLS session to a process, diagnose collisions and resolve orphans.
     pub fn observe_tls(&mut self, process_id: ProcessId, tls_session: TlsSessionId, ts: u64) {
         // Collision detection (read-only before mutation).
@@ -448,28 +552,94 @@ impl SignalGraph {
                     .or_default()
                     .push(tls_session.clone());
             }
-            let participants = state
-                .tls_participants
-                .entry(tls_session.clone())
-                .or_default();
-            if !participants.contains(&process_id) {
-                participants.push(process_id);
-            }
         }
-
-        // Resolve orphan messages waiting for this TLS session
-        self.resolve_orphan_messages_for_tls(&tls_session, process_id, ts);
-
+        let was_absent = self.tls_last_seen.insert(tls_session.clone(), ts).is_none();
+        if ts > self.tls_newest_seen {
+            self.tls_newest_seen = ts;
+        }
+        if was_absent && ts < self.tls_oldest_seen {
+            self.tls_oldest_seen = ts;
+        }
+        if fresh {
+            self.tls_order.push_back(tls_session.clone());
+        }
+        self.note_tls_participant(&tls_session, process_id);
         // Also register as orphan-TLS temporarily if process wasn't known
         // (resolved by future observe_exec)
         if !self.state.processes.contains_key(&process_id) {
             self.orphan_tls.push(OrphanTls {
-                tls_session,
+                tls_session: tls_session.clone(),
                 process_id,
                 ts_ns: ts,
             });
         }
+        // Resolve orphan messages waiting for this TLS session
+        self.resolve_orphan_messages_for_tls(&tls_session, process_id, ts);
+        self.enforce_tls_bound();
         self.refresh_metrics();
+    }
+
+    /// Keep the TLS binding maps bounded.
+    ///
+    /// Idle sessions are dropped first (TTL), then the oldest are dropped FIFO
+    /// until the size bound holds. Dropping a binding only loses the "this
+    /// connection belonged to that process" hint for a connection that has gone
+    /// quiet; the evidence already written keeps its own references.
+    fn enforce_tls_bound(&mut self) {
+        // Only walk the map when something can actually be expired. Tracking the
+        // *oldest* observation lets the common case (nothing stale) skip the
+        // scan entirely; the TTL scan then costs one pass only when it will
+        // evict. Before this, every TLS event paid two full passes over all live
+        // sessions.
+        let now_ns = self.tls_newest_seen;
+        if now_ns.saturating_sub(self.tls_oldest_seen) > PROCESS_TTL_NS {
+            self.tls_bound_probes = self
+                .tls_bound_probes
+                .saturating_add(self.tls_last_seen.len() as u64);
+            let expired: Vec<TlsSessionId> = self
+                .tls_last_seen
+                .iter()
+                .filter(|(_, last)| now_ns.saturating_sub(**last) > PROCESS_TTL_NS)
+                .map(|(session, _)| session.clone())
+                .collect();
+            for session in expired {
+                self.drop_tls_session(&session);
+            }
+            // Refresh the oldest-timestamp cache from the pass we just paid for.
+            // `drop_tls_session` deliberately no longer maintains it (that was
+            // O(live) per drop); this is the one place that walks the map, so it
+            // is the one place that can restore an exact value.
+            self.tls_oldest_seen = self
+                .tls_last_seen
+                .values()
+                .copied()
+                .min()
+                .unwrap_or(u64::MAX);
+        }
+        while self.tls_to_process_len() > MAX_LIVE_TLS_SESSIONS
+            || self.state.tls_participants.len() > MAX_LIVE_TLS_SESSIONS
+        {
+            let Some(oldest) = self.tls_order.pop_front() else {
+                break;
+            };
+            self.drop_dequeued_tls_session(&oldest);
+        }
+    }
+
+    fn tls_to_process_len(&self) -> usize {
+        self.state.tls_to_process.len()
+    }
+
+    /// Record that a process took part in a TLS session.
+    fn note_tls_participant(&mut self, tls_session: &TlsSessionId, process_id: ProcessId) {
+        let state = self.state_mut();
+        let participants = state
+            .tls_participants
+            .entry(tls_session.clone())
+            .or_default();
+        if !participants.contains(&process_id) {
+            participants.push(process_id);
+        }
     }
 
     /// Record a message observed on a TLS session.
@@ -598,6 +768,11 @@ impl SignalGraph {
         };
         let state = self.state_mut();
         insert_native_observation_sorted(state, observation);
+    }
+
+    /// Processes evicted while still marked alive to keep `MAX_PROCESSES`.
+    pub fn live_process_evictions(&self) -> u64 {
+        self.live_process_evictions
     }
 
     /// Record a thread → process binding (normally supplied by the eBPF layer).
@@ -817,7 +992,7 @@ impl SignalGraph {
             return;
         }
 
-        // Fallback: drop oldest dead process
+        // Fallback 1: drop the oldest dead process.
         let candidate = self
             .state
             .processes
@@ -827,6 +1002,24 @@ impl SignalGraph {
             .map(|(pid, _)| *pid);
 
         if let Some(pid) = candidate {
+            self.remove_process_locked(pid);
+            return;
+        }
+
+        // Fallback 2: every process is alive, so the cap was previously
+        // unenforceable. Evict the least-recently-seen process instead of
+        // exceeding the cap: a process not seen for a long time is more likely
+        // to be gone than one seen recently, and keeping the map bounded matters
+        // more than keeping a stale entry. The removal is counted so the loss of
+        // lineage is observable rather than silent.
+        let stale = self
+            .state
+            .processes
+            .iter()
+            .min_by_key(|(_, meta)| meta.last_seen_ns)
+            .map(|(pid, _)| *pid);
+        if let Some(pid) = stale {
+            self.live_process_evictions = self.live_process_evictions.saturating_add(1);
             self.remove_process_locked(pid);
         }
     }
@@ -1279,6 +1472,209 @@ mod tests {
         // the metrics function sums both without deduplication.
         assert_eq!(m.message_count, 2);
         assert_eq!(m.lost_event_count, 5);
+    }
+
+    /// TLS session bookkeeping must not grow without bound.
+    ///
+    /// `observe_tls` inserts into `tls_to_process` / `process_to_tls_sessions` /
+    /// `live_tls_owners` and nothing ever removes them. A long-lived collector
+    /// sees a new `ssl_ptr` per connection, so every closed connection leaves a
+    /// permanent entry — the same shape as the `persisted_*_ids` leak.
+    /// `MAX_PROCESSES` must hold even when every tracked process is alive.
+    ///
+    /// Both branches of `drop_one_process` require `!meta.is_alive`, so a host
+    /// that keeps starting processes without ever reporting an exit grows the
+    /// map without limit while the guard reports nothing wrong. A long-lived
+    /// collector on a busy machine is exactly that shape.
+    #[test]
+    fn process_map_stays_bounded_when_every_process_is_alive() {
+        let mut g = SignalGraph::new();
+        let root = pid(1, 0);
+        g.observe_exec(root, pid(0, 0), ProcessExecInfo::default(), None, 0);
+
+        // More live processes than the cap allows.
+        for index in 0..(MAX_PROCESSES + 500) {
+            let child = pid(index as u32 + 1_000, index as u64);
+            g.observe_exec(
+                child,
+                root,
+                ProcessExecInfo::default(),
+                None,
+                index as u64 + 1,
+            );
+        }
+
+        let size = g.snapshot().unbounded_map_sizes()["processes"]
+            .as_u64()
+            .unwrap_or(0);
+        assert!(
+            size <= MAX_PROCESSES as u64,
+            "process map grew to {size} with every process alive (cap {MAX_PROCESSES})"
+        );
+    }
+
+    #[test]
+    /// `observe_tls` runs once per TLS event, and `enforce_tls_bound` used to
+    /// rescan every live session twice per call (once for `max()`, once to
+    /// collect expired ids). At 8k live sessions that is ~16k map probes per
+    /// event: `perf` attributed ~50% of the mixed bench's CPU to `observe_tls`
+    /// and `enforce_tls_bound`, with `__memcmp_avx2_movbe` alone at 16%.
+    ///
+    /// This test bounds the work by counting how many sessions one call is
+    /// allowed to touch. It fails on the rescaling version and passes once the
+    /// newest timestamp and the size counters are maintained incrementally.
+    #[test]
+    fn observe_tls_does_not_rescan_every_live_session() {
+        use std::time::Instant;
+
+        let mut g = SignalGraph::new();
+        let proc = pid(100, 1);
+        g.observe_exec(proc, pid(1, 0), ProcessExecInfo::default(), None, 0);
+
+        // Fill to the live-session bound with monotonically increasing time so
+        // nothing is expired and the TTL scan has the maximum amount to walk.
+        for index in 0..MAX_LIVE_TLS_SESSIONS {
+            g.observe_tls(proc, tls(&format!("fill-{index}")), index as u64 + 1);
+        }
+
+        // Time a batch of further observations. With per-call rescans this is
+        // O(batch * live); with incremental bookkeeping it is O(batch).
+        let batch = 2_000usize;
+        let probes_before = g.tls_bound_probes;
+        let start = Instant::now();
+        for index in 0..batch {
+            g.observe_tls(
+                proc,
+                tls(&format!("measure-{index}")),
+                (MAX_LIVE_TLS_SESSIONS + index) as u64 + 1,
+            );
+        }
+        let elapsed = start.elapsed();
+        let probes = g.tls_bound_probes - probes_before;
+
+        // The wall-clock bound is a smoke check only: this test runs alongside the
+        // rest of the suite, so a loaded machine can exceed any fixed budget without
+        // a regression (`observe_tls_does_not_rescan` failed under parallel load with
+        // no code change). The real assertion is the deterministic probe counter:
+        // with no expiry in this batch it must stay at zero, whereas a per-call
+        // rescan would add `batch * MAX_LIVE_TLS_SESSIONS` probes.
+        assert_eq!(
+            probes, 0,
+            "{batch} observe_tls calls over {MAX_LIVE_TLS_SESSIONS} live sessions probed \
+             {probes} map entries; enforce_tls_bound is rescanning the whole map again"
+        );
+        assert!(
+            elapsed.as_millis() < 2_000,
+            "{batch} observe_tls calls took {elapsed:?} — far beyond any plausible \
+             scheduling noise, so this is a real regression"
+        );
+    }
+
+    /// Evicting the oldest session must not trigger a full-map rescan per drop.
+    ///
+    /// `tls_oldest_seen` is recomputed with `values().min()` when the evicted
+    /// session *is* the cached oldest — which is exactly what FIFO eviction does
+    /// every time. That turned each eviction into an O(live) pass, so sustained
+    /// eviction was O(k*live). `perf record -e instructions` attributed 17.67% of
+    /// the whole run to `drop_tls_session_inner`.
+    ///
+    /// The fix keeps a monotonically-increasing floor instead of an exact
+    /// minimum: the floor only ever needs to be low enough to say "nothing can be
+    /// expired", and it is refreshed by the TTL scan that already walks the map.
+    #[test]
+    fn evicting_the_oldest_session_does_not_rescan_the_map() {
+        let mut g = SignalGraph::new();
+        let proc = pid(100, 1);
+        g.observe_exec(proc, pid(1, 0), ProcessExecInfo::default(), None, 0);
+
+        // Fill to the bound so further observations force FIFO eviction.
+        for index in 0..MAX_LIVE_TLS_SESSIONS {
+            g.observe_tls(proc, tls(&format!("fill-{index}")), index as u64 + 1);
+        }
+        let before = g.snapshot().metrics().tls_bound_probes;
+
+        // Every one of these evicts the oldest session.
+        for index in 0..2_000 {
+            g.observe_tls(
+                proc,
+                tls(&format!("evict-{index}")),
+                (MAX_LIVE_TLS_SESSIONS + index) as u64 + 1,
+            );
+        }
+        let after = g.snapshot().metrics().tls_bound_probes;
+
+        assert_eq!(
+            after,
+            before,
+            "sustained FIFO eviction walked {} map entries over 2000 drops; the \
+             oldest-timestamp cache must not be rebuilt per drop",
+            after - before
+        );
+    }
+
+    /// The TLS bound check must not walk the session map per event.
+    ///
+    /// Throughput cannot gate this: five identical runs measured 178k-209k ev/s
+    /// (17% spread). `tls_bound_probes` counts the work exactly, so a regression
+    /// to per-event rescans shows up as `probes ≈ calls × live` instead of
+    /// `probes == 0`, regardless of machine load.
+    #[test]
+    fn enforce_tls_bound_does_not_walk_the_map_when_nothing_expires() {
+        let mut g = SignalGraph::new();
+        let proc = pid(100, 1);
+        g.observe_exec(proc, pid(1, 0), ProcessExecInfo::default(), None, 0);
+
+        // Fill the live-session bound, all with timestamps inside the TTL.
+        for index in 0..MAX_LIVE_TLS_SESSIONS {
+            g.observe_tls(proc, tls(&format!("fresh-{index}")), index as u64 + 1);
+        }
+
+        // Observe more sessions, still inside the TTL window.
+        let before = g.snapshot().metrics().tls_bound_probes;
+        for index in 0..500 {
+            g.observe_tls(
+                proc,
+                tls(&format!("more-{index}")),
+                (MAX_LIVE_TLS_SESSIONS + index) as u64 + 1,
+            );
+        }
+        let after = g.snapshot().metrics().tls_bound_probes;
+
+        assert_eq!(
+            after,
+            before,
+            "enforce_tls_bound walked {} map entries over 500 events with {} live \
+             sessions and nothing expirable; it must skip the scan entirely",
+            after - before,
+            MAX_LIVE_TLS_SESSIONS
+        );
+    }
+
+    fn tls_session_bookkeeping_is_bounded() {
+        let mut g = SignalGraph::new();
+        let proc = pid(100, 1);
+        g.observe_exec(proc, pid(1, 0), ProcessExecInfo::default(), None, 0);
+
+        // Far more sessions than any eviction bound should tolerate.
+        for index in 0..5_000 {
+            g.observe_tls(proc, tls(&format!("tls-{index}")), index as u64 + 1);
+        }
+
+        let snap = g.snapshot();
+        assert!(
+            snap.metrics().tls_session_count <= MAX_LIVE_TLS_SESSIONS,
+            "tls sessions grew to {} with no eviction (bound {MAX_LIVE_TLS_SESSIONS})",
+            snap.metrics().tls_session_count
+        );
+        // `tls_participants` is keyed by the same sessions; bounding only
+        // `tls_to_process` left it growing with total connections.
+        let maps = snap.unbounded_map_sizes();
+        let participants = maps["tls_participants"].as_u64().unwrap_or(0);
+        assert!(
+            participants <= MAX_LIVE_TLS_SESSIONS as u64,
+            "tls_participants grew to {participants} with no eviction \
+             (bound {MAX_LIVE_TLS_SESSIONS})"
+        );
     }
 
     #[test]

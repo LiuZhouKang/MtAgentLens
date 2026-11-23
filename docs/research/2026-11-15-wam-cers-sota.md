@@ -8,7 +8,7 @@ scope: WAM（witness-constrained online detection）与 CERS（evidence-constrai
 
 本文回答一个问题：**对于"跨 Agent 攻击行为的见证约束在线检测（WAM R1/R2/R3）"和"带竞争解释且受证据与预算约束的根因归属（CERS）"，现有文献里哪些算法与评测协议最强、最经得起反驳，哪些必须被拒绝。**
 
-本文是研究文档，不是实现或效能声明。**写作时（2026-11-15 早）WAM/CERS 在代码库中尚不存在**；同日后续工作已按本文与 ADR-0025 实现 `collector/src/responsibility/{wam,cers}/` 并通过 G0 合成回放，但 G1–G4 真实采集/检测/RCA 效能仍未验证。按宪章 [§6](../../01_唯一科研路线与实现裁决.md)**G0 已完成；G1–G4 与任何 FPR/RCA 效能数字 = NOT_RUN**。
+本文是研究文档，不是实现或效能声明。**写作时（2026-11-15 早）WAM/CERS 在代码库中尚不存在**；同日后续工作已按本文与 ADR-0025 实现 `collector/src/responsibility/{wam,cers}/` 并通过 G0 合成回放，但 G1–G4 真实采集/检测/RCA 效能仍未验证。按宪章 [§6](../01_唯一科研路线与实现裁决.md)**G0 已完成；G1–G4 与任何 FPR/RCA 效能数字 = NOT_RUN**。
 
 ---
 

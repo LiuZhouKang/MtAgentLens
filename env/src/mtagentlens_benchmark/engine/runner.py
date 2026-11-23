@@ -19,9 +19,18 @@ def run_scenarios(
     collector_factory: Callable[[], CollectorInterface] | None = None,
     execution_mode: str = "process",
     input_audit_factory=None,
+    runs_dir: Path | None = None,
 ) -> list[RunResult]:
-    """Run multiple scenarios, optionally in parallel."""
+    """Run multiple scenarios, optionally in parallel.
+
+    `runs_dir` overrides where run directories are created. The CLI's
+    `--output` used to be accepted and silently ignored: every run landed under
+    `workspace.runs_dir` regardless, which made it impossible to direct a
+    calibration batch anywhere else and surprised anyone reading the output.
+    """
     timestamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    base_dir = Path(runs_dir) if runs_dir is not None else workspace.runs_dir
+    base_dir.mkdir(parents=True, exist_ok=True)
     results: list[RunResult] = []
     input_options = {"input_audit_factory": input_audit_factory} if input_audit_factory is not None else {}
 
@@ -32,7 +41,7 @@ def run_scenarios(
 
     if parallel <= 1:
         for scenario in scenarios:
-            run_dir = workspace.runs_dir / f"{timestamp}-{_uuid.uuid4().hex[:12]}"
+            run_dir = base_dir / f"{timestamp}-{_uuid.uuid4().hex[:12]}"
             collector = collector_factory() if collector_factory else None
             result = execute_scenario(scenario, run_dir, workspace, execution_mode, collector, **input_options)
             results.append(result)
@@ -50,7 +59,7 @@ def run_scenarios(
         collector_lock = threading.Lock()
 
         def _run_one(scenario: ScenarioConfig) -> RunResult:
-            run_dir = workspace.runs_dir / f"{timestamp}-{_uuid.uuid4().hex[:12]}"
+            run_dir = base_dir / f"{timestamp}-{_uuid.uuid4().hex[:12]}"
             with collector_lock:
                 collector = collector_factory() if collector_factory else None
                 result = execute_scenario(scenario, run_dir, workspace, execution_mode, collector, **input_options)

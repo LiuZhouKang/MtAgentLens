@@ -73,9 +73,19 @@ pub struct ProcessRecord {
 }
 
 impl ProcessRecord {
-    /// Earliest time this process is known to have existed.
+    /// Earliest time this process is known to have existed, on the artifact's
+    /// clock.
+    ///
+    /// `start_time_ns` is `task_struct.start_time` — nanoseconds since boot —
+    /// while every other timestamp in the artifact has already been converted
+    /// to epoch ns by `TimestampNormalizer`. Raw boot ns are always smaller
+    /// than any epoch ns, so comparing them unmodified made every generation
+    /// look infinitely old and silently disabled PID-reuse filtering.
     fn effective_start(&self) -> u64 {
-        self.start_time_ns.unwrap_or(self.observed_at_ns)
+        match self.start_time_ns {
+            Some(start) => crate::framework::core::timestamp::boot_ns_to_epoch_ns(start),
+            None => self.observed_at_ns,
+        }
     }
 }
 
@@ -425,11 +435,28 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    const TS: u64 = 1_700_000_000_000_000_000;
+    /// Observation clock (epoch ns), anchored above the real boot time.
+    ///
+    /// The producer emits `timestamp_ns` as epoch ns but `start_time_ns` as
+    /// nanoseconds since boot, so a fixture whose observation time sits below
+    /// the machine's boot time cannot represent a real artifact.
+    fn ts() -> u64 {
+        boot_ns() + 100_000_000_000
+    }
+
+    /// Nanoseconds since boot, as the producer reports them.
+    fn boot_ns() -> u64 {
+        crate::framework::core::timestamp::get_boot_time_ns()
+    }
+
+    /// Convert an epoch-ns intent into the boot-clock value the producer emits.
+    fn as_boot_ns(epoch_ns: u64) -> u64 {
+        epoch_ns.saturating_sub(boot_ns())
+    }
 
     fn exec(pid: u32, ppid: u32, comm: &str, filename: &str, command: &str) -> Value {
         json!({
-            "timestamp_ns": TS,
+            "timestamp_ns": ts(),
             "pid": pid,
             "comm": comm,
             "source": "process",
@@ -440,7 +467,7 @@ mod tests {
                 "comm": comm,
                 "filename": filename,
                 "full_command": command,
-                "start_time_ns": TS.saturating_sub(1_000),
+                "start_time_ns": as_boot_ns(ts()).saturating_sub(1_000),
             }
         })
     }
@@ -494,11 +521,63 @@ mod tests {
         table
     }
 
+    /// `start_time_ns` comes from `task_struct.start_time` (nanoseconds since
+    /// boot); `timestamp_ns` in the artifact has already been converted to
+    /// epoch ns by `TimestampNormalizer`. Comparing them directly makes every
+    /// generation look infinitely old, so the PID-reuse filter silently stops
+    /// filtering.
+    ///
+    /// PID 700 is reused: generation A started 100s after boot, generation B
+    /// started 10_000s after boot. A row observed at boot+200s can only be
+    /// explained by A.
+    #[test]
+    fn pid_reuse_filter_compares_start_time_on_the_artifact_clock() {
+        use crate::framework::core::timestamp::get_boot_time_secs;
+        let boot_ns = crate::framework::core::timestamp::get_boot_time_ns();
+        let gen_a_start = 100 * 1_000_000_000; // boot + 100s
+        let gen_b_start = 10_000 * 1_000_000_000; // boot + 10_000s
+        let observed_epoch = boot_ns + 200 * 1_000_000_000; // boot + 200s
+
+        // Both facts are observed at the SAME artifact instant (a single
+        // snapshot/EXEC pair in one batch). Only the kernel start time
+        // separates the two generations, so `observed_at_ns <= at_ns` cannot
+        // do the filtering — `effective_start` must.
+        let table = table(&[
+            exec_at(
+                700,
+                1,
+                "claude",
+                "/usr/local/bin/claude",
+                gen_a_start,
+                observed_epoch,
+            ),
+            exec_at(700, 1, "node", "/usr/bin/node", gen_b_start, observed_epoch),
+        ]);
+
+        // At the early observation only generation A existed. The artifact
+        // clock (epoch) and the kernel start clock (boot) are different, so
+        // this only holds once `effective_start` is normalized.
+        let early = table.latest(700, observed_epoch).expect("early record");
+        assert_eq!(
+            early.comm, "claude",
+            "a row observed at boot+200s cannot be explained by a process that \
+             started at boot+10000s; start_time_ns must be compared on the \
+             artifact's epoch clock, not the raw kernel boot clock"
+        );
+
+        // Once the observation time passes generation B's start, B wins
+        // because it is the newer generation.
+        let late = table
+            .latest(700, boot_ns + 20_000 * 1_000_000_000)
+            .expect("late record");
+        assert_eq!(late.comm, "node");
+    }
+
     #[test]
     fn own_executable_matches_with_own_exec_basis() {
         let table = table(&[exec(100, 1, "claude", "/usr/local/bin/claude", "claude")]);
         let agent = table
-            .resolve(100, "node", TS, ProfileSet::embedded())
+            .resolve(100, "node", ts(), ProfileSet::embedded())
             .unwrap();
         assert_eq!(agent.id, "claude_code");
         assert_eq!(agent.basis, MatchBasis::OwnExec);
@@ -512,7 +591,7 @@ mod tests {
             exec(200, 100, "node", "/usr/bin/node", "node tool.js"),
         ]);
         let agent = table
-            .resolve(200, "node", TS, ProfileSet::embedded())
+            .resolve(200, "node", ts(), ProfileSet::embedded())
             .unwrap();
         assert_eq!(agent.id, "claude_code");
         assert_eq!(agent.basis, MatchBasis::AncestorExec);
@@ -523,7 +602,7 @@ mod tests {
     fn event_comm_is_used_when_no_process_record_survived() {
         let table = ProcessTable::new();
         let agent = table
-            .resolve(300, "claude", TS, ProfileSet::embedded())
+            .resolve(300, "claude", ts(), ProfileSet::embedded())
             .unwrap();
         assert_eq!(agent.id, "claude_code");
         assert_eq!(agent.basis, MatchBasis::EventComm);
@@ -534,7 +613,7 @@ mod tests {
         let table = table(&[exec(200, 1, "node", "/usr/bin/node", "node server.js")]);
         assert!(
             table
-                .resolve(200, "node", TS, ProfileSet::embedded())
+                .resolve(200, "node", ts(), ProfileSet::embedded())
                 .is_none()
         );
     }
@@ -552,7 +631,7 @@ mod tests {
         // PID 20 is more than MAX_ANCESTRY_DEPTH hops from the matching PID 1.
         assert!(
             table
-                .resolve(20, "node", TS, ProfileSet::embedded())
+                .resolve(20, "node", ts(), ProfileSet::embedded())
                 .is_none()
         );
     }
@@ -565,7 +644,7 @@ mod tests {
         ]);
         assert!(
             table
-                .resolve(10, "node", TS, ProfileSet::embedded())
+                .resolve(10, "node", ts(), ProfileSet::embedded())
                 .is_none()
         );
     }
@@ -573,19 +652,19 @@ mod tests {
     #[test]
     fn pid_reuse_respects_the_observation_timestamp() {
         let mut first = exec(400, 1, "claude", "/usr/local/bin/claude", "claude");
-        first["data"]["start_time_ns"] = json!(TS - 10_000);
+        first["data"]["start_time_ns"] = json!(as_boot_ns(ts()) - 10_000);
         let mut second = exec(400, 1, "node", "/usr/bin/node", "node");
-        second["data"]["start_time_ns"] = json!(TS + 10_000);
-        second["timestamp_ns"] = json!(TS + 10_000);
+        second["data"]["start_time_ns"] = json!(as_boot_ns(ts()) + 10_000);
+        second["timestamp_ns"] = json!(ts() + 10_000);
         let table = table(&[first, second]);
 
         let before = table
-            .resolve(400, "node", TS, ProfileSet::embedded())
+            .resolve(400, "node", ts(), ProfileSet::embedded())
             .unwrap();
         assert_eq!(before.id, "claude_code");
         assert!(
             table
-                .resolve(400, "node", TS + 20_000, ProfileSet::embedded())
+                .resolve(400, "node", ts() + 20_000, ProfileSet::embedded())
                 .is_none()
         );
     }
@@ -595,13 +674,13 @@ mod tests {
         // PID 100 was reused. Its new generation (start=5000) is not the
         // parent of PID 200 (start=2000), even though ppid still points at it.
         let table = table(&[
-            exec_at(200, 100, "node", "/usr/bin/node", 2_000, TS),
-            exec_at(100, 150, "node", "/usr/bin/node", 5_000, TS),
-            exec_at(150, 1, "claude", "/usr/local/bin/claude", 4_000, TS),
+            exec_at(200, 100, "node", "/usr/bin/node", 2_000, ts()),
+            exec_at(100, 150, "node", "/usr/bin/node", 5_000, ts()),
+            exec_at(150, 1, "claude", "/usr/local/bin/claude", 4_000, ts()),
         ]);
         assert!(
             table
-                .resolve(200, "node", TS + 6_000, ProfileSet::embedded())
+                .resolve(200, "node", ts() + 6_000, ProfileSet::embedded())
                 .is_none(),
             "a later process generation cannot become the ancestor of an earlier row"
         );
@@ -632,11 +711,18 @@ mod tests {
     #[test]
     fn a_snapshot_does_not_shadow_executable_facts_for_the_same_process() {
         let table = table(&[
-            exec_at(100, 1, "claude", "/usr/local/bin/claude", TS - 1_000, TS),
-            snapshot(100, 1, "claude", TS - 1_000, TS + 1),
+            exec_at(
+                100,
+                1,
+                "claude",
+                "/usr/local/bin/claude",
+                as_boot_ns(ts()) - 1_000,
+                ts(),
+            ),
+            snapshot(100, 1, "claude", as_boot_ns(ts()) - 1_000, ts() + 1),
         ]);
         let agent = table
-            .resolve(100, "node", TS + 2, ProfileSet::embedded())
+            .resolve(100, "node", ts() + 2, ProfileSet::embedded())
             .unwrap();
         assert_eq!(agent.id, "claude_code");
         assert_eq!(agent.basis, MatchBasis::OwnExec);
@@ -644,17 +730,17 @@ mod tests {
 
     #[test]
     fn re_exec_of_one_process_keeps_the_image_observed_at_the_row_time() {
-        let mut re_exec = exec_at(800, 1, "node", "/usr/bin/node", 500, TS + 1_000);
+        let mut re_exec = exec_at(800, 1, "node", "/usr/bin/node", 500, ts() + 1_000);
         re_exec["data"]["full_command"] = json!("node /opt/openclaw.mjs");
-        let table = table(&[exec_at(800, 1, "bash", "/bin/bash", 500, TS), re_exec]);
+        let table = table(&[exec_at(800, 1, "bash", "/bin/bash", 500, ts()), re_exec]);
         assert!(
             table
-                .resolve(800, "bash", TS + 1, ProfileSet::embedded())
+                .resolve(800, "bash", ts() + 1, ProfileSet::embedded())
                 .is_none(),
             "before the re-exec, the observed image is bash, not the agent runtime"
         );
         let agent = table
-            .resolve(800, "node", TS + 2_000, ProfileSet::embedded())
+            .resolve(800, "node", ts() + 2_000, ProfileSet::embedded())
             .unwrap();
         assert_eq!(agent.id, "openclaw");
         assert_eq!(agent.basis, MatchBasis::OwnExec);
@@ -662,12 +748,12 @@ mod tests {
 
     #[test]
     fn an_undated_child_cannot_borrow_a_later_undated_ancestor() {
-        let mut child = exec_at(200, 100, "node", "/usr/bin/node", 2_000, TS);
+        let mut child = exec_at(200, 100, "node", "/usr/bin/node", 2_000, ts());
         child["data"]
             .as_object_mut()
             .unwrap()
             .remove("start_time_ns");
-        let mut parent = snapshot(100, 1, "claude", 5_000, TS + 5_000);
+        let mut parent = snapshot(100, 1, "claude", 5_000, ts() + 5_000);
         parent["data"]
             .as_object_mut()
             .unwrap()
@@ -675,7 +761,7 @@ mod tests {
         let table = table(&[child, parent]);
         assert!(
             table
-                .resolve(200, "node", TS + 6_000, ProfileSet::embedded())
+                .resolve(200, "node", ts() + 6_000, ProfileSet::embedded())
                 .is_none(),
             "an ancestor observed after an undated child cannot be proven older"
         );
@@ -683,16 +769,16 @@ mod tests {
 
     #[test]
     fn a_b_a_re_exec_returns_to_the_latest_image() {
-        let mut second = exec_at(900, 1, "node", "/usr/bin/node", 500, TS + 1_000);
+        let mut second = exec_at(900, 1, "node", "/usr/bin/node", 500, ts() + 1_000);
         second["data"]["full_command"] = json!("node /opt/openclaw.mjs");
         let table = table(&[
-            exec_at(900, 1, "bash", "/bin/bash", 500, TS),
+            exec_at(900, 1, "bash", "/bin/bash", 500, ts()),
             second,
-            exec_at(900, 1, "bash", "/bin/bash", 500, TS + 2_000),
+            exec_at(900, 1, "bash", "/bin/bash", 500, ts() + 2_000),
         ]);
         assert!(
             table
-                .resolve(900, "bash", TS + 3_000, ProfileSet::embedded())
+                .resolve(900, "bash", ts() + 3_000, ProfileSet::embedded())
                 .is_none(),
             "the last exec returned to bash, so the row must not report the earlier agent image"
         );
@@ -700,18 +786,18 @@ mod tests {
 
     #[test]
     fn an_undated_ancestor_observed_after_the_child_start_is_rejected() {
-        let mut parent = snapshot(100, 1, "claude", 5_000, TS + 4_000);
+        let mut parent = snapshot(100, 1, "claude", 5_000, ts() + 4_000);
         parent["data"]
             .as_object_mut()
             .unwrap()
             .remove("start_time_ns");
         let table = table(&[
-            exec_at(200, 100, "node", "/usr/bin/node", 2_000, TS),
+            exec_at(200, 100, "node", "/usr/bin/node", 2_000, ts()),
             parent,
         ]);
         assert!(
             table
-                .resolve(200, "node", TS + 6_000, ProfileSet::embedded())
+                .resolve(200, "node", ts() + 6_000, ProfileSet::embedded())
                 .is_none(),
             "an undated ancestor observed after the child start cannot be proven older"
         );
@@ -726,8 +812,8 @@ mod tests {
                 1,
                 "node",
                 "/usr/bin/node",
-                TS + generation * 10,
-                TS + generation * 10,
+                ts() + generation * 10,
+                ts() + generation * 10,
             ));
         }
         let table = table(&events);

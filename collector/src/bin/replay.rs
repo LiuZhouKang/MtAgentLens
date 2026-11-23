@@ -2099,6 +2099,7 @@ mod tests {
             observations: Vec::new(),
             disable_patterns: false,
             classification_config: Default::default(),
+            authority: None,
             workspace_prefix: "/fixture/".into(),
             timeline: BehaviorTimeline {
                 steps: Vec::new(),

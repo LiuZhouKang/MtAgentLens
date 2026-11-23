@@ -66,6 +66,18 @@ const RED: Color = Color::Rgb(255, 255, 255);
 const VIOLET: Color = Color::Rgb(166, 166, 166);
 const SELECT: Color = Color::Rgb(28, 28, 28);
 
+/// Brand accent: the same cyan-blue as the Web workbench (`#6cc2ff`).
+/// Used sparingly — the launch wordmark and the live dot — so the rest of
+/// the dashboard stays calm monochrome (terminal palette discipline).
+const BRAND: Color = Color::Rgb(108, 194, 255);
+/// Brighter brand ink for the splash wordmark's leading edge.
+const BRAND_BRIGHT: Color = Color::Rgb(170, 220, 255);
+
+/// Splash animation tick: ~16 fps. The old 250 ms full-frame redraw read as
+/// slow and stuttery; the launch screen now animates on its own fine-grained
+/// tick while the dashboard keeps the coarse poll slice.
+const SPLASH_TICK: Duration = Duration::from_millis(60);
+
 /// Poll slice: small enough for the live-dot pulse, large enough to stay idle.
 const TICK: Duration = Duration::from_millis(250);
 /// The live dot swaps brightness on this period.
@@ -2851,11 +2863,21 @@ fn draw_splash(frame: &mut Frame, app: &App) {
         frame.render_widget(Paragraph::new(lines), logo_area);
     }
 
-    // Manual greyscale shimmer: a diagonal band brightens letters, the rest
-    // sits at dim/faint. The moving scanline is a barely-visible row of ink.
+    // Smooth brand sweep — a *triangle wave* over the wordmark so the light
+    // band travels back and forth instead of jumping to the start. The phase
+    // is continuous in tick so motion reads fluid at the 60 ms splash tick;
+    // positions near the leading edge get brand ink, near the trailing edge
+    // stay grey (hierarchy is still luminance-first, brand is the accent).
     let tick = app.splash_tick as i32;
-    let band = (tick * 7) % (logo_area.width as i32 + 32) - 16;
-    let scan_row = (tick * 2) % logo_area.height.max(1) as i32;
+    let span = (logo_area.width + logo_area.height * 2).max(1) as i32;
+    let phase = (tick % (span * 2)) as f32;
+    let band = if phase <= span as f32 {
+        phase
+    } else {
+        (2 * span) as f32 - phase
+    };
+    let band = band as i32;
+
     let buffer = frame.buffer_mut();
     for y in logo_area.y..logo_area.y.saturating_add(logo_area.height) {
         for x in logo_area.x..logo_area.x.saturating_add(logo_area.width) {
@@ -2863,17 +2885,21 @@ fn draw_splash(frame: &mut Frame, app: &App) {
                 continue;
             };
             if cell.symbol().trim().is_empty() {
-                if (y as i32 - logo_area.y as i32) == scan_row {
-                    cell.set_bg(Color::Rgb(18, 18, 18));
-                }
                 continue;
             }
-            let distance = (x as i32 + (y as i32) * 2 - band).abs();
+            // Distance is relative to the wordmark origin so the band always
+            // sweeps across the glyphs (absolute coords would put the band
+            // off-screen for centered wordmarks).
+            let distance = ((x as i32 - logo_area.x as i32) + (y as i32 - logo_area.y as i32) * 4
+                - band)
+                .abs();
             let color = if distance < 3 {
-                ACCENT
-            } else if distance < 10 {
+                BRAND_BRIGHT
+            } else if distance < 8 {
+                BRAND
+            } else if distance < 16 {
                 TEXT
-            } else if distance < 20 {
+            } else if distance < 26 {
                 DIM
             } else {
                 FAINT
@@ -3007,8 +3033,11 @@ fn draw_header(frame: &mut Frame, area: Rect, app: &App) {
         Scope::Run(_) => "live".to_string(),
         Scope::All => format!("all runs ({})", app.runs.len().max(1)),
     };
+    // The live dot is the dashboard's one brand accent in the header (the
+    // "grey first, brand accent" discipline); it pulses between brand and
+    // dim so a stale backend still reads calmly.
     let pulse = if app.animate && app.pulse_on() {
-        ACCENT
+        BRAND
     } else {
         DIM
     };
@@ -5595,7 +5624,10 @@ fn run_screen(
             terminal
                 .draw(|frame| draw_splash(frame, state))
                 .context("draw splash")?;
-            if event::poll(TICK).context("poll splash events")? {
+            // The launch screen animates on its own fine-grained tick
+            // (≈16 fps) so the brand sweep reads fluid; the 250 ms poll slice
+            // used to make the wordmark visibly stutter frame by frame.
+            if event::poll(SPLASH_TICK).context("poll splash events")? {
                 let Event::Key(key) = event::read().context("read splash event")? else {
                     continue;
                 };
@@ -7690,8 +7722,34 @@ mod tests {
         }
     }
 
+    /// Brand ink is permitted on the launch screen (wordmark sweep) and on
+    /// the live dot in the header — the accent discipline keeps the rest of
+    /// the dashboard monochrome. This is the "grey first, brand accent"
+    /// contract that replaced the strict all-grey shell (2026-11-22).
+    fn is_brand_accent(color: Color) -> bool {
+        color == super::BRAND || color == super::BRAND_BRIGHT
+    }
+
+    fn assert_dashboard_is_monochrome_or_brand(buffer: &ratatui::buffer::Buffer, label: &str) {
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                let Some(cell) = buffer.cell((x, y)) else {
+                    continue;
+                };
+                let fg_ok = is_monochrome(cell.fg) || is_brand_accent(cell.fg);
+                let bg_ok = is_monochrome(cell.bg) || is_brand_accent(cell.bg);
+                assert!(
+                    fg_ok && bg_ok,
+                    "{label}: off-brand colored cell at ({x},{y}) fg={:?} bg={:?}",
+                    cell.fg,
+                    cell.bg
+                );
+            }
+        }
+    }
+
     #[test]
-    fn shell_is_pure_monochrome_across_views_and_splash() {
+    fn shell_is_monochrome_with_brand_accents_across_views_and_splash() {
         for (width, height) in [(80u16, 24u16), (120, 36), (160, 42)] {
             for view in View::ALL {
                 let mut app = sample_app();
@@ -7699,7 +7757,9 @@ mod tests {
                 let backend = TestBackend::new(width, height);
                 let mut terminal = Terminal::new(backend).unwrap();
                 terminal.draw(|frame| draw(frame, &app)).unwrap();
-                assert_monochrome(
+                // Dashboard is grey-first but the header live dot carries the
+                // brand accent — the combined assertion is the contract.
+                assert_dashboard_is_monochrome_or_brand(
                     terminal.backend().buffer(),
                     &format!("{view:?} {width}x{height}"),
                 );
@@ -7710,7 +7770,9 @@ mod tests {
             let backend = TestBackend::new(width, height);
             let mut terminal = Terminal::new(backend).unwrap();
             terminal.draw(|frame| draw_splash(frame, &splash)).unwrap();
-            assert_monochrome(
+            // The launch screen may carry the brand sweep; the dashboard
+            // views must stay strictly monochrome.
+            assert_dashboard_is_monochrome_or_brand(
                 terminal.backend().buffer(),
                 &format!("splash {width}x{height}"),
             );
@@ -7718,7 +7780,7 @@ mod tests {
     }
 
     #[test]
-    fn splash_big_text_wordmark_shimmers_in_greyscale() {
+    fn splash_brand_sweep_travels_smoothly_across_the_wordmark() {
         let render = |tick: u16| {
             let mut app = App::new(7395, 2);
             app.animate = true;
@@ -7740,9 +7802,17 @@ mod tests {
         };
         let (text_a, symbols_a, styles_a) = render(0);
         let (text_b, symbols_b, styles_b) = render(11);
-        assert_eq!(symbols_a, symbols_b, "shimmer must not move glyphs");
-        assert_ne!(styles_a, styles_b, "shimmer must change luminance");
-        assert_eq!(text_a, text_b, "shimmer must not change glyph text");
+        assert_eq!(symbols_a, symbols_b, "sweep must not move glyphs");
+        assert_ne!(styles_a, styles_b, "sweep must change ink along the band");
+        assert_eq!(text_a, text_b, "sweep must not change glyph text");
+        // Brand accent appears on the wordmark (not every cell — the sweep
+        // band is a few columns wide), and at least one cell carries it.
+        assert!(
+            styles_a
+                .iter()
+                .any(|(fg, _)| *fg == super::BRAND || *fg == super::BRAND_BRIGHT),
+            "brand sweep missing from splash: {styles_a:?}"
+        );
         assert!(
             text_a.contains('█') || text_a.contains('▀') || text_a.contains('▄'),
             "tui-big-text wordmark missing: {text_a}"

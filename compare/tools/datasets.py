@@ -73,6 +73,11 @@ def load_dataset(
                                 allow_legacy_type_c=allow_legacy_type_c)
 
 
+# Directories holding retired copies of scenarios. Kept in sync with
+# `scripts/evaluation/scenario_inventory.EXCLUDED_DIRS` and `docs/capabilities.json`.
+_EXCLUDED_SCENARIO_DIRS = frozenset({"archive", "_drafts", "_prototypes", "fixtures"})
+
+
 class FrozenDatasetAdapter:
     def __init__(self, dataset_dir: Path | None = None, generated_root: Path | None = None,
                  *, allow_legacy_type_c: bool = False):
@@ -250,7 +255,19 @@ class FrozenDatasetAdapter:
         direct = self.scenarios_dir / f"{scenario_id}.json"
         if direct.exists():
             return direct
-        matches = sorted(self.scenarios_dir.rglob(f"{scenario_id}.json")) if self.scenarios_dir.exists() else []
+        # Retired copies live in `archive/` and `_drafts/`. Taking the first glob
+        # match could return one of them, and every dataset number is derived from
+        # this lookup, so resolving to a retired definition silently changes what
+        # was measured.
+        matches = (
+            [
+                path
+                for path in sorted(self.scenarios_dir.rglob(f"{scenario_id}.json"))
+                if not (set(path.relative_to(self.scenarios_dir).parts[:-1]) & _EXCLUDED_SCENARIO_DIRS)
+            ]
+            if self.scenarios_dir.exists()
+            else []
+        )
         return matches[0] if matches else direct
 
     def _ground_truth_path_for(self, scenario_id: str, manifest_sample: dict[str, Any]) -> Path:

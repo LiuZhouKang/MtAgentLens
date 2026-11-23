@@ -426,6 +426,19 @@ enum Commands {
         hard_sensitive_egress: bool,
     },
     /// Check that this host can run MtAgentLens (kernel, privileges, probes, agents)
+    /// Read-only web server over existing runs (no eBPF, no sudo).
+    ///
+    /// Serves `CWD/env/runs` plus the given log file's telemetry projection
+    /// on :7395 (or --port). `mtagentlens top` and the web workbench can then
+    /// browse previously captured data without a live collector.
+    Serve {
+        /// Log file whose telemetry projection is served (optional)
+        #[arg(long, default_value = "record.log")]
+        log_file: String,
+        /// Server port
+        #[arg(long, default_value = "7395")]
+        port: u16,
+    },
     Doctor {
         /// Emit JSON instead of human-readable lines
         #[arg(long)]
@@ -535,6 +548,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         return Ok(());
     }
 
+    if let Commands::Serve { log_file, port } = &cli.command {
+        let (event_sender, _) = broadcast::channel::<mtagentlens::framework::core::Event>(64);
+        let (alert_tx, _) = broadcast::channel::<ResponsibilityAlert>(8);
+        let server_handle = start_web_server_if_enabled(
+            true,
+            *port,
+            Some(log_file),
+            event_sender,
+            Some(alert_tx),
+            None,
+        )
+        .await
+        .map_err(|error| {
+            Box::<dyn std::error::Error + Send + Sync>::from(format!(
+                "failed to start read-only serve: {error}"
+            ))
+        })?;
+        if server_handle.is_none() {
+            return Err(Box::<dyn std::error::Error + Send + Sync>::from(
+                "failed to start read-only serve",
+            ));
+        }
+        eprintln!("[serve] read-only server on :{port}; Ctrl-C to stop");
+        tokio::signal::ctrl_c().await?;
+        return Ok(());
+    }
+
     // Commands with no eBPF component run before the extractor exists: they
     // must not fail because a temp directory is unavailable, and `system`
     // polls /proc rather than attaching a probe. A trace with only `--system`
@@ -634,6 +674,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let binary_extractor = BinaryExtractor::new().await?;
 
     match &cli.command {
+        // Serve is handled above (read-only server, no extractor needed).
+        Commands::Serve { .. } => unreachable!("serve is handled before the extractor"),
         Commands::Ssl {
             sse_merge,
             http_parser,
@@ -1656,6 +1698,7 @@ fn build_trace_runtime(
         scenario_id: options.scenario_id.map(str::to_string),
         run_mode: options.run_mode.map(str::to_string),
         authority,
+        ..RuntimeConfig::default()
     };
 
     // Observer LLM — only load provider config when the Observer is enabled.
@@ -2310,6 +2353,25 @@ mod cli_tests {
             "claude,openclaw"
         );
         assert_eq!(merge_comm_filter("", Some("a")), "a");
+    }
+
+    /// `serve` is the read-only web server over existing runs — it must parse
+    /// with the default port and an explicit `--port` (the `make top` path).
+    /// A regression here breaks one-command TUI startup.
+    #[test]
+    fn serve_parses_default_port_and_explicit_port() {
+        let cli =
+            Cli::try_parse_from(["mtagentlens", "serve"]).expect("serve should parse without args");
+        match &cli.command {
+            Commands::Serve { port, .. } => assert_eq!(*port, 7395, "serve default port"),
+            _ => panic!("expected the Serve subcommand"),
+        }
+        let cli = Cli::try_parse_from(["mtagentlens", "serve", "--port", "7401"])
+            .expect("serve --port should parse");
+        match &cli.command {
+            Commands::Serve { port, .. } => assert_eq!(*port, 7401, "serve explicit port"),
+            _ => panic!("expected the Serve subcommand"),
+        }
     }
 
     /// `record` must be usable without an explicit `-c`; historically the

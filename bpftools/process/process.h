@@ -29,7 +29,15 @@ enum drop_reason {
 	/* A successful send-family syscall whose socket metadata (family/peer)
 	 * was not available at sys_exit. Never silently report it as an event. */
 	DROP_SEND_META_MISSING = 3,
-	DROP_REASON_MAX = 4,
+	/* Loopback payload capture (ADR-0035): the send carried no payload
+	 * pointer, or the user buffer could not be read at sys_exit.
+	 * The metadata event still emits; the payload is dropped with a count. */
+	DROP_PAYLOAD_READ_FAILED = 4,
+	/* A successful recv-family syscall whose socket metadata was not
+	 * available at sys_exit (ADR-0039 mirror of DROP_SEND_META_MISSING).
+	 * Never silently report it as an event. */
+	DROP_RECV_META_MISSING = 5,
+	DROP_REASON_MAX = 6,
 };
 
 enum event_type {
@@ -41,6 +49,12 @@ enum event_type {
 	 * an action event and userspace only aggregates it. */
 	EVENT_TYPE_CAPTURE_LOSS = 4,
 	EVENT_TYPE_PROCESS_SNAPSHOT = 5,
+	/* Loopback plaintext HTTP payload (ADR-0035). A standalone event so the
+	 * 680-byte struct event never carries a payload buffer: adding one to
+	 * the union would expand every event and overflow the 32 MiB ring buffer
+	 * (see process.bpf.c ringbuf sizing note). These events are sparse
+	 * (loopback traffic only) and carry the full HTTP plaintext. */
+	EVENT_TYPE_NETWORK_PAYLOAD = 6,
 };
 
 /* What a NETWORK_OPERATION event describes. */
@@ -52,6 +66,10 @@ enum net_op_kind {
 	/* write(2)/writev(2) on a connected socket. libuv/Node and OpenSSL's
 	 * socket BIO use this path, so send-family coverage alone misses them. */
 	NET_OP_SOCKET_WRITE = 4,
+	/* recv(2)/recvfrom(2)/recvmsg(2) on a connected socket (ADR-0039).
+	 * The peer is resolved from the socket; the userspace buffer is staged
+	 * at enter and emitted at exit when the peer is loopback. */
+	NET_OP_RECV = 5,
 };
 
 /* Where a NETWORK_SEND peer came from. 0 means no peer was recoverable and the
@@ -83,6 +101,12 @@ struct net_op_data {
 	int sockfd;              /* -1 when the syscall did not carry an fd */
 	unsigned int len;        /* requested payload bytes (0 when unknown) */
 	unsigned char peer_source; /* enum net_peer_source */
+	/* Userspace payload pointer for a send-family syscall whose socket is a
+	 * loopback AF_INET peer (ADR-0035). Captured at sys_enter from the
+	 * syscall args, read at sys_exit after the send completed. The entry
+	 * stays inside the 680-byte struct event budget — union members share
+	 * MAX_FILENAME_LEN bytes, and this pointer is 4 bytes on x86-64. */
+	unsigned long long payload_ptr; /* nonzero when a loopback send is pending */
 };
 
 /* What a FILE_OPERATION event describes.
@@ -154,6 +178,49 @@ struct event {
 	};
 	bool exit_event;
 	struct pid_namespace_context pid_namespace;
+};
+
+/* Loopback plaintext HTTP payload event (ADR-0035).
+ *
+ * Emitted only for AF_INET/AF_INET6 sends to a loopback peer. It reuses the
+ * first fields of struct event so userspace can route it by type without
+ * guessing; `buf` carries the HTTP plaintext (request line + headers + body
+ * prefix), `buf_size` the copied length. MAX_PAYLOAD_LEN is a compile-time
+ * constant so bpf_ringbuf_reserve can size the entry statically, exactly like
+ * tls_capture's MAX_BUF_SIZE.
+ */
+#define MAX_PAYLOAD_LEN 8192
+
+struct payload_event {
+	/* Must stay byte-identical to struct event through `comm` so userspace
+	 * can cast this to `const struct event *` and read the shared header
+	 * (type, timestamp, comm, …) without layout drift — the same reason the
+	 * header is the single source of truth for struct event. Only the fields
+	 * after `comm` are payload-specific; buf stays last like tls_capture. */
+	enum event_type type;
+	int pid;
+	int ppid;
+	unsigned exit_code;
+	unsigned long long duration_ns;
+	unsigned long long timestamp_ns;
+	unsigned long long start_time_ns;
+	unsigned long long parent_start_time_ns;
+	long long syscall_ret;
+	bool syscall_completed;
+	int pgid;
+	char comm[TASK_COMM_LEN];
+	unsigned short family;
+	unsigned short port;
+	unsigned int addr;      /* IPv4 loopback peer, network byte order */
+	unsigned int len;       /* requested bytes (may exceed buf_size) */
+	unsigned int buf_size;  /* bytes actually copied into buf */
+	/* Direction of the captured payload (ADR-0039): false = request (send
+	 * path), true = response (recv path). Userspace needs this to pair
+	 * request and response bodies for HTTP stream reassembly. */
+	bool recv_dir;
+	/* Dropped when a payload carried no buffer pointer or the user read
+	 * failed; counted at the drop site, never fabricated. */
+	unsigned char buf[MAX_PAYLOAD_LEN];
 };
 
 /* Diagnostic sample for a successful send-family syscall whose socket

@@ -37,7 +37,7 @@ def main(argv=None):
     if not args.execute:
         print(json.dumps({'execute':False,'repeats':3,'scope':'C1 workload outside main timing'}))
         return 0
-    env=experiment.load_vendor_env(ROOT/'env/config/vendors/deepseek/claude.env')
+    env=experiment.load_vendor_env(ROOT/'env/config/vendors/magpie/claude.env')
     driver.verify_manifest(plan,env)
     output=study/'diagnostics'
     output.mkdir(mode=0o700)

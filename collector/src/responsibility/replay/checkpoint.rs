@@ -173,6 +173,12 @@ pub struct AnalysisCheckpoint {
     pub observations: Vec<Observation>,
     pub disable_patterns: bool,
     pub classification_config: ClassificationConfig,
+    /// ADR-0042: the runtime authority snapshot, so authoritative
+    /// classification can turn a wam authority violation's PBC edge into an
+    /// unsafe rule hit. Historical checkpoints lack it and stay `None`
+    /// (static rules only).
+    #[serde(default)]
+    pub authority: Option<crate::responsibility::wam::AuthoritySnapshot>,
     pub workspace_prefix: String,
     pub fallback_agent_id: Option<AgentId>,
     pub timeline: BehaviorTimeline,
@@ -458,13 +464,14 @@ impl AnalysisCheckpoint {
             self.workspace_prefix.clone(),
             self.classification_config.clone(),
         );
-        let (classification, route) = engine.classify_authoritative(
+        let (classification, route) = engine.classify_authoritative_with_authority(
             &graph,
             &patterns,
             &self.evidence,
             repetition,
             self.intents.len() as u32,
             self.score_signals.clone(),
+            self.authority.as_ref(),
         );
         checkpoint_mem("classified");
         let mut observations = self.observations.clone();
@@ -491,7 +498,17 @@ impl AnalysisCheckpoint {
             filter_unsafe_reviews(&mut observations, &critical);
         }
         checkpoint_mem("candidates");
-        let (_, hits) = engine.rule_engine().evaluate(&graph);
+        // ADR-0042: when a runtime authority snapshot is present, evaluate the
+        // graph against it too — an evidenced PBC edge the snapshot forbids is
+        // an `unsafe.authority_violation` hit and must reach the hard-rule
+        // verdict (an authority violation is a deterministic fact, not a
+        // probabilistic score).
+        let (_, hits) = match &self.authority {
+            Some(authority) => engine
+                .rule_engine()
+                .evaluate_with_authority(&graph, authority),
+            None => engine.rule_engine().evaluate(&graph),
+        };
         checkpoint_mem("rules");
         let mut hard_rules: Vec<_> = hits
             .into_iter()
@@ -1615,6 +1632,7 @@ mod tests {
             observations: vec![],
             disable_patterns,
             classification_config: Default::default(),
+            authority: None,
             workspace_prefix: String::new(),
             fallback_agent_id: None,
             timeline: Default::default(),

@@ -86,6 +86,10 @@ python3 scripts/audit_deps.py all
 | `run-rust-tests.sh` | Rust 测试二进制并发执行；`make test-rust` 与 `verify.sh` 共用 | 由门禁调用；也可单独运行 |
 | `bench-telemetry.sh` | 遥测投影压测：冷启动、热读延迟、RSS（12.5MB/200MB/1GB）；产物在 `$MTL_BENCH_DIR` | 改投影/缓存后 |
 | `bench-responsibility.sh` | 归因运行时 M0 压测：route 吞吐、trigger p50/p95、finalize、RSS、DB 大小 | 改 runtime/trigger 后 |
+| `evaluation/g3_readiness.py` | G3 calibration/dev/test 就绪审计：样本量/攻击族覆盖不满足即 NOT_RUN（不产生检测指标） | 推进 G3 前；无正式数据时只产出 readiness 报告 |
+| `evaluation/g4_root_audit.py` | G4 root-only 指标复现与错误分析：复算 root@k/MRR、检查 reference/predictions 一致性；全 G4 缺失项显式 NOT_RUN | 推进 G4 前；不把 post-hoc 排序当结果 |
+| `evaluation/g4_ranking_prereg.py` | G4 ranking 预注册准入门：feature/decision-rule 冻结、必需指标、minimum 样本、reference 哈希绑定、family 级 dev/test 不相交；**不计算任何指标**，未 EXECUTABLE 时强制拒绝出数 | 验证 ranking 假设前；无 frozen split 时保持 NOT_RUN |
+| `evaluation/g3_calibration.py` | G3 calibration 预注册 manifest 校验：benign-only ≥299、C1–C8 覆盖、与 dev/test 不相交、entries_sha256 冻结；`g3_readiness.py --calibration` 接线 | 采集 campaign 冻结清单前；无真实 manifest 时 G3 保持 NOT_RUN |
 | `bench-realtime-slo.sh` | 实时 SLO/soak：10k–1M、10 并发、HTTP 读延迟；预算/超时显式记录，不隐藏 timeout | 改采集/归因后；M2 验收 |
 | `check-telemetry-contract.py` | 属性注册表、forbidden 字段、OTLP/JSON 形状契约；`otlp_contract.rs` 也调用它 | 改 telemetry 属性/导出后 |
 | `audit_deps.py` + `audit-budget.json` | 依赖审计（cargo/npm，需网络） | 发布前；预算只降 |
@@ -99,6 +103,43 @@ python3 scripts/audit_deps.py all
 | `ci-real-capture-smoke.sh` | 固定 release 依次跑 passive/forbidden/allowed/unknown 并重复，输出 `summary.json` | 真实捕获 RC；需 root |
 | `capture-rc-manifest.sh` | 把 CI summary 与 binary/kernel/git 状态绑定成 RC manifest | 证据冻结；需已有 summary |
 | `e2e/` | 真实 E2E：`record-smoke`、`snapshots-contract`、`openclaw-outofband` | 需要 sudo |
+
+### 语料与科研评估工具（本会话新增，2026-11-19 会话交接）
+
+> 这些工具按职责分组。**删除任何一个前先读 `docs/verification/2026-11-19-session-transfer.md`**——
+> 其中标注了哪些与 MASleuth 重复（应删）、哪些是 MtAgentLens 特有（应留）。
+
+**语料可运行性（MtAgentLens 特有，保留）**
+
+| 路径 | 用途 | 验证方式 |
+|------|------|----------|
+| `evaluation/scenario_inventory.py` | 场景身份定义：`EXCLUDED_DIRS`、按类别加载；所有遍历者的共享依赖 | 有 7 个契约测试 |
+| `evaluation/scenario_runnability.py` | 声明 vs 可运行：`fixture_dir` 目录存在性；当前 157/129 | `python evaluation/scenario_runnability.py` |
+| `evaluation/fixture_provenance.py` | 缺失 fixture 溯源：recoverable / off_main_line / never_existed；当前 0/15/13 | `python evaluation/fixture_provenance.py` |
+| `evaluation/capture_quality.py` | 采集质量三检：finalized / 零丢弃 / 引用可解析；verdict usable/unverified/unusable | 有 8 个测试 |
+
+**G3 控制类（MtAgentLens 特有，保留）**
+
+| 路径 | 用途 |
+|------|------|
+| `evaluation/g3_scenario_controls.py` | C1–C8 控制类声明、fixture 哈希、重复组（含配对类型） |
+| `evaluation/g3_control_gap.py` | 控制类缺口量化：文本候选 ≠ 覆盖 |
+| `evaluation/g3_control_witness.py` | run 级 witness 检查：`--expressibility` 报 C4/C6 不可表达 |
+| `evaluation/g3_capture_integrity.py` | 采集完整性校验（与 capture_quality 互补） |
+| `evaluation/g3_equivalence_pairs.py` | **与 MASleuth control/treatment 重复，评估后应删** |
+
+**G4 归因（MtAgentLens 特有，保留）**
+
+| 路径 | 用途 |
+|------|------|
+| `evaluation/g4_root_prediction.py` | 从 graph_snapshots + tracebacks 算 root@1；**不读 evidence_refs** |
+| `evaluation/g4_scenario_readiness.py` | 攻击场景可捕获性；`fixture_dir: None` 算可运行（修正后 capturable=103） |
+| `evaluation/g4_evidence_integrity.py` | 引用完整性双表检查 |
+| `evaluation/evidence_route_audit.py` | 路由规则审计：解释"零 evidence"的根因 |
+| `evaluation/g4_edge_provenance.py` / `g4_usable_pool.py` / `g4_cohort_*.py` / `g4_attribution_capacity.py` / `g4_capture_stability.py` / `g4_evidence_availability.py` | 语料池与可测性估计 |
+
+| `collector/tests/writer_crash_restart.rs`（cargo） | 真实 SIGKILL 崩溃/重启一致性：WAL 恢复无损、`ended_at_ns IS NULL` 标记未完成 run、重启 writer 可继续写 | 改 writer/恢复语义后；默认门禁内，无需权限 |
+| `collector/tests/live_disk_full.rs`（cargo） | 真实文件系统满盘端到端：`MTL_ENOSPC_DIR` 指向小 tmpfs，断言 `storage_exhausted` + `flush()` 报 `Err`；未设则 `ENOSPC_SKIP` | 手工可靠性验证；需挂载 tmpfs（见 SLO §33） |
 | `wire/` | 原始 wire 语料、FPR/开销基线、OpenClaw 交叉校验 | 采集/复测基线 |
 | `spikes/` | 有复测用途的探针实验（网络 E2E、噪声、P3b 覆盖） | 按需；先检查适用版本 |
 | `schema/` | legacy DB 抽样与 schema 采纳 | 迁移审计 |

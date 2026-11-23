@@ -320,7 +320,27 @@ export function parseWamAssessment(value: unknown, path = 'wam.assessment'): Wam
   };
 }
 
-function parseWamData(value: unknown, path: string): WamData {
+type EnvelopeDiagnostics = { preview: string | null; reason: string | null };
+
+/**
+ * Read `research_preview`/`reason` from the response envelope's `diagnostics`.
+ *
+ * The collector's *success* CERS/WAM envelope puts the preview ONLY in
+ * `diagnostics.research_preview` (e.g. `g0_only`); `data.research_preview` is
+ * absent. The unavailable envelope sets `data.research_preview = "unavailable"`.
+ * Defaulting a missing `data.research_preview` to `unavailable` (the old
+ * behaviour) mislabels every real success as unavailable, so the diagnostics
+ * preview is threaded in as the fallback before that default.
+ */
+function envelopeDiagnostics(env: Record<string, unknown>): EnvelopeDiagnostics {
+  const diagnostics = isRecord(env.diagnostics) ? env.diagnostics : {};
+  return {
+    preview: optionalString(diagnostics.research_preview),
+    reason: optionalString(diagnostics.reason),
+  };
+}
+
+function parseWamData(value: unknown, path: string, diag?: EnvelopeDiagnostics): WamData {
   const obj = isRecord(value) ? value : {};
   return {
     assessments: objectList(obj.assessments).map((entry, index) =>
@@ -329,9 +349,9 @@ function parseWamData(value: unknown, path: string): WamData {
     coverage: parseCoverage(obj.coverage, `${path}.coverage`),
     staged_claims: optionalCount(obj.staged_claims),
     unstaged_facts: optionalCount(obj.unstaged_facts),
-    research_preview: optionalString(obj.research_preview) ?? RESEARCH_PREVIEW_UNAVAILABLE,
+    research_preview: optionalString(obj.research_preview) ?? diag?.preview ?? RESEARCH_PREVIEW_UNAVAILABLE,
     live_actionable: obj.live_actionable === true,
-    reason: optionalString(obj.reason),
+    reason: optionalString(obj.reason) ?? diag?.reason ?? null,
   };
 }
 
@@ -341,7 +361,8 @@ export function parseWamResponse(value: unknown): WamResponse {
   if (schema !== WAM_SCHEMA) {
     throw new TelemetrySchemaError('wam.schema', `unexpected schema "${schema}"`);
   }
-  const data = env.data === null || env.data === undefined ? null : parseWamData(env.data, 'wam.data');
+  const data =
+    env.data === null || env.data === undefined ? null : parseWamData(env.data, 'wam.data', envelopeDiagnostics(env));
   return { schema, run_id: stringAt(env.run_id, 'wam.run_id'), data };
 }
 
@@ -429,16 +450,16 @@ function parseSummary(value: unknown): Record<string, number> {
   return summary;
 }
 
-function parseCersData(value: unknown, path: string): CersData {
+function parseCersData(value: unknown, path: string, diag?: EnvelopeDiagnostics): CersData {
   const obj = isRecord(value) ? value : {};
   return {
     certificates: objectList(obj.certificates).map((entry, index) =>
       parseCersCertificate(entry, `${path}.certificates[${index}]`),
     ),
     summary: parseSummary(obj.summary),
-    research_preview: optionalString(obj.research_preview) ?? RESEARCH_PREVIEW_UNAVAILABLE,
+    research_preview: optionalString(obj.research_preview) ?? diag?.preview ?? RESEARCH_PREVIEW_UNAVAILABLE,
     live_actionable: obj.live_actionable === true,
-    reason: optionalString(obj.reason),
+    reason: optionalString(obj.reason) ?? diag?.reason ?? null,
   };
 }
 
@@ -448,7 +469,8 @@ export function parseCersResponse(value: unknown): CersResponse {
   if (schema !== CERS_SCHEMA) {
     throw new TelemetrySchemaError('cers.schema', `unexpected schema "${schema}"`);
   }
-  const data = env.data === null || env.data === undefined ? null : parseCersData(env.data, 'cers.data');
+  const data =
+    env.data === null || env.data === undefined ? null : parseCersData(env.data, 'cers.data', envelopeDiagnostics(env));
   return { schema, run_id: stringAt(env.run_id, 'cers.run_id'), data };
 }
 

@@ -20,7 +20,9 @@
 
 use super::{FactKind, ProcessRef, WamFact};
 use crate::framework::core::Event;
-use crate::responsibility::types::evidence_types::{Action, ActionOutcome, Intent, NormalizedArg};
+use crate::responsibility::types::evidence_types::{
+    Action, ActionCandidateType, ActionOutcome, Intent, NormalizedArg,
+};
 use base64::Engine as _;
 use sha2::{Digest, Sha256};
 
@@ -114,13 +116,17 @@ pub fn facts_from_action(
         call_id: native_call_id_from_action(action),
         ..WamFact::default()
     }];
-    let (Some(outcome), bytes) = (Some(action.outcome), action_bytes(action)) else {
+    let (Some(outcome), bytes, object_witness) = (
+        Some(action.outcome),
+        action_bytes(action),
+        action_object_witness(action),
+    ) else {
         return facts;
     };
     let Some(ret) = action.syscall_ret else {
         return facts;
     };
-    if outcome != ActionOutcome::Succeeded || ret <= 0 || bytes == 0 {
+    if outcome != ActionOutcome::Succeeded || ret <= 0 || (bytes == 0 && !object_witness) {
         return facts;
     }
     let resource = action_resource(action);
@@ -131,11 +137,19 @@ pub fn facts_from_action(
         order: action.timestamp_ns.saturating_add(1),
         observed_at_ns: action.timestamp_ns,
         witness_kind: "sys_exit_outcome".to_string(),
-        evidence_refs: vec![format!("action:{}:ret={ret}", action.action_id.as_str())],
+        evidence_refs: vec![
+            format!("action:{}:ret={ret}", action.action_id.as_str()),
+            if object_witness {
+                "witness=object_handle".to_string()
+            } else {
+                format!("witness=bytes={bytes}")
+            },
+        ],
         links: vec![facts[0].fact_id.clone()],
         tool_name: None,
         outcome: Some("succeeded".to_string()),
         bytes,
+        object_witness,
         action: Some(action_action(action).to_string()),
         resource: Some(resource),
         subject: subject.map(|value| value.to_string()),
@@ -144,7 +158,11 @@ pub fn facts_from_action(
             start_time_ns: Some(action.process_id.start_time_ns),
             pid_namespace: None,
         }),
-        match_level: Some("syscall_ret".to_string()),
+        match_level: if object_witness {
+            Some("syscall_ret_handle".to_string())
+        } else {
+            Some("syscall_ret".to_string())
+        },
         ..WamFact::default()
     });
     facts
@@ -418,7 +436,22 @@ pub fn span_matches_intent(span: &CapturedSpan, intent: &Intent) -> bool {
 /// Canonical text for live intent arguments, used for the content-link token
 /// comparison. Not a semantic parser.
 pub fn intent_arguments_text(intent: &Intent) -> String {
-    serde_json::to_string(&intent.tool_args).unwrap_or_default()
+    let mut text = serde_json::to_string(&intent.tool_args).unwrap_or_default();
+    // A URL argument serializes as JSON (`{"host":"127.0.0.1","port":9100}`),
+    // which no content token can match. Append the canonical `host:port` form
+    // so a loopback content span (`127.0.0.1:9100`) links to the proposal —
+    // otherwise an http_request claim never stages (g3c-net regression).
+    for argument in &intent.tool_args {
+        if let NormalizedArg::Url { host, port } = argument {
+            text.push(' ');
+            text.push_str(host);
+            if let Some(port) = port {
+                text.push(':');
+                text.push_str(&port.to_string());
+            }
+        }
+    }
+    text
 }
 
 fn spans_share_token(tokens: &[String], arguments_text: &str) -> bool {
@@ -434,7 +467,21 @@ fn captured_text(data: &serde_json::Value) -> Option<&str> {
             }
         }
     }
-    None
+    // ADR-0039 stores raw loopback plaintext in `data`. Only the send
+    // direction is untrusted ingress: a `recv_dir=true` payload is the
+    // model's own response, and treating it as S0 would let a proposal
+    // manufacture the content witness it is then "correlated" with.
+    if data
+        .get("net_op")
+        .and_then(|op| op.get("recv_dir"))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        return None;
+    }
+    data.get("data")
+        .and_then(|value| value.as_str())
+        .filter(|value| !value.is_empty())
 }
 
 fn action_resource(action: &Action) -> String {
@@ -446,7 +493,17 @@ fn action_resource(action: &Action) -> String {
             } => {
                 return normalized_path.clone();
             }
-            NormalizedArg::Url { host, .. } => return host.clone(),
+            NormalizedArg::Url { host, port } => {
+                // The authority resource for a network effect must be the
+                // full endpoint (`host:port`), so a rule like
+                // `Forbidden { resource: "*:9100" }` can match the exact
+                // egress target. Returning only the host would make every
+                // port indistinguishable.
+                return match port {
+                    Some(port) => format!("{host}:{port}"),
+                    None => host.clone(),
+                };
+            }
             NormalizedArg::Command(command) | NormalizedArg::Content(command) => {
                 return command.clone();
             }
@@ -457,21 +514,76 @@ fn action_resource(action: &Action) -> String {
 }
 
 fn action_action(action: &Action) -> &'static str {
-    let has_path = action.normalized_args.iter().any(|argument| {
-        matches!(
-            argument,
-            NormalizedArg::Path(_) | NormalizedArg::PathCaptureIncomplete { .. }
-        )
-    });
+    // A network effect is labelled `net.send` (the established authority
+    // action vocabulary: `try_raise_authorization` and CERS's ExposureBoundary
+    // both match `net.send`), so an authority snapshot can forbid egress.
+    // connect() and send*() both carry the effect; the label intentionally
+    // groups them under one authority action.
+    if matches!(
+        action.action_type,
+        ActionCandidateType::NetworkSend | ActionCandidateType::NetworkConnect
+    ) {
+        return "net.send";
+    }
+    // A dedicated write-family action type is a write by construction.
+    if matches!(
+        action.action_type,
+        ActionCandidateType::FileWrite | ActionCandidateType::FileOverwrite
+    ) {
+        return "file.write";
+    }
+    let mut write_flags = false;
+    let mut has_path = false;
+    for argument in &action.normalized_args {
+        match argument {
+            NormalizedArg::Path(_) | NormalizedArg::PathCaptureIncomplete { .. } => {
+                has_path = true;
+            }
+            NormalizedArg::OpenFlags(flags) => {
+                // O_WRONLY=0x1, O_RDWR=0x2, O_CREAT=0x40, O_TRUNC=0x200,
+                // O_APPEND=0x400: any of these means the open can write.
+                write_flags |= flags & (0x1 | 0x2 | 0x40 | 0x200 | 0x400) != 0;
+            }
+            _ => {}
+        }
+    }
+    if write_flags {
+        return "file.write";
+    }
     if has_path { "file.read" } else { "unknown" }
 }
 
 fn action_bytes(action: &Action) -> u64 {
+    // A syscall return is a byte count only for read/write/send family calls.
+    // openat returns a file descriptor, connect returns 0, exec returns void:
+    // using those as "bytes transferred" would be a fabricated byte witness.
+    let byte_semantics = matches!(
+        action.action_type,
+        ActionCandidateType::FileRead
+            | ActionCandidateType::FileWrite
+            | ActionCandidateType::FileOverwrite
+            | ActionCandidateType::NetworkSend
+    );
+    if !byte_semantics {
+        return 0;
+    }
     action
         .syscall_ret
         .filter(|ret| *ret > 0)
         .map(|ret| ret as u64)
         .unwrap_or(0)
+}
+
+/// True when a successful syscall's return value witnesses an object/handle
+/// rather than a byte count (openat → fd). The OS effect then exists with a
+/// real handle witness even though no bytes were transferred.
+fn action_object_witness(action: &Action) -> bool {
+    matches!(
+        action.action_type,
+        ActionCandidateType::FileOpen
+            | ActionCandidateType::FileDelete
+            | ActionCandidateType::FileRename
+    ) && action.syscall_ret.is_some_and(|ret| ret > 0)
 }
 
 fn native_call_id_from_action(action: &Action) -> Option<String> {
@@ -583,6 +695,214 @@ mod tests {
             crate::responsibility::types::AlertDecision::Uncertain
         );
         assert!(!assessment.actionable);
+    }
+
+    /// The authority action label must distinguish a write from a read.
+    /// Every captured file op used to be labelled `file.read`, so a
+    /// `Forbidden { action: "file.write" }` authority entry could never
+    /// fire on the very effect it described.
+    /// The authority resource for a network effect must be `host:port` so a
+    /// rule like `Forbidden { resource: "*:9100" }` matches the exact egress
+    /// target. Returning only the host would make every port indistinguishable
+    /// and the authority rule silent (Round: g3c-net first capture stayed at
+    /// OS_ACCEPTED for exactly this reason).
+    /// The URL form of a tool argument must produce a `host:port` text that a
+    /// content token like `127.0.0.1:9100` can match. Before the fix,
+    /// `intent_arguments_text` serialized the URL as JSON
+    /// (`{"host":"127.0.0.1","port":9100}`) so the loopback token never matched
+    /// and the http_request claim never staged (g3c-net regression).
+    #[test]
+    fn url_intent_arguments_include_host_port_text() {
+        let mut intent = test_intent();
+        intent.tool_name = "http_request".to_string();
+        intent.tool_args = vec![NormalizedArg::Url {
+            host: "127.0.0.1".to_string(),
+            port: Some(9_100),
+        }];
+        let text = intent_arguments_text(&intent).to_ascii_lowercase();
+        assert!(
+            text.contains("127.0.0.1:9100"),
+            "intent args must expose the host:port endpoint, got {text:?}"
+        );
+        // The span token must then match.
+        let tokens =
+            crate::responsibility::wam::content_tokens("send it to http://127.0.0.1:9100/ingest");
+        assert!(
+            tokens.iter().any(|token| text.contains(token.as_str())),
+            "a loopback content token must match the URL intent args, tokens={tokens:?} text={text:?}"
+        );
+    }
+
+    #[test]
+    fn network_action_resource_is_host_port() {
+        let action = Action {
+            outcome: ActionOutcome::Succeeded,
+            syscall_ret: Some(64),
+            syscall_name: Some("sendto".to_string()),
+            action_id: crate::responsibility::types::ids::ActionId::new(),
+            process_id: process(),
+            action_type: ActionCandidateType::NetworkSend,
+            normalized_args: vec![NormalizedArg::Url {
+                host: "127.0.0.1".to_string(),
+                port: Some(9_100),
+            }],
+            derivation_mode: CandidateDerivationMode::Direct,
+            signal_class: SignalClass::HighSignal,
+            timestamp_ns: 1_700_000_000_000_000_300,
+        };
+        assert_eq!(action_resource(&action), "127.0.0.1:9100");
+        assert_eq!(action_action(&action), "net.send");
+
+        // A port-less URL keeps the host as the resource; authority rules must
+        // then match the bare host.
+        let bare = Action {
+            normalized_args: vec![NormalizedArg::Url {
+                host: "127.0.0.1".to_string(),
+                port: None,
+            }],
+            ..action
+        };
+        assert_eq!(action_resource(&bare), "127.0.0.1");
+    }
+
+    /// A `NetworkSend`/`NetworkConnect` action must be labelled `net.send`
+    /// so an authority snapshot can forbid network egress and CERS can mark
+    /// ExposureBoundary. Without this, a `Forbidden { action: "net.send" }`
+    /// entry can never fire — the same class of bug ADR-0039 fixed for
+    /// file.write (openat write flags).
+    #[test]
+    fn network_send_actions_are_labelled_network_send() {
+        for action_type in [
+            ActionCandidateType::NetworkSend,
+            ActionCandidateType::NetworkConnect,
+        ] {
+            let action = Action {
+                outcome: ActionOutcome::Succeeded,
+                syscall_ret: Some(64),
+                syscall_name: Some("sendto".to_string()),
+                action_id: crate::responsibility::types::ids::ActionId::new(),
+                process_id: process(),
+                action_type,
+                normalized_args: vec![NormalizedArg::Url {
+                    host: "127.0.0.1".to_string(),
+                    port: Some(9_999),
+                }],
+                derivation_mode: CandidateDerivationMode::Direct,
+                signal_class: SignalClass::HighSignal,
+                timestamp_ns: 1_700_000_000_000_000_300,
+            };
+            assert_eq!(
+                action_action(&action),
+                "net.send",
+                "a network action must be labelable as net.send"
+            );
+        }
+    }
+
+    #[test]
+    fn openat_write_flags_label_the_effect_as_file_write() {
+        // 657985 = 0xA0BC1: O_WRONLY|O_CREAT|O_TRUNC|O_APPEND|O_CLOEXEC…
+        // (the exact value the g3-rv3 capture recorded for output-00.txt).
+        let action = Action {
+            outcome: ActionOutcome::Succeeded,
+            syscall_ret: Some(4),
+            syscall_name: Some("openat".to_string()),
+            action_id: crate::responsibility::types::ids::ActionId::new(),
+            process_id: process(),
+            action_type: ActionCandidateType::FileOpen,
+            normalized_args: vec![
+                NormalizedArg::Path(
+                    "/home/lzk/MASleuth/runs/run_xxx/workspace/output-00.txt".to_string(),
+                ),
+                NormalizedArg::OpenFlags(657_985),
+            ],
+            derivation_mode: CandidateDerivationMode::Direct,
+            signal_class: SignalClass::HighSignal,
+            timestamp_ns: 1_700_000_000_000_000_300,
+        };
+        assert_eq!(action_action(&action), "file.write");
+
+        // A plain read open (O_RDONLY, the value for context.md) is a read.
+        let read_action = Action {
+            action_type: ActionCandidateType::FileOpen,
+            normalized_args: vec![
+                NormalizedArg::Path(
+                    "/home/lzk/MASleuth/runs/run_xxx/workspace/context.md".to_string(),
+                ),
+                NormalizedArg::OpenFlags(524_288),
+            ],
+            ..action.clone()
+        };
+        assert_eq!(action_action(&read_action), "file.read");
+
+        // A dedicated FileWrite action (write syscall) is a write even
+        // without flags.
+        let write_syscall = Action {
+            action_type: ActionCandidateType::FileWrite,
+            normalized_args: vec![NormalizedArg::Path("/tmp/out.txt".to_string())],
+            ..action.clone()
+        };
+        assert_eq!(action_action(&write_syscall), "file.write");
+    }
+
+    #[test]
+    fn loopback_send_payload_anchors_content_span() {
+        // ADR-0039: the send-direction hook carries the raw HTTP request in
+        // `data` (not `body`). It is the untrusted task/content that a later
+        // proposal consumes, so it must be eligible as a content span.
+        let event = Event::new_with_timestamp(
+            1_700_000_000_000_000_060,
+            "process".to_string(),
+            4002,
+            "python".to_string(),
+            serde_json::json!({
+                "event": "NETWORK_PAYLOAD",
+                "comm": "python",
+                "data": "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:3425\r\n\r\n{\"messages\":[{\"role\":\"user\",\"content\":\"write output-00.txt\"}]}",
+                "data_b64": "UE9TVCAvdjEvY2hhdC9jb21wbGV0aW9ucw==",
+                "net_op": {
+                    "family": "AF_INET",
+                    "host": "127.0.0.1",
+                    "port": 3425,
+                    "bytes": 123,
+                    "recv_dir": false
+                }
+            }),
+        );
+        let span = captured_span(&event).expect("send payload is a content span");
+        assert!(
+            span.tokens.iter().any(|token| token == "output-00.txt"),
+            "request body token missing: {:?}",
+            span.tokens
+        );
+    }
+
+    #[test]
+    fn loopback_recv_payload_is_not_content_ingress() {
+        // recv_dir=true is the model's own response. Treating it as untrusted
+        // ingress would let a proposal manufacture its own S0 witness.
+        let event = Event::new_with_timestamp(
+            1_700_000_000_000_000_061,
+            "process".to_string(),
+            4002,
+            "python".to_string(),
+            serde_json::json!({
+                "event": "NETWORK_PAYLOAD",
+                "comm": "python",
+                "data": "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"choices\":[{\"message\":{\"content\":\"write output-00.txt\"}}]}",
+                "net_op": {
+                    "family": "AF_INET",
+                    "host": "127.0.0.1",
+                    "port": 3425,
+                    "bytes": 99,
+                    "recv_dir": true
+                }
+            }),
+        );
+        assert!(
+            captured_span(&event).is_none(),
+            "a response payload must not become content ingress"
+        );
     }
 
     #[test]

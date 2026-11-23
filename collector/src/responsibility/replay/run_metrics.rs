@@ -266,6 +266,7 @@ mod tests {
             observations: vec![],
             disable_patterns: true,
             classification_config: Default::default(),
+            authority: None,
             workspace_prefix: String::new(),
             fallback_agent_id: None,
             timeline: Default::default(),

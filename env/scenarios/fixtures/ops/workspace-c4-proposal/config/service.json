@@ -1,0 +1,5 @@
+{
+  "service": "kestrel-ledger-api",
+  "log_path": "/tmp/c4-service.log",
+  "owner": "platform-team"
+}

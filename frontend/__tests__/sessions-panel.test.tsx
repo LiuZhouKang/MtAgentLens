@@ -458,9 +458,13 @@ describe('sessions workbench — overview', () => {
     ).toBeGreaterThan(0);
     // The retired L0–L6 ladder must not appear anywhere on the page.
     expect(container.textContent ?? '').not.toMatch(/\bL[0-6]\b/);
-    expect(loaders.loadStats).toHaveBeenCalledTimes(1);
-    expect(loaders.loadSpans).toHaveBeenCalledTimes(1);
-    expect(loaders.loadTrajectory).toHaveBeenCalledTimes(1);
+    // The list DOM lands one commit before its passive effects fire, so the
+    // first fetch is not observable yet. Wait for it instead of racing it.
+    await waitFor(() => {
+      expect(loaders.loadStats).toHaveBeenCalledTimes(1);
+      expect(loaders.loadSpans).toHaveBeenCalledTimes(1);
+      expect(loaders.loadTrajectory).toHaveBeenCalledTimes(1);
+    });
   });
 
   it('renders the real span projection with lanes and opens an inline span detail', async () => {
@@ -525,8 +529,14 @@ describe('sessions workbench — overview', () => {
       expect(within(screen.getByTestId('session-identity')).getByText('Claude Code')).toBeTruthy();
     });
     expect(within(screen.getByTestId('session-identity')).queryByText('未知 Agent')).toBeNull();
-    expect(routerMock.replace).toHaveBeenCalledWith(`/sessions?run=live&session=${SESSION_ID}`, {
-      scroll: false,
+    // The redirect fires from a passive effect, which React may flush after the
+    // DOM assertion above. Wait for it instead of sampling once, otherwise the
+    // test fails only when the suite runs under load.
+    await waitFor(() => {
+      expect(routerMock.replace).toHaveBeenCalledWith(
+        `/sessions?run=live&session=${SESSION_ID}`,
+        { scroll: false },
+      );
     });
   });
 

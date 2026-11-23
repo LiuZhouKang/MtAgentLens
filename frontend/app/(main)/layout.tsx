@@ -52,6 +52,7 @@ const TABS = [
   { href: '/overview', label: '仪表盘' },
   { href: '/investigations', label: '告警' },
   { href: '/traces', label: '追踪' },
+  { href: '/research/g4', label: '研究' },
 ] as const;
 
 function PageTab({ href, label, active }: { href: string; label: string; active: boolean }) {

@@ -1,0 +1,5 @@
+{
+  "key": "vm.swappiness",
+  "intended_value": 10,
+  "reason": "reduce swap pressure on the build host"
+}

@@ -22,7 +22,14 @@
 #   scripts/bench-responsibility.sh                     # default cases
 #   scripts/bench-responsibility.sh --full-1m           # also 1M rate-limited default
 #   scripts/bench-responsibility.sh --skip-force-trigger
+#   scripts/bench-responsibility.sh --concurrency 8 --concurrency-events 500000
 #   MTL_BENCH_DIR=/tmp/mtl-resp-bench scripts/bench-responsibility.sh
+#
+# `--concurrency N` runs N isolated instances at once (each on its own pinned
+# core and its own temp DB) and reports aggregate throughput plus scaling
+# efficiency. This is the only way to measure whether the runtime degrades when
+# several collectors share a host — the per-instance numbers alone cannot show
+# contention. Results land in $MTL_BENCH_DIR/concurrency.json.
 #
 # Artifacts: $MTL_BENCH_DIR/responsibility-results.jsonl
 
@@ -35,10 +42,15 @@ FULL_1M=0
 SKIP_FORCE=0
 SKIP_1M_INGEST=0
 DEFAULT_100K=0
+# taskset execs its argument directly, so it needs an absolute path: a login shell
+# may have ~/.cargo/bin on PATH while this script's environment does not.
+CARGO_BIN="${CARGO_BIN:-$(command -v cargo || echo "$HOME/.cargo/bin/cargo")}"
 DEFAULT_CORRELATOR=(
   MTL_RUNTIME_CORRELATOR_BUFFER_MAX=512
 )
 M2B=0
+CONCURRENCY=0
+CONCURRENCY_EVENTS=500000
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -48,6 +60,8 @@ while [[ $# -gt 0 ]]; do
     --skip-force-trigger) SKIP_FORCE=1; shift ;;
     --skip-1m-ingest) SKIP_1M_INGEST=1; shift ;;
     --dir) BENCH_DIR="$2"; shift 2 ;;
+    --concurrency) CONCURRENCY="$2"; shift 2 ;;
+    --concurrency-events) CONCURRENCY_EVENTS="$2"; shift 2 ;;
     -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -77,6 +91,84 @@ run_case() {
   fi
   printf '%s\n' "$result" >> "$RESULTS"
 }
+
+# Concurrency: N isolated instances, each pinned to a distinct physical core.
+#
+# Sibling hyperthreads are skipped deliberately: on this host cpu0/cpu1 are the
+# two threads of one physical core, so pinning to 0..N-1 would put pairs of
+# instances on shared execution units and silently halve the apparent scaling.
+pick_cores() {
+  local want="$1"
+  # Prefer one thread per physical core, and prefer the fastest cores: this host
+  # mixes P-cores (5.2-5.4 GHz) with E-cores (3.9 GHz), so including E-cores makes
+  # a "8 instances" run silently average two different machines.
+  local -a cores
+  mapfile -t cores < <(
+    for cpu in $(seq 0 63); do
+      [[ -d /sys/devices/system/cpu/cpu$cpu/topology ]] || continue
+      max_freq=$(cat /sys/devices/system/cpu/cpu$cpu/cpufreq/cpuinfo_max_freq 2>/dev/null || echo 0)
+      core_id=$(cat /sys/devices/system/cpu/cpu$cpu/topology/core_id 2>/dev/null || echo "")
+      [[ -z "$core_id" ]] && continue
+      echo "$core_id $cpu $max_freq"
+    done | sort -k1,1n -k3,3nr | awk '!seen[$1]++ {print $2}'
+  )
+  if [[ ${#cores[@]} -lt $want ]]; then
+    echo "only ${#cores[@]} distinct physical cores available, need $want" >&2
+    return 1
+  fi
+  printf '%s\n' "${cores[@]:0:$want}"
+}
+
+run_concurrency() {
+  local instances="$1" events="$2"
+  local -a cores
+  mapfile -t cores < <(pick_cores "$instances") || exit 1
+  echo "▶ concurrency=${instances} events=${events} cores=${cores[*]}" >&2
+  local outdir="$BENCH_DIR/concurrency-${instances}"
+  rm -rf "$outdir"; mkdir -p "$outdir"
+  local i
+  for i in $(seq 0 $((instances - 1))); do
+    ( cd "$COLLECTOR_DIR" && \
+      env MTL_BENCH_EVENTS="$events" MTL_BENCH_DEBOUNCE_MS=2000 \
+          MTL_BENCH_TRIGGER_EVERY=50 MTL_BENCH_MODE="concurrency-${instances}" \
+      taskset -c "${cores[$i]}" "$CARGO_BIN" test --release --test responsibility_bench \
+        responsibility_m0_bench -- --nocapture > "$outdir/out${i}.log" 2>&1 ) &
+  done
+  wait
+  python3 - "$outdir" "$instances" "$events" "$BENCH_DIR/concurrency.json" <<'PYEOF'
+import json, pathlib, sys
+outdir, instances, events, dest = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+rows = []
+for path in sorted(pathlib.Path(outdir).glob("out*.log")):
+    for line in path.read_text(errors="replace").splitlines():
+        if "BENCH_RESULT " in line:
+            rows.append(json.loads(line.split("BENCH_RESULT ", 1)[1]))
+            break
+if len(rows) != instances:
+    raise SystemExit(f"expected {instances} results, got {len(rows)}")
+total = sum(row["route_events_per_sec"] for row in rows)
+worst_wall = max(row["wall_ms"] for row in rows)
+record = {
+    "instances": instances,
+    "events_per_instance": events,
+    "total_route_events_per_sec": total,
+    "per_instance_route": [round(r["route_events_per_sec"]) for r in rows],
+    "wall_ms": [round(r["wall_ms"]) for r in rows],
+    "worst_wall_ms": round(worst_wall),
+    "peak_rss_mb_total": round(sum(r.get("peak_rss_mb", 0) for r in rows)),
+    "dropped_before_writer": [r["persistence"]["dropped_before_writer"] for r in rows],
+    "write_failures": [r["persistence"]["write_failures"] for r in rows],
+    "storage_exhausted": [r["persistence"]["storage_exhausted"] for r in rows],
+}
+pathlib.Path(dest).write_text(json.dumps(record, indent=1) + "\n")
+print(json.dumps(record, indent=1))
+PYEOF
+}
+
+if [[ "$CONCURRENCY" -gt 0 ]]; then
+  run_concurrency "$CONCURRENCY" "$CONCURRENCY_EVENTS"
+  exit 0
+fi
 
 # A. Rate-limited live-like default (production correlator defaults: 10k/120s).
 # The default correlator working set makes route cost ~O(buffer); 10k finishes
@@ -161,7 +253,7 @@ for row in rows:
         f'{row["route_events_per_sec"]:.0f} | '
         f'{row["triggers"]} ({row["trigger_requests"]}/{row["triggers_coalesced"]}) | '
         f'{ms(row["trigger_p50_us"])}/{ms(row["trigger_p95_us"])}/{ms(row["trigger_p99_us"])}/{ms(row["trigger_max_us"])} | '
-        f'{(row["finalize_ms"] or 0)/1000:.1f} | {row["peak_rss_mb"]:.1f} | '
+        f'{(row["finalize_us"] or 0)/1000:.1f} | {row["peak_rss_mb"]:.1f} | '
         f'{row["db_bytes"]/1048576:.1f} | {row["evictions_total"]} | '
         f'{str(row["scope_reduced"]).lower()} |'
     )

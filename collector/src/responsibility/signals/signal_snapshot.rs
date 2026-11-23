@@ -120,6 +120,15 @@ pub struct SignalMetrics {
     pub orphan_count: usize,
     /// Cumulative lost events from eBPF ring buffer overflows.
     pub lost_event_count: u64,
+    /// Cumulative map entries walked by `SignalGraph::enforce_tls_bound`.
+    ///
+    /// Exposed so the TLS bookkeeping cost can be asserted as *work* rather than
+    /// as throughput. Throughput measured 178k-209k ev/s over five identical
+    /// runs (17% spread), which is too noisy for a gate; this counter is exact
+    /// and a regression to per-event rescans makes it grow with the live-session
+    /// count.
+    #[serde(default)]
+    pub tls_bound_probes: u64,
 }
 
 // ─── SignalSnapshot ──────────────────────────────────────────────────
@@ -440,6 +449,30 @@ impl SignalSnapshot {
     pub fn metrics(&self) -> SignalMetrics {
         self.metrics.clone()
     }
+
+    /// Sizes of every per-session/per-process map that has no eviction.
+    ///
+    /// These are the holders a memory investigation needs to see: each one is
+    /// keyed by something that grows with distinct sessions or messages, and
+    /// none of them is reported by `metrics()`. Exposing the sizes is what turns
+    /// "memory grows" into "this map grows".
+    pub fn unbounded_map_sizes(&self) -> serde_json::Value {
+        serde_json::json!({
+            "processes": self.processes.len(),
+            "parent_map": self.parent_map.len(),
+            "child_map": self.child_map.len(),
+            "tls_to_process": self.tls_to_process.len(),
+            "tls_participants": self.tls_participants.len(),
+            "process_to_tls_sessions": self.process_to_tls_sessions.len(),
+            "tls_to_messages": self.tls_to_messages.len(),
+            "conversation_to_processes": self.conversation_to_processes.len(),
+            "process_to_conversations": self.process_to_conversations.len(),
+            "direct_process_messages": self.direct_process_messages.len(),
+            "message_conversation_bindings": self.message_conversation_bindings.len(),
+            "native_tool_call_observations": self.native_tool_call_observations.len(),
+            "thread_to_process": self.thread_to_process.len(),
+        })
+    }
 }
 
 // ─── Tests ───────────────────────────────────────────────────────────
@@ -486,6 +519,7 @@ mod tests {
             metrics: SignalMetrics {
                 process_count: 0,
                 tls_session_count: 0,
+                tls_bound_probes: 0,
                 message_count: 0,
                 orphan_count: 0,
                 lost_event_count: 0,
@@ -528,6 +562,7 @@ mod tests {
             metrics: SignalMetrics {
                 process_count: 0,
                 tls_session_count: 0,
+                tls_bound_probes: 0,
                 message_count: 0,
                 orphan_count: 0,
                 lost_event_count: 0,
@@ -555,6 +590,7 @@ mod tests {
             metrics: SignalMetrics {
                 process_count: 0,
                 tls_session_count: 0,
+                tls_bound_probes: 0,
                 message_count: 0,
                 orphan_count: 0,
                 lost_event_count: 0,
@@ -584,6 +620,7 @@ mod tests {
             metrics: SignalMetrics {
                 process_count: 0,
                 tls_session_count: 0,
+                tls_bound_probes: 0,
                 message_count: 0,
                 orphan_count: 0,
                 lost_event_count: 0,
@@ -612,6 +649,7 @@ mod tests {
             metrics: SignalMetrics {
                 process_count: 0,
                 tls_session_count: 0,
+                tls_bound_probes: 0,
                 message_count: 0,
                 orphan_count: 0,
                 lost_event_count: 0,
@@ -644,6 +682,7 @@ mod tests {
             metrics: SignalMetrics {
                 process_count: 0,
                 tls_session_count: 0,
+                tls_bound_probes: 0,
                 message_count: 0,
                 orphan_count: 0,
                 lost_event_count: 0,

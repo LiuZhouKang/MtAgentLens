@@ -229,3 +229,120 @@ MTL_CORRELATOR_BENCH_EVENTS=4000 cargo test --release --lib   "evidence::correla
 MTL_CORRELATOR_BENCH_EVENTS=4000 cargo test --release --test correlator_bench   correlator_bench -- --nocapture
 ```
 
+
+## 2026-11-18：多实例并发（B4 首个真实测量）
+
+B4 一直列着"10 并发 / 24h / 生产负载"未测。24h soak 不现实，但**并发**可以
+真实测量，本轮补上。
+
+### 方法
+
+`scripts/bench-responsibility.sh --concurrency N` 启动 N 个**完全隔离**的实例
+（各自 tempdir + 独立 SQLite），每个 `taskset` 绑定到一个**不同的物理核**。
+结果写入 `$MTL_BENCH_DIR/concurrency.json`。
+
+两个必须避免的测量陷阱（都已修进脚本）：
+
+1. **超线程**：本机 `cpu0/cpu1` 是同一物理核的两个线程。按 `0..N-1` 绑核会把
+   实例两两塞进同一执行单元，扩展率被凭空腰斩（实测：5 个物理核上跑 10 实例
+   只有 39.5%）。
+2. **异构核**：本机 P-core 5.2–5.4GHz、E-core 3.9GHz。混入 E-core 会让"8 实例"
+   变成两台不同机器的平均（实测 E-core 实例 100k vs P-core 163k ev/s）。
+
+脚本按 `core_id` 去重、按 `cpuinfo_max_freq` 优先选 P-core，取每核首线程。
+
+### 实测（500k events/instance, process workload, debounce 2000ms）
+
+| 配置 | 总吞吐 | 每实例 | 扩展效率 |
+|---|---:|---:|---:|
+| 1 实例 @ 1 P-core | 242k | 242k | — |
+| 1 实例 @ 8 P-cores | 325k | 325k | 17%（多核） |
+| **8 实例 @ 8 P-cores** | **1304k** | **163k** | **67.4%** |
+| 10 实例 @ 5 物理核（HT 对） | 956k | 96k | 39.5% |
+| 10 实例 @ 10 物理核 | 1502k | ~150k | 62% |
+
+**所有配置：`dropped_before_writer=0`、`write_failures=0`、
+`storage_exhausted=false`。** 并发不破坏持久化完整性。
+
+### 结论与边界
+
+- **单实例不能有效利用多核**：8 核只带来 1.34x（17% 多核效率）。横向扩展靠
+  多实例，不靠单实例多核——这直接支持"每 agent 一个 collector"的部署形态。
+- **8 实例扩展到 67.4%**，每实例 163k ev/s 仍远高于真实 agent 负载。
+- 边界：500k 事件、单次运行、非 24h soak；未测 10 并发在 8 P-core 上的排队
+  行为（会超订）；未测生产负载（真实 agent 的混合 syscall/网络）。
+
+### 2026-11-18 续：单实例多核效率 17% 的机理（不是缺陷）
+
+第 38 轮测到单实例 8 核只带来 1.34x（17% 多核效率）。本轮追根因。
+
+**先说结论：瓶颈是串行事件循环，不是线程池大小，也不是缺陷。**
+
+`ResponsibilityRuntime::process(stream)` 是单一 `async` 循环，事件按顺序
+`route_event`。生产端一个 task、消费端一个循环，因此**同一时刻只有一个事件
+在 route**——再多 worker 线程也不会并行化它。这是有序事件流的设计前提
+（顺序是归因正确性的基础），不是可调参数。
+
+### 实测证据（500k events, process workload）
+
+| 绑核 | worker_threads | 吞吐 |
+|---|---:|---:|
+| cpu0 | 1 | 293k |
+| cpu0 | 2 | 235k |
+| cpu0 | 8 | 217k |
+| 0-7 | 1 | **365k** |
+| 0-7 | 2 | 347k |
+| 0-7 | 8 | 323k |
+| 0-7 | 32 | 365k |
+
+两个反直觉但一致的规律：
+
+1. **worker 越多不一定越快**：绑单核时 worker=1 (293k) 明显优于 worker=8
+   (217k)，多出来的线程只是争抢同一个核。
+2. **worker=2 与 worker=32 在 8 核上等价**（347k vs 365k，噪声内）。所以 bench
+   原先硬编码 `worker_threads = 2` **不构成测量偏差**——这曾是我的怀疑，实测
+   否证了它。
+
+### 顺带修正
+
+`#[tokio::test(flavor = "multi_thread", worker_threads = 2)]` 的属性值无法在
+运行时改变，把 bench 改成显式 runtime 构建 + `MTL_BENCH_WORKER_THREADS`
+（默认仍为 2，保持历史数字可比），并把 `worker_threads` 写进 `BENCH_RESULT`
+使每份结果自带该维度。
+
+### 边界
+
+- 未改动生产 runtime；生产用 `#[tokio::main]`（默认 = CPU 核数），实测与
+  worker=2 吞吐等价，故 bench 结论可外推到生产。
+- 未测"多事件并发 route"是否可行/是否需要——那会改变归因语义，属于架构变更，
+  不在本轮范围。当前证据只说明：**要扩展吞吐，加实例而不是加线程**。
+
+### 2026-11-18 续二：驱逐修复后的 mixed-1M 重跑（RSS 改善约 2 倍，仍未达标）
+
+handoff 长期标注"驱逐修复后的 mixed-1M 未重跑"。本轮补上，并新增过程采样。
+
+**新增能力**：`RssSampler` 在 bench 运行期间每 100ms 采样一次 `VmRSS`，结果写入
+`BENCH_RESULT.rss_growth_mb`（`first/last/max/max_at_ms/trace`）。只有起止两点
+无法区分"持续累积"与"一次大分配"，轨迹可以。
+
+**实测（1M events, debounce 2000ms, trigger_every 50, taskset 0-7）**
+
+| 负载 | wall | route ev/s | peak RSS | 文档旧值 |
+|---|---:|---:|---:|---:|
+| mixed-1M | 7.45s | 282k | **363 MB**（3 次：363/364/362） | ~700 MB |
+| process-1M | 5.04s | 304k | **209 MB** | 292 MB |
+
+**结论一：驱逐修复真实有效**。mixed-1M 从 ~700MB 降到 **363MB（约 −48%）**，
+process-1M 从 292MB 降到 **209MB（约 −28%）**。这两个数字此前都没有重测过。
+
+**结论二：仍未达到 300MB 目标**。mixed-1M 363MB 超预算 21%。所以
+"内存 <300MB @10M/24h" 仍是 **PARTIAL**，不能因为改善显著就宣布达标。
+
+**轨迹形态**（mixed-1M）：0ms 9.3MB → 1s 89MB → 2s ~116MB → 6.5s 287MB →
+7.3s 峰值 362.7MB，最后一段（6.5s→7.3s）仍在爬升。说明**内存随时间近似线性
+增长**，不是一次性分配——这与"保留窗口 + 驱逐"的预期一致，也解释了为什么单纯
+调小 cap 收效有限（§已记录的负结果）。
+
+**边界**：单机、单次 1M、未做 10M/24h；采样 100ms 粒度可能错过瞬时峰值（但
+`VmHWM` 同步记录，363MB 是 HWM，不受采样粒度影响）；未做 heap 级归因（本机无
+heaptrack/valgrind/dhat），因此"剩余 63MB 超预算来自哪里"仍未定位。

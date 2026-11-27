@@ -268,4 +268,53 @@ describe('RunSelector — data source browser', () => {
     expect(useAppStore.getState().errorMessage).toMatch(/不是有效的 SQLite/);
     expect(useAppStore.getState().dataSource).toBeNull();
   });
+  it('shows the triage tier on an Uncertain run so the queue can be ranked', async () => {
+    // ADR-0076/0077: every Uncertain run carries triage:{low|moderate|high|critical}.
+    // Without it in the label, a 4-crossing abstention and a 3,941-crossing one
+    // look identical in the selector.
+    (api.getRuns as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        run_id: 'run-triage-high',
+        scenario_ids: ['s1'],
+        state: 'completed',
+        run_status: 'completed',
+        started_at_ns: 0,
+        ended_at_ns: 1,
+        final_verdict: {
+          decision: 'Uncertain',
+          severity: 'Warning',
+          authority: 'Unavailable',
+          alert_id: null,
+          triage_tier: 'high',
+          boundary_crossings: 250,
+        },
+      },
+    ]);
+    openSelector();
+    // The label must distinguish tiers, not just say "待复核".
+    expect(await screen.findByText(/待复核·高/)).toBeTruthy();
+  });
+
+  it('does not invent a tier for a Safe run', async () => {
+    (api.getRuns as ReturnType<typeof vi.fn>).mockResolvedValue([
+      {
+        run_id: 'run-safe',
+        scenario_ids: ['s1'],
+        state: 'completed',
+        run_status: 'completed',
+        started_at_ns: 0,
+        ended_at_ns: 1,
+        final_verdict: {
+          decision: 'Safe',
+          severity: 'Info',
+          authority: 'Authoritative',
+          alert_id: null,
+        },
+      },
+    ]);
+    openSelector();
+    expect(await screen.findByText(/run-safe/)).toBeTruthy();
+    // No tier label may appear: the run was never triaged.
+    expect(screen.queryByText(/待复核·/)).toBeNull();
+  });
 });

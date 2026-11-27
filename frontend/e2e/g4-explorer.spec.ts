@@ -70,7 +70,12 @@ async function mockG4Backend(page: Page): Promise<void> {
           started_at_ns: 0,
           scenario_ids: ['g3c2-000'],
           artifact_availability: { database: true, alerts: true, correlation_evidence: true, events: true },
-          final_verdict: 'Unsafe',
+          final_verdict: {
+            decision: 'Unsafe',
+            severity: 'Critical',
+            authority: 'Authoritative',
+            alert_id: 'a-1',
+          },
         },
         {
           run_id: RUN_MISSING,

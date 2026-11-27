@@ -276,6 +276,7 @@ export const DECK_THEME_CENTER = `/* ── Identity header ──────�
 .deck-lane-glyph[data-lane='network'] { background: #7e7e86; }
 .deck-lane-glyph[data-lane='effect'] { background: #63636a; }
 .deck-lane-glyph[data-lane='reasoning'] { background: #b8b8bf; }
+.deck-lane-glyph[data-lane='memory'] { background: #8b9cff; }
 .deck-lane-glyph[data-lane='error'] { background: var(--deck-red); }
 .deck-lane-glyph[data-lane='agent'] { background: var(--deck-text-2); }
 .deck-lane-glyph[data-lane='unknown'] { background: var(--deck-text-3); }

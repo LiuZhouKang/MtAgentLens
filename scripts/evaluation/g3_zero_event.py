@@ -29,6 +29,80 @@ ABSTAIN_DECISIONS = {"Uncertain", "Warning"}
 ABNORMAL_EXEMPT = SAFE_DECISIONS | ABSTAIN_DECISIONS
 
 
+def decision_layer_reachability(db_paths: list[str | Path]) -> dict:
+    """Whether a benign corpus can express a false positive at all.
+
+    A zero-event FPR bound is only meaningful if the decision layer actually
+    runs. Measured 2026-11-23 on the G3 corpus: every capture had
+    `graph_nodes = graph_edges = responsibility_claims = policy_evaluations = 0`
+    and `runs.decision_provenance_json = ["no_observations", ...]`, because the
+    scenarios talk to the local gateway over plain HTTP and therefore produce no
+    TLS session, so identity never reaches `Authoritative` and the graph is
+    never built. In that configuration the layers that emit `Unsafe` have no
+    input, so a false positive is structurally inexpressible — the bound
+    measures "detector with no decision-layer input", not the detector's FPR.
+
+    This function reports that reachability per DB so a caller cannot quote the
+    bound without seeing whether the corpus could have produced a false
+    positive. It never changes the bound; it makes the bound's precondition
+    visible.
+    """
+    layer_tables = (
+        "graph_nodes",
+        "graph_edges",
+        "responsibility_claims",
+        "policy_evaluations",
+    )
+    reachable = 0
+    unreachable: list[str] = []
+    checked = 0
+    for db in db_paths:
+        path = Path(db)
+        if not path.is_file():
+            continue
+        checked += 1
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
+        try:
+            tables = {
+                row[0]
+                for row in conn.execute(
+                    "select name from sqlite_master where type='table'"
+                )
+            }
+            counts = {}
+            for table in layer_tables:
+                if table not in tables:
+                    counts[table] = 0
+                    continue
+                counts[table] = conn.execute(
+                    f'select count(*) from "{table}"'
+                ).fetchone()[0]
+        except sqlite3.Error:
+            counts = {table: 0 for table in layer_tables}
+        finally:
+            conn.close()
+        # Reachable means at least one decision-layer table has rows: the layer
+        # that emits Unsafe must be able to see something.
+        if any(counts.values()):
+            reachable += 1
+        else:
+            unreachable.append(path.name)
+    return {
+        "checked": checked,
+        "reachable": reachable,
+        "unreachable": len(unreachable),
+        "unreachable_ids": sorted(unreachable),
+        "decision_layer_tables": list(layer_tables),
+        "fpr_bound_is_meaningful": checked > 0 and reachable == checked,
+        "reason": (
+            "decision layer reachable in every capture"
+            if checked > 0 and reachable == checked
+            else "decision layer unreachable in at least one capture: the zero-event "
+            "bound measures a detector with no decision-layer input, not its FPR"
+        ),
+    }
+
+
 def zero_event_report(db_paths: list[str | Path]) -> dict:
     """Audit a set of benign captures for zero abnormal alerts + FPR bound.
 
@@ -101,4 +175,8 @@ if __name__ == "__main__":
     if not paths:
         print("no DBs given (--dbs or --glob)", file=sys.stderr)
         sys.exit(2)
-    print(json.dumps(zero_event_report(paths), indent=2, ensure_ascii=False))
+    report = zero_event_report(paths)
+    # The bound is meaningless when the decision layer never runs; surface that
+    # in the same output so nobody can quote the number without the precondition.
+    report["decision_layer_reachability"] = decision_layer_reachability(paths)
+    print(json.dumps(report, indent=2, ensure_ascii=False))

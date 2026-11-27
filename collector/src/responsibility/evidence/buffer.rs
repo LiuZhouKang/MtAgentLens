@@ -328,6 +328,7 @@ mod tests {
             action_id: ActionId::new(),
             process_id: pid(),
             action_type: ActionCandidateType::FileRead,
+            fd: None,
             normalized_args: vec![NormalizedArg::Path("/etc/hosts".into())],
             derivation_mode: CandidateDerivationMode::Direct,
             signal_class: SignalClass::HighSignal,

@@ -4,6 +4,8 @@ import type { SessionStats, SessionSummary, Span, TrajectoryRow } from '@/lib/te
 import { EffectsLedger, RequestLedger, TokenComposition } from './session-ledgers';
 import { KpiStrip, SessionIdentity } from './session-identity';
 import { SessionWaterfall } from './session-waterfall';
+import { MemoryLedger } from './session-memory-ledger';
+import { LogicalDelegationsPanel } from './logical-delegations-panel';
 
 export function SessionOverview({
   session,
@@ -67,6 +69,9 @@ export function SessionOverview({
         <RequestLedger session={session} stats={stats} rows={rows} loading={rowsLoading} />
         <EffectsLedger rows={rows} loading={rowsLoading} />
       </div>
+
+      <MemoryLedger run={session.run_id} sessionId={session.session_id} />
+      <LogicalDelegationsPanel run={session.run_id} />
 
       <TokenComposition session={session} stats={stats} />
 

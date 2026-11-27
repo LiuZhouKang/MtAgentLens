@@ -25,6 +25,43 @@
 5.8 起）；当前实际验证为本机 Linux 7.0.0-38-generic。其他内核/架构没有在
 本次运行中验证，不能声称兼容矩阵已经完成。
 
+网络 family 覆盖（ADR-0046）：`AF_INET`、`AF_INET6`、`AF_UNIX` 三类都发出事件。
+`AF_UNIX` 事件在 `net_op` 中携带 `unix_inode`（socket inode，全系统唯一且两端共享，
+`/proc/net/unix` 亦以此关联）与 `unix_inode_available`；`sun_path` 在客户端/服务端
+不同且 abstract socket 为空，故只作描述、不作身份。无法读取 inode 时
+`unix_inode_available=false`，下游记录为身份降级通道，不伪造键。
+本构建未建模的 family 计入 `unmodelled_family_dropped` 计数器（此前为静默丢弃，
+使"未建模"与"无流量"无法区分）。
+
+真实加载验证（2026-11-23，Linux 7.0.0-43-generic，root）：AF_UNIX 回环探测产生
+`{"event":"NETWORK_SEND","net_op":{"family":"AF_UNIX","unix_inode":1504630,
+"unix_inode_available":true}}`，`unmodelled_family_dropped` 计数可见。
+CO-RE 字段路径 `sock::sk_socket → socket::file → file::f_inode → inode::i_ino`
+已在本机 BTF 中确认存在；其他内核版本未验证。
+
+stdio 采集覆盖（ADR-0046 P4）：`stdiocap` 现在挂 `read`/`write` **以及
+`readv`/`writev`**——缓冲式运行时（Go、Rust、部分 Python/Node 路径）通过向量
+I/O 刷出，只挂 `write` 时这类进程**一个字节都看不到**（实测 2026-11-23：Python
+子进程缓冲 stdout 输出产生 0 个 stdio 事件）。向量 I/O 的 iovec 段按序拼接到
+事件缓冲：最多 `STDIO_MAX_IOV=8` 段、每段写入编译期固定的 slot 偏移（verifier
+无法证明 `buf + 运行时变量` 的访问，实测报错
+`invalid access to memory, mem_size=8256 off=8251 size=8191`，改用常量 slot 后
+通过）。段长超过 slot 会被截断并计入 `STDIO_DROP_IOV_READ_FAILED`，因此短读
+不会被误当成完整写入。
+
+事件新增 `io_kind`（`write`/`read`/`writev`/`readv`）与 `iov_count`，让消费者
+能区分单次写与多段向量写。`stdio_fd_max` 可配置（默认 2，覆盖 stdin/stdout/
+stderr）；`--all-fds` 关闭 fd 边界（显式选择，默认不启用）。
+
+真实加载验证（2026-11-23，Linux 7.0.0-43-generic，root）：
+`os.writev(1, ["vec-0-", "segment\n"])` 产生
+`{"io_kind":"writev","iov_count":2,"len":14,"buf_size":14}`，数据完整。
+
+**诚实边界**：实测 Node.js（libuv）与 CPython 的**普通 buffered flush 实际走
+`write` 而非 `writev`**（各 30/50 个事件全为 `io_kind=write`）；`writev` 覆盖
+对显式向量调用与其它运行时（Go/Rust）有意义，但**不是**当前主流 Agent 的
+主要路径。不得据此宣称"解决了 Node Agent 的观测盲区"。
+
 TLS 采集附加说明：静态 BoringSSL 不依赖导出符号，而是扫描目标 ELF 的
 `SSL_write` / `SSL_peek` 序言，以 `ssl+0x98` 的 QUIC 判别指令验证候选，再按
 文件偏移附加 uprobe。字节模式与构建相关；识别失败、只识别到写入口或只识别到

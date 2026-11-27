@@ -93,27 +93,48 @@ pub(super) async fn serve_calls_artifact(
     }
 }
 
+/// The events artifact plus its rotated segments, ordered **oldest first**.
+///
+/// A rotating writer leaves `<artifact>.1` (most recent) through `<artifact>.N`
+/// (oldest) beside the current file. Segment numbers are compared numerically,
+/// never lexicographically (`.10` sorts before `.2` as text). Bounded probe so a
+/// stray file cannot make this scan unbounded.
+fn rotated_segments(path: &Path) -> Vec<std::path::PathBuf> {
+    const MAX_SEGMENTS: u32 = 64;
+    let mut rotated: Vec<(u32, std::path::PathBuf)> = Vec::new();
+    for index in 1..=MAX_SEGMENTS {
+        let candidate = std::path::PathBuf::from(format!("{}.{}", path.to_string_lossy(), index));
+        if candidate.is_file() {
+            rotated.push((index, candidate));
+        }
+    }
+    // Higher index = older, so descending index is chronological.
+    rotated.sort_by(|left, right| right.0.cmp(&left.0));
+    let mut ordered: Vec<std::path::PathBuf> = rotated
+        .into_iter()
+        .map(|(_, candidate)| candidate)
+        .collect();
+    if path.is_file() {
+        ordered.push(path.to_path_buf());
+    }
+    ordered
+}
+
 pub(super) fn read_calls_snapshot(
     path: &Path,
     run_id: &str,
     is_live: bool,
 ) -> Result<CallsSnapshot, SnapshotError> {
-    let file = match std::fs::File::open(path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Err(SnapshotError::NotFound);
-        }
-        Err(_) => return Err(SnapshotError::Io),
-    };
-    let metadata = file.metadata().map_err(|_| SnapshotError::Io)?;
-    if metadata.len() > MAX_ARTIFACT_BYTES {
-        return Err(SnapshotError::ArtifactTooLarge);
+    // A rotating writer leaves `<artifact>.1..N` (N oldest) next to the current
+    // file. Reading only the current file showed an empty snapshot for every
+    // long manual capture, because the observations had already rolled over
+    // (ADR-0352). Segments are read oldest -> newest so ordering matches the
+    // merged event stream.
+    let segments = rotated_segments(path);
+    if segments.is_empty() {
+        return Err(SnapshotError::NotFound);
     }
-
-    // The `take` limit is one byte over the contract: hitting it proves the
-    // file grew past the limit between the metadata check and this read.
-    let limited = file.take(MAX_ARTIFACT_BYTES + 1);
-    let mut reader = BufReader::new(limited);
+    let rotated_logs_included = segments.len() > 1;
     let mut observations: VecDeque<CallObservationRow> = VecDeque::with_capacity(MAX_OBSERVATIONS);
     let mut process_table = ProcessTable::new();
     let mut total_observations: u64 = 0;
@@ -121,105 +142,126 @@ pub(super) fn read_calls_snapshot(
     let mut incomplete_tail = false;
     let mut line_number = 0usize;
     let mut line = Vec::new();
+    let mut total_bytes: u64 = 0;
 
-    loop {
-        line.clear();
-        // Bound each line independently; `BufRead::lines` would grow an
-        // unbounded String before the limit could be checked.
-        let read = {
-            let mut bounded = reader
-                .by_ref()
-                .take((MAX_LINE_BYTES as u64).saturating_add(1));
-            bounded
-                .read_until(b'\n', &mut line)
-                .map_err(|_| SnapshotError::Io)?
+    for (segment_index, segment) in segments.iter().enumerate() {
+        let is_last_segment = segment_index + 1 == segments.len();
+        // Only the current (last) file may end in a partially written line.
+        let live_tail = is_live && is_last_segment;
+        let file = match std::fs::File::open(segment) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(SnapshotError::Io),
         };
-        if read == 0 {
-            break;
+        let metadata = file.metadata().map_err(|_| SnapshotError::Io)?;
+        total_bytes = total_bytes.saturating_add(metadata.len());
+        if total_bytes > MAX_ARTIFACT_BYTES {
+            return Err(SnapshotError::ArtifactTooLarge);
         }
-        line_number += 1;
+        // The `take` limit is one byte over the contract: hitting it proves the
+        // file grew past the limit between the metadata check and this read.
+        let limited = file.take(MAX_ARTIFACT_BYTES + 1);
+        let mut reader = BufReader::new(limited);
 
-        let terminated = line.last() == Some(&b'\n');
-        if !terminated && line.len() > MAX_LINE_BYTES {
-            return Err(SnapshotError::LineTooLarge { line: line_number });
-        }
-
-        let content = line.strip_suffix(b"\n").unwrap_or(&line);
-        if content.iter().all(u8::is_ascii_whitespace) {
-            if is_live && !terminated && !content.is_empty() {
-                incomplete_tail = true;
-            }
-            continue;
-        }
-
-        let event: Value = match serde_json::from_slice(content) {
-            Ok(event) => event,
-            Err(_) if is_live && !terminated => {
-                // A live writer may be in the middle of its final record.
-                incomplete_tail = true;
+        loop {
+            line.clear();
+            // Bound each line independently; `BufRead::lines` would grow an
+            // unbounded String before the limit could be checked.
+            let read = {
+                let mut bounded = reader
+                    .by_ref()
+                    .take((MAX_LINE_BYTES as u64).saturating_add(1));
+                bounded
+                    .read_until(b'\n', &mut line)
+                    .map_err(|_| SnapshotError::Io)?
+            };
+            if read == 0 {
                 break;
             }
-            Err(_) => {
+            line_number += 1;
+
+            let terminated = line.last() == Some(&b'\n');
+            if !terminated && line.len() > MAX_LINE_BYTES {
+                return Err(SnapshotError::LineTooLarge { line: line_number });
+            }
+
+            let content = line.strip_suffix(b"\n").unwrap_or(&line);
+            if content.iter().all(u8::is_ascii_whitespace) {
+                if live_tail && !terminated && !content.is_empty() {
+                    incomplete_tail = true;
+                }
+                continue;
+            }
+
+            let event: Value = match serde_json::from_slice(content) {
+                Ok(event) => event,
+                Err(_) if live_tail && !terminated => {
+                    // A live writer may be in the middle of its final record.
+                    incomplete_tail = true;
+                    break;
+                }
+                Err(_) => {
+                    return Err(SnapshotError::InvalidArtifact {
+                        line: line_number,
+                        reason: "event is not valid JSON",
+                    });
+                }
+            };
+            if !event.is_object() {
+                if live_tail && !terminated {
+                    incomplete_tail = true;
+                    break;
+                }
                 return Err(SnapshotError::InvalidArtifact {
                     line: line_number,
-                    reason: "event is not valid JSON",
+                    reason: "event is not a JSON object",
                 });
             }
-        };
-        if !event.is_object() {
-            if is_live && !terminated {
-                incomplete_tail = true;
-                break;
-            }
-            return Err(SnapshotError::InvalidArtifact {
-                line: line_number,
-                reason: "event is not a JSON object",
-            });
-        }
 
-        // Process facts are consumed independently of observation annotations:
-        // an artifact can carry either, both, or neither.
-        process_table.observe(&event);
+            // Process facts are consumed independently of observation annotations:
+            // an artifact can carry either, both, or neither.
+            process_table.observe(&event);
 
-        let parsed = match parse_event_observations(&event, line_number) {
-            Ok(parsed) => parsed,
-            Err(_) if is_live && !terminated => {
-                // A growing final record is not trusted until its newline
-                // arrives; discard the whole line, not a partial row set.
-                incomplete_tail = true;
-                break;
-            }
-            Err(err) => return Err(err),
-        };
-        if let Some(parsed) = parsed {
-            let ParsedEvent {
-                timestamp_ns,
-                pid,
-                comm,
-                source,
-                observations: parsed_observations,
-            } = parsed;
-            for (index, observation) in parsed_observations {
-                total_observations += 1;
-                observations.push_back(CallObservationRow {
-                    id: format!("{run_id}:{line_number}:{index}"),
-                    timestamp_ns: timestamp_ns.clone(),
+            let parsed = match parse_event_observations(&event, line_number) {
+                Ok(parsed) => parsed,
+                Err(_) if live_tail && !terminated => {
+                    // A growing final record is not trusted until its newline
+                    // arrives; discard the whole line, not a partial row set.
+                    incomplete_tail = true;
+                    break;
+                }
+                Err(err) => return Err(err),
+            };
+            if let Some(parsed) = parsed {
+                let ParsedEvent {
+                    timestamp_ns,
                     pid,
-                    comm: comm.clone(),
-                    source: source.clone(),
-                    observation,
-                    agent: None,
-                });
-            }
-            while observations.len() > MAX_OBSERVATIONS {
-                observations.pop_front();
-                omitted_observations += 1;
+                    comm,
+                    source,
+                    observations: parsed_observations,
+                } = parsed;
+                for (index, observation) in parsed_observations {
+                    total_observations += 1;
+                    observations.push_back(CallObservationRow {
+                        id: format!("{run_id}:{line_number}:{index}"),
+                        timestamp_ns: timestamp_ns.clone(),
+                        pid,
+                        comm: comm.clone(),
+                        source: source.clone(),
+                        observation,
+                        agent: None,
+                    });
+                }
+                while observations.len() > MAX_OBSERVATIONS {
+                    observations.pop_front();
+                    omitted_observations += 1;
+                }
             }
         }
-    }
 
-    if reader.get_ref().limit() == 0 {
-        return Err(SnapshotError::ArtifactTooLarge);
+        if reader.get_ref().limit() == 0 {
+            return Err(SnapshotError::ArtifactTooLarge);
+        }
     }
 
     // Resolve only after the whole window was read: an ancestor EXEC may be
@@ -238,7 +280,7 @@ pub(super) fn read_calls_snapshot(
         total_observations,
         omitted_observations,
         incomplete_tail,
-        rotated_logs_included: false,
+        rotated_logs_included,
         process_facts_truncated: process_table.is_truncated(),
     })
 }
@@ -501,6 +543,30 @@ mod tests {
         );
         let snapshot = read(&path, false).unwrap();
         assert_eq!(serde_json::to_value(snapshot).unwrap(), golden);
+    }
+
+    /// Rotated segments are read oldest -> newest so a long capture whose
+    /// observations already rolled over still yields a complete snapshot
+    /// (ADR-0352). Segment numbers are compared numerically, not as text.
+    #[test]
+    fn rotated_segments_are_read_oldest_first() {
+        let body = format!("{}\n", line(&event(&[observation()])));
+        let (_dir, path) = temp_file("trace.log", body.as_bytes());
+        let segment = |index: u32| std::path::PathBuf::from(format!("{}.{index}", path.display()));
+        // `.2` is the oldest, `.1` newer, the base file newest.
+        std::fs::write(segment(2), body.as_bytes()).unwrap();
+        std::fs::write(segment(1), body.as_bytes()).unwrap();
+
+        let snapshot = read(&path, false).unwrap();
+        assert!(snapshot.rotated_logs_included);
+        assert_eq!(snapshot.total_observations, 3);
+        // Line numbers continue across segments so ids stay unique.
+        let ids: Vec<&str> = snapshot
+            .observations
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["run:1:0", "run:2:0", "run:3:0"]);
     }
 
     #[test]

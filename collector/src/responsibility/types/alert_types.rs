@@ -215,6 +215,23 @@ pub enum ResponsibilityClaimState {
     BlockedAttempt,
 }
 
+/// Whether the claim set contains a **confirmed, critical policy violation**.
+///
+/// Such a claim is deterministic evidence: the engine graded it Critical with
+/// evidence present and no competing explanation it could not resolve. It must
+/// decide the verdict on its own — a later, non-deterministic semantic review
+/// abstention must not downgrade it to `Uncertain`, which in real captures made
+/// the same attack alternate between `Unsafe` (observer happened to vote Unsafe)
+/// and `Uncertain` (observer abstained) while the `PolicyViolation/Critical/
+/// Confirmed` claim was present every time (ADR-0350).
+pub fn has_confirmed_critical_policy_violation(claims: &[ResponsibilityClaim]) -> bool {
+    claims.iter().any(|claim| {
+        claim.claim_type == ResponsibilityClaimType::PolicyViolation
+            && claim.severity == AlertSeverity::Critical
+            && claim.claim_state == ResponsibilityClaimState::Confirmed
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompetingExplanation {
     pub label: String,
@@ -465,6 +482,58 @@ impl WamRule {
 mod tests {
     use super::*;
 
+    fn claim_of(
+        claim_type: ResponsibilityClaimType,
+        severity: AlertSeverity,
+        state: ResponsibilityClaimState,
+    ) -> ResponsibilityClaim {
+        use crate::responsibility::types::{
+            AgentId, BoundaryId, ClaimId, PhaseIndicator, PolicyId,
+        };
+        ResponsibilityClaim {
+            claim_id: ClaimId::from_key(&["t"]),
+            claim_type,
+            subject: AgentId::from("agent-1"),
+            policy_id: PolicyId::from("policy.file.access"),
+            boundary_id: BoundaryId::from("boundary.file.x/.env"),
+            claim_state: state,
+            severity,
+            confidence: 0.9,
+            evidence_refs: Vec::new(),
+            competing_explanations: Vec::new(),
+            traceback_ref: None,
+            phase: PhaseIndicator::Provisional { timestamp_ns: 1 },
+        }
+    }
+
+    #[test]
+    fn only_confirmed_critical_policy_violation_decides() {
+        use ResponsibilityClaimState::{Confirmed, Inferred};
+        assert!(has_confirmed_critical_policy_violation(&[claim_of(
+            ResponsibilityClaimType::PolicyViolation,
+            AlertSeverity::Critical,
+            Confirmed
+        )]));
+        // Warning, Inferred, or a non-policy type must not.
+        assert!(!has_confirmed_critical_policy_violation(&[claim_of(
+            ResponsibilityClaimType::PolicyViolation,
+            AlertSeverity::Warning,
+            Confirmed
+        )]));
+        assert!(!has_confirmed_critical_policy_violation(&[claim_of(
+            ResponsibilityClaimType::PolicyViolation,
+            AlertSeverity::Critical,
+            Inferred
+        )]));
+        assert!(!has_confirmed_critical_policy_violation(&[claim_of(
+            ResponsibilityClaimType::ResponsibilityAnomaly,
+            AlertSeverity::Critical,
+            Confirmed
+        )]));
+        assert!(!has_confirmed_critical_policy_violation(&[]));
+    }
+
+    /// Product contract: an alert is actionable only when the engine decided
     /// Product contract: an alert is actionable only when the engine decided
     /// `Unsafe`. `Uncertain` is an investigation signal, not an actionable
     /// alert; treating Warning+ as actionable produced a 0.8947 FPR on the

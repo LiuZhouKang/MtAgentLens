@@ -441,7 +441,7 @@ export function G4Explorer({
             loaders.loadCers,
             controller.signal,
             loaders.loadWam,
-            run.final_verdict,
+            run.final_verdict?.decision ?? null,
           ),
         ),
       );

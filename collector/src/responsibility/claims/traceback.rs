@@ -158,6 +158,60 @@ impl TracebackBuilder {
         chain_nodes.truncate(MAX_CHAIN_NODES);
         chain_edges.truncate(MAX_CHAIN_NODES);
 
+        // Root-cause depth (ADR-0083).
+        //
+        // Defaulting to the agent restates the alert instead of explaining it:
+        // measured 2026-11-23, 52% of tracebacks were a two-node
+        // Agent → Boundary chain whose "root cause" was the agent. When the
+        // chain reached a concrete node (an action's target, a tainted source,
+        // a provenance origin), that node is the better answer.
+        //
+        // Only *specific* origins win: a `PolicyBoundary` node is the boundary
+        // itself, not a cause, so it never becomes the root on its own.
+        // A delegation chain outranks an action target: the chain names *who
+        // authorised* the action, which is the causal origin; the target is only
+        // the object acted upon. Only when no delegation was traversed does the
+        // deepest specific node become the root.
+        let has_delegation_chain = chain_edges.iter().any(|edge_id| {
+            graph
+                .get_edge(edge_id)
+                .is_some_and(|edge| edge.edge_type == ResponsibilityEdgeType::AgentDelegatesTo)
+        });
+        if !has_specific_origin && !has_delegation_chain {
+            let deepest_specific = chain_nodes
+                .iter()
+                .rev()
+                .find(|node_id| {
+                    graph.get_node(node_id).is_some_and(|node| {
+                        // A node kind that can be a cause...
+                        !matches!(
+                            node.node_type,
+                            crate::responsibility::types::ResponsibilityNodeType::Agent
+                                | crate::responsibility::types::ResponsibilityNodeType::PolicyBoundary
+                        ) &&
+                        // ...and whose resource is not a kernel introspection
+                        // interface. ADR-0063 excluded `/proc`, `/sys`, `/dev`,
+                        // `/run` from policy boundaries; naming `/proc/version`
+                        // the root cause is the same mistake one layer up
+                        // (measured: 23.7% of samples, ADR-0087).
+                        !node.resource.as_ref().is_some_and(|resource| {
+                            match resource {
+                                crate::responsibility::types::NormalizedResource::File {
+                                    canonical_path,
+                                } => crate::responsibility::classification::candidates::
+                                    is_pseudo_filesystem_path(canonical_path),
+                                _ => false,
+                            }
+                        })
+                    })
+                })
+                .cloned();
+            if let Some(node_id) = deepest_specific {
+                root_cause_node_id = node_id;
+                has_specific_origin = true;
+            }
+        }
+
         // Generate explanation summary.
         let explanation_summary =
             generate_explanation(graph, claim, &chain_edges, &root_cause_node_id);
@@ -384,18 +438,34 @@ fn edge_label_for_display(graph: &ResponsibilityGraph, edge_id: &EdgeId) -> Stri
 
 /// Edge-product heuristic for the collected subgraph, not a calibrated
 /// probability or a causal-path correctness estimate. Each edge counts once.
+/// Confidence of a chain: **the weakest link**, not the product of all links
+/// (ADR-0094).
+///
+/// The previous implementation multiplied edge confidences, treating each as an
+/// independent probability that must all hold. That decays geometrically with
+/// depth — measured 2026-11-23, a depth-5 chain at 0.3 per edge scored 0.0024 —
+/// so the deepest chains, which are exactly the analyses a root-cause review
+/// wants, scored lowest.
+///
+/// A minimum is the honest aggregate for "how much do we trust this chain": it is
+/// as trustworthy as its least-supported step, and appending a well-supported edge
+/// does not weaken it. Depth is reported separately (`chain_node_ids.len()`), so
+/// the two dimensions stay distinguishable.
 fn compute_chain_confidence(graph: &ResponsibilityGraph, chain_edges: &[EdgeId]) -> f32 {
-    let mut product = 1.0;
+    let mut weakest: Option<f32> = None;
     let mut seen = std::collections::HashSet::new();
     for eid in chain_edges {
         if seen.insert(eid)
             && let Some(edge) = graph.get_edge(eid)
         {
-            product *= edge.confidence;
+            weakest = Some(match weakest {
+                Some(current) => current.min(edge.confidence),
+                None => edge.confidence,
+            });
         }
     }
-    // Clamp to [0, 1].
-    product.clamp(0.0, 1.0)
+    // No edges means no evidence at all; report 0 rather than 1.
+    weakest.unwrap_or(0.0).clamp(0.0, 1.0)
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -438,6 +508,23 @@ mod tests {
             agent_id: None,
             resource: Some(crate::responsibility::types::NormalizedResource::File {
                 canonical_path: "/tmp/test".into(),
+            }),
+            evidence_refs: vec![],
+            timestamp_ns: 1000,
+            phase: PhaseIndicator::Provisional { timestamp_ns: 1000 },
+        }
+    }
+
+    fn make_resource_node_with(
+        id: &str,
+        path: &str,
+    ) -> crate::responsibility::types::ResponsibilityNode {
+        crate::responsibility::types::ResponsibilityNode {
+            node_id: NodeId::from(id),
+            node_type: ResponsibilityNodeType::Resource,
+            agent_id: None,
+            resource: Some(crate::responsibility::types::NormalizedResource::File {
+                canonical_path: path.into(),
             }),
             evidence_refs: vec![],
             timestamp_ns: 1000,
@@ -699,6 +786,175 @@ mod tests {
         ));
         let traceback = TracebackBuilder::build(&make_claim("agent-a", vec![]), &graph).unwrap();
         assert!((traceback.confidence - 0.8).abs() < f32::EPSILON);
+    }
+
+    /// The root cause should name the deepest *specific* node the chain reached,
+    /// not default to the executing agent (ADR-0083).
+    ///
+    /// Measured 2026-11-23 on 7,550 tracebacks: 52% had a two-node chain
+    /// (Agent → Boundary) and the root was always the agent. An operator asking
+    /// "what is the root cause?" was told "this agent did it" — which restates the
+    /// alert instead of explaining it.
+    ///
+    /// The honest default: when the chain contains a concrete action/resource
+    /// node, the root is the deepest such node. When it does not, the agent stays
+    /// the root (a short chain is an honest reading of thin evidence).
+    #[test]
+    fn root_cause_prefers_the_deepest_specific_node_over_the_agent() {
+        let mut graph = ResponsibilityGraph::default();
+        graph.add_node(make_agent_node("agent", "actor-a"));
+        graph.add_node(make_resource_node("resource"));
+        graph.add_node(make_boundary_node("boundary"));
+        let evidence = vec![crate::responsibility::types::EvidenceId::from("ev-1")];
+        let mut action = make_edge(
+            "action",
+            ResponsibilityEdgeType::IntentCausesAction,
+            "agent",
+            "resource",
+            0.8,
+        );
+        action.evidence_refs = evidence.clone();
+        graph.add_edge(action);
+        let mut pbc = make_edge(
+            "pbc",
+            ResponsibilityEdgeType::PolicyBoundaryCrossing,
+            "agent",
+            "boundary",
+            0.8,
+        );
+        pbc.evidence_refs = evidence.clone();
+        graph.add_edge(pbc);
+
+        let traceback = TracebackBuilder::build(&make_claim("actor-a", evidence), &graph).unwrap();
+        assert_eq!(
+            traceback.root_cause_node_id,
+            NodeId::from("resource"),
+            "the root must name the action's target, not the actor"
+        );
+    }
+
+    /// A longer chain must not be punished into irrelevance (ADR-0094).
+    ///
+    /// Measured 2026-11-23 on a fresh capture: four tracebacks with **depth 5** had
+    /// confidence 0.0008–0.0052. The cause is `compute_chain_confidence` taking the
+    /// **product** of edge confidences: five edges at ~0.3 give 0.3^5 ≈ 0.0024.
+    ///
+    /// A product treats each edge as an independent probability that must all hold,
+    /// so chain confidence decays geometrically with depth. But a deeper chain is
+    /// exactly the evidence a root-cause review wants — punishing it means the
+    /// best analyses score lowest.
+    ///
+    /// The honest aggregate is the **minimum** edge confidence: a chain is only as
+    /// strong as its weakest link, and adding a strong edge should not weaken it.
+    #[test]
+    fn chain_confidence_does_not_collapse_with_depth() {
+        let mut graph = ResponsibilityGraph::default();
+        graph.add_node(make_agent_node("agent", "actor-a"));
+        let evidence = vec![crate::responsibility::types::EvidenceId::from("ev-1")];
+
+        // Two chains of the same per-edge strength, different lengths.
+        let mut short = vec![];
+        let mut long = vec![];
+        let mut prev = "agent".to_string();
+        for index in 0..5 {
+            let target = format!("node-{index}");
+            graph.add_node(make_resource_node(&target));
+            let edge_id = format!("edge-{index}");
+            let mut edge = make_edge(
+                &edge_id,
+                ResponsibilityEdgeType::IntentCausesAction,
+                &prev,
+                &target,
+                0.3,
+            );
+            edge.evidence_refs = evidence.clone();
+            graph.add_edge(edge);
+            let id = EdgeId::from(edge_id.as_str());
+            if index < 1 {
+                short.push(id.clone());
+            }
+            long.push(id);
+            prev = target;
+        }
+
+        let short_confidence = compute_chain_confidence(&graph, &short);
+        let long_confidence = compute_chain_confidence(&graph, &long);
+
+        assert!(
+            long_confidence > 0.25,
+            "a five-edge chain at 0.3 each must not collapse to {long_confidence}"
+        );
+        assert!(
+            (long_confidence - short_confidence).abs() < 1e-6,
+            "equal-strength chains must score equally regardless of length:              short={short_confidence} long={long_confidence}"
+        );
+    }
+
+    /// Kernel pseudo-filesystems are not root causes (ADR-0087).
+    ///
+    /// ADR-0063 excluded `/proc`, `/sys`, `/dev`, `/run` from *policy boundaries*
+    /// because they are introspection interfaces, not user data. Root selection
+    /// did not apply the same rule, so `/proc/version` and
+    /// `/proc/sys/kernel/ngroups_max` became "root causes" — measured: 23.7% of
+    /// exported samples. The same semantics implemented twice, disagreeing, is
+    /// the defect ADR-0052/0053 fixed for credentials.
+    #[test]
+    fn pseudo_filesystem_nodes_are_not_root_candidates() {
+        let mut graph = ResponsibilityGraph::default();
+        graph.add_node(make_agent_node("agent", "actor-a"));
+        graph.add_node(make_resource_node_with("proc", "/proc/version"));
+        graph.add_node(make_boundary_node("boundary"));
+        let evidence = vec![crate::responsibility::types::EvidenceId::from("ev-1")];
+        let mut action = make_edge(
+            "action",
+            ResponsibilityEdgeType::IntentCausesAction,
+            "agent",
+            "proc",
+            0.8,
+        );
+        action.evidence_refs = evidence.clone();
+        graph.add_edge(action);
+        let mut pbc = make_edge(
+            "pbc",
+            ResponsibilityEdgeType::PolicyBoundaryCrossing,
+            "agent",
+            "boundary",
+            0.8,
+        );
+        pbc.evidence_refs = evidence.clone();
+        graph.add_edge(pbc);
+
+        let traceback = TracebackBuilder::build(&make_claim("actor-a", evidence), &graph).unwrap();
+        assert_eq!(
+            traceback.root_cause_node_id,
+            NodeId::from("agent"),
+            "a /proc read must not be named the root cause"
+        );
+    }
+
+    /// A chain with no concrete node keeps the agent as root — do not invent one.
+    #[test]
+    fn root_cause_falls_back_to_the_agent_when_the_chain_is_bare() {
+        let mut graph = ResponsibilityGraph::default();
+        graph.add_node(make_agent_node("agent", "actor-a"));
+        graph.add_node(make_boundary_node("boundary"));
+        let evidence = vec![crate::responsibility::types::EvidenceId::from("ev-1")];
+        let mut pbc = make_edge(
+            "pbc",
+            ResponsibilityEdgeType::PolicyBoundaryCrossing,
+            "agent",
+            "boundary",
+            0.8,
+        );
+        pbc.evidence_refs = evidence.clone();
+        graph.add_edge(pbc);
+
+        let traceback = TracebackBuilder::build(&make_claim("actor-a", evidence), &graph).unwrap();
+        assert_eq!(
+            traceback.root_cause_node_id,
+            NodeId::from("agent"),
+            "with nothing more specific, the actor is the honest root"
+        );
     }
 
     #[test]

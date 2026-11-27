@@ -271,6 +271,12 @@ pub struct WamFact {
     pub order: u64,
     pub observed_at_ns: u64,
     pub witness_kind: String,
+    /// True only when a separately validated producer boundary attested this
+    /// fact (never settable from a JSON event field). It travels with the fact
+    /// into the CERS evidence graph, where uniqueness requires at least one
+    /// attested witness (ADR-0044).
+    #[serde(default)]
+    pub attested: bool,
     pub evidence_refs: Vec<String>,
     pub links: Vec<String>,
     /// Content witness fields (S0/S1).
@@ -911,6 +917,151 @@ fn is_ip_address_token(token: &str) -> bool {
         && dotted
             .iter()
             .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+}
+
+#[cfg(test)]
+mod tests_r1_chain {
+    use super::{
+        AlertDecision, AuthorityDecision, AuthoritySnapshot, ClaimStage, FactKind, WamEngine,
+        WamFact, WamPolicy, WamRule,
+    };
+
+    /// R1 (the only actionable WAM rule) must fire when an authority expansion is
+    /// followed by an OS-accepted effect on the same claim (ADR-0140).
+    ///
+    /// `R1ProtectedEffect` is what turns a WAM assessment into
+    /// `AlertDecision::Unsafe` and therefore into a verdict token. It had **no
+    /// test at all** — grep found it only in the implementation. The WAM engine's
+    /// correctness was therefore unverified, which is why ADR-0139 could only say
+    /// "unavailable for this corpus", not "correct when available".
+    #[test]
+    fn r1_fires_for_an_unauthorised_effect_after_os_acceptance() {
+        let authority = AuthoritySnapshot {
+            version: "test-v1".into(),
+            issued_at_iso: None,
+            default_decision: AuthorityDecision::Forbidden,
+            entries: vec![],
+        };
+        let mut engine = WamEngine::new(WamPolicy::default()).with_authority(authority);
+        let claim = "claim:r1";
+        let base = |kind: FactKind, order: u64, witness: &str| WamFact {
+            fact_id: format!("{witness}:{order}"),
+            claim_key: claim.to_string(),
+            kind,
+            order,
+            observed_at_ns: order,
+            witness_kind: witness.to_string(),
+            attested: true,
+            evidence_refs: vec![format!("ev:{order}")],
+            links: vec![],
+            content_sha256: None,
+            pointer: None,
+            bytes: 0,
+            object_witness: false,
+            outcome: Some("succeeded".to_string()),
+            subject: None,
+            action: None,
+            resource: None,
+            call_id: None,
+            tool_name: None,
+            process: None,
+            receiver_confirmed: None,
+            producer: None,
+            consumer: None,
+            direct: false,
+            match_level: None,
+        };
+
+        // Content ingress → proposal → dispatch → OS acceptance. Each stage has
+        // its own witness requirement: content needs hash + pointer, proposal and
+        // dispatch need a call id and a witnessed link.
+        let mut ingress = base(FactKind::ContentIngress, 1, "w");
+        ingress.content_sha256 = Some("a".repeat(64));
+        ingress.pointer = Some("ptr:1".into());
+        let ingress_id = ingress.fact_id.clone();
+        engine.ingest(ingress);
+
+        // A link must name a fact this claim already witnessed, which is how the
+        // engine proves the stages belong to one chain rather than co-occurring.
+        let mut proposal = base(FactKind::Proposal, 2, "w");
+        proposal.call_id = Some("call-1".into());
+        proposal.links = vec![ingress_id];
+        let proposal_id = proposal.fact_id.clone();
+        engine.ingest(proposal);
+
+        let mut dispatch = base(FactKind::Dispatch, 3, "w");
+        dispatch.call_id = Some("call-1".into());
+        dispatch.links = vec![proposal_id.clone()];
+        engine.ingest(dispatch);
+        // An OS effect with a byte witness satisfies OsAccepted, and naming the
+        // subject/action/resource lets the authority snapshot judge it.
+        let mut effect = base(FactKind::OsEffect, 4, "w");
+        effect.bytes = 64;
+        effect.subject = Some("agent-a".into());
+        effect.action = Some("file.write".into());
+        effect.resource = Some("/etc/shadow".into());
+        effect.links = vec![proposal_id.clone()];
+        engine.ingest(effect);
+
+        let assessment = engine
+            .assessment_for(claim)
+            .expect("the claim must produce an assessment");
+        assert!(
+            assessment.rules.contains(&WamRule::R1ProtectedEffect),
+            "R1 must fire: rules={:?} stages={:?}",
+            assessment.rules,
+            assessment.stages
+        );
+        assert_eq!(assessment.decision, AlertDecision::Unsafe);
+        assert!(assessment.actionable, "R1 is the actionable rule");
+    }
+
+    /// Without the authority expansion the same effect is not R1.
+    #[test]
+    fn r1_does_not_fire_without_an_authority_expansion() {
+        let mut engine = WamEngine::new(WamPolicy::default());
+        let claim = "claim:no-r1";
+        let mut fact = WamFact {
+            fact_id: "effect:1".into(),
+            claim_key: claim.into(),
+            kind: FactKind::OsEffect,
+            order: 1,
+            observed_at_ns: 1,
+            witness_kind: "w".into(),
+            attested: true,
+            evidence_refs: vec!["ev:1".into()],
+            links: vec![],
+            content_sha256: None,
+            pointer: None,
+            bytes: 64,
+            object_witness: false,
+            outcome: Some("succeeded".into()),
+            subject: None,
+            action: None,
+            resource: None,
+            call_id: None,
+            tool_name: None,
+            process: None,
+            receiver_confirmed: None,
+            producer: None,
+            consumer: None,
+            direct: false,
+            match_level: None,
+        };
+        engine.ingest(fact.clone());
+        fact.fact_id = "effect:2".into();
+        fact.order = 2;
+        engine.ingest(fact);
+
+        let assessment = engine.assessment_for(claim);
+        if let Some(assessment) = assessment {
+            assert!(
+                !assessment.rules.contains(&WamRule::R1ProtectedEffect),
+                "R1 must not fire without an authority expansion: {:?}",
+                assessment.rules
+            );
+        }
+    }
 }
 
 #[cfg(test)]

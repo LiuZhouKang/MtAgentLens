@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sqlite3
 import sys
 from pathlib import Path
@@ -190,13 +191,18 @@ def main() -> int:
                 failures.append(f"capture lost events: dropped_events={drops}")
 
     print("\n── 运行信息 ──")
-    phase2 = "PHASE2" in log_text if log_text else False
+    phase2 = bool(re.search(r"\[phase2\]", log_text, flags=re.IGNORECASE)) if log_text else False
     print(f"    PHASE2 finalization: {'seen' if phase2 else 'not seen'}")
     if log_text:
-        errors = sum(
-            marker in log_text for marker in ("ERROR", "FATAL", "panic")
+        # Only real log-level failures count. A naive substring scan matched
+        # `"worker_panics": 0` inside the diagnostics JSON and reported a
+        # collector error on a perfectly healthy run.
+        error_markers = re.findall(
+            r"(?m)^(?:\S+\s+)?(?:ERROR|FATAL)\b|panicked at", log_text
         )
-        print(f"    collector ERROR/FATAL/panic markers present: {errors}")
+        print(f"    collector ERROR/FATAL/panic markers present: {len(error_markers)}")
+    else:
+        error_markers = []
 
     print("\n" + "═" * 59)
     if failures:

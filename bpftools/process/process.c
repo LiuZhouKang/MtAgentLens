@@ -9,6 +9,7 @@
 #include <bpf/bpf.h>
 #include <bpf/libbpf.h>
 #include <dirent.h>
+#include <unistd.h>
 #include <string.h>
 #include <stdlib.h>
 #include <errno.h>
@@ -68,6 +69,86 @@ static int pid_limit_count = 0;
  * report could not distinguish a quiet run from a throttled one. */
 static uint64_t rate_limit_drops = 0;
 static uint64_t aggregation_table_full = 0;
+
+/* Helper-side timing (ADR-0110).
+ *
+ * ADR-0109 confirmed the Observer is necessary for ringbuf drops but could not
+ * name the mechanism, and forbade guessing again after two failed buffer
+ * increases. These counters separate the candidates: if `fflush` blocks on a full
+ * stdout pipe the pipe is the constraint; if `handle_event` is slow while `fflush`
+ * is fast the tracker is; if both are fast and the ring still overflows it is CPU
+ * contention.
+ *
+ * Observational only: no retry, no dropped write, no behaviour change. */
+static uint64_t flush_ns_total = 0;
+static uint64_t flush_ns_max = 0;
+static uint64_t flush_calls = 0;
+static uint64_t flush_ns_over_1ms = 0;
+static uint64_t handle_ns_total = 0;
+static uint64_t handle_ns_max = 0;
+static uint64_t handle_calls = 0;
+
+static uint64_t now_ns_monotonic(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static void record_flush_ns(uint64_t ns)
+{
+	flush_calls++;
+	flush_ns_total += ns;
+	if (ns > flush_ns_max)
+		flush_ns_max = ns;
+	if (ns > 1000000ULL)
+		flush_ns_over_1ms++;
+}
+
+/* Peak event rate, bucketed into one-second windows (ADR-0170).
+ *
+ * The average rate hides bursts, and a burst is what actually fills the ringbuf:
+ * 5,400 events/s average says nothing if one second reached 12,000. `lost` is a
+ * per-run total, so a single burst can drop events while the average looks fine.
+ * Tracking the busiest one-second window is what tells an operator whether the
+ * 128 MiB buffer (ADR-0168) has headroom for their workload. */
+static uint64_t rate_window_calls = 0;
+static uint64_t rate_window_start_ns = 0;
+static uint64_t rate_peak_window_calls = 0;
+/* 100 ms window (ADR-0171): the 1 s window still averages over ten 100 ms slices,
+ * so a 100 ms burst can be ten times what the 1 s figure shows. The ringbuf only
+ * needs to survive the shortest burst that exceeds its drain rate, so the finer
+ * window is the one that bounds the requirement. */
+static uint64_t rate_fine_calls = 0;
+static uint64_t rate_fine_start_ns = 0;
+static uint64_t rate_peak_fine_calls = 0;
+
+static void record_handle_ns(uint64_t ns)
+{
+	handle_calls++;
+	handle_ns_total += ns;
+	if (ns > handle_ns_max)
+		handle_ns_max = ns;
+	if (rate_window_start_ns == 0)
+		rate_window_start_ns = now_ns_monotonic();
+	rate_window_calls++;
+	if (rate_window_calls > rate_peak_window_calls)
+		rate_peak_window_calls = rate_window_calls;
+	uint64_t now = now_ns_monotonic();
+	if (now - rate_window_start_ns >= 1000000000ULL) {
+		rate_window_calls = 0;
+		rate_window_start_ns = now;
+	}
+	if (rate_fine_start_ns == 0)
+		rate_fine_start_ns = now;
+	rate_fine_calls++;
+	if (rate_fine_calls > rate_peak_fine_calls)
+		rate_peak_fine_calls = rate_fine_calls;
+	if (now - rate_fine_start_ns >= 100000000ULL) {
+		rate_fine_calls = 0;
+		rate_fine_start_ns = now;
+	}
+}
 
 /* Raw user-read failures are counted in the kernel map even when the notice
  * ringbuf reserve fails. The notice counters below only split the subset that
@@ -403,11 +484,26 @@ static uint32_t get_file_open_count(const struct event *e, uint64_t timestamp_ns
 // Flush all pending FILE_OPEN aggregations for a specific PID
 static void flush_pid_file_opens(pid_t pid, uint64_t timestamp_ns)
 {
+	/* Single pass (ADR-0122). This used to scan `file_hashes` twice — once to emit
+	 * and once to remove — and it runs on every EXIT event with `hash_count` up to
+	 * MAX_FILE_HASHES (4096). Measured 2026-11-23 at 5,672 events/s: one call took
+	 * up to 0.6 s (handle_ns_max), during which nobody drained the ringbuf, so
+	 * 32 MiB filled and 20,447 events were dropped.
+	 *
+	 * In-place compaction: the removed entry is overwritten by the tail, and the
+	 * index does not advance so the swapped-in entry is re-examined. Same entries
+	 * flushed and removed as before, one traversal instead of two. */
 	int flushed_count = 0;
-	for (int i = 0; i < hash_count; i++) {
-		if (file_hashes[i].pid == pid && file_hashes[i].count > 1) {
+	int removed_count = 0;
+	int i = 0;
+	while (i < hash_count) {
+		if (file_hashes[i].pid != pid) {
+			i++;
+			continue;
+		}
+		if (file_hashes[i].count > 1) {
 			if (env.verbose) {
-				fprintf(stderr, "DEBUG: Flushing FILE_OPEN aggregation on process exit, PID %d, count=%u\n", 
+				fprintf(stderr, "DEBUG: Flushing FILE_OPEN aggregation on process exit, PID %d, count=%u\n",
 					pid, file_hashes[i].count);
 			}
 			// Create fake event structure for aggregated output
@@ -420,8 +516,8 @@ static void flush_pid_file_opens(pid_t pid, uint64_t timestamp_ns)
 				.start_time_ns = file_hashes[i].start_time_ns,
 				.parent_start_time_ns = file_hashes[i].parent_start_time_ns,
 				.exit_event = false,
-                    .syscall_ret = file_hashes[i].syscall_ret,
-                    .syscall_completed = file_hashes[i].syscall_completed,
+				.syscall_ret = file_hashes[i].syscall_ret,
+				.syscall_completed = file_hashes[i].syscall_completed,
 				.file_op = {
 					.fd = -1,
 					.flags = file_hashes[i].flags,
@@ -432,25 +528,22 @@ static void flush_pid_file_opens(pid_t pid, uint64_t timestamp_ns)
 			fake_event.comm[TASK_COMM_LEN - 1] = '\0';
 			strncpy(fake_event.file_op.filepath, file_hashes[i].filepath, MAX_FILENAME_LEN - 1);
 			fake_event.file_op.filepath[MAX_FILENAME_LEN - 1] = '\0';
-			print_file_event(&fake_event, timestamp_ns, file_hashes[i].count - 1, "\"reason\":\"process_exit\"");
+			// REVERTED (ADR-0123): deferring the flush here made the stall *worse*
+			// (handle_ns_max 0.21 s → 1.27 s, lost 0 → 27,102). Batching lets the
+			// stdio buffer grow, so the eventual single flush writes more bytes in
+			// one blocking call. Per-event flushing keeps each write small.
+			print_file_event(&fake_event, timestamp_ns, file_hashes[i].count - 1,
+					 "\"reason\":\"process_exit\"");
 			flushed_count++;
 		}
+		// Remove this entry by moving the last one here; do not advance `i`.
+		file_hashes[i] = file_hashes[hash_count - 1];
+		hash_count--;
+		removed_count++;
 	}
-	
-	// Remove all entries for this PID
-	int removed_count = 0;
-	for (int i = 0; i < hash_count; i++) {
-		if (file_hashes[i].pid == pid) {
-			// Remove this entry by moving last entry to this position
-			file_hashes[i] = file_hashes[hash_count - 1];
-			hash_count--;
-			removed_count++;
-			i--; // Recheck this position since we moved an entry here
-		}
-	}
-	
+
 	if (env.verbose && removed_count > 0) {
-		fprintf(stderr, "DEBUG: Cleared %d FILE_OPEN aggregation entries for PID %d (flushed %d)\n", 
+		fprintf(stderr, "DEBUG: Cleared %d FILE_OPEN aggregation entries for PID %d (flushed %d)\n",
 			removed_count, pid, flushed_count);
 	}
 }
@@ -781,6 +874,9 @@ void print_loss_stats(const uint64_t reasons[DROP_REASON_MAX])
 	uint64_t pending_dropped = reasons[DROP_PENDING_TABLE_FULL];
 	uint64_t global_user_read = reasons[DROP_USER_READ_FAILED];
 	uint64_t send_meta_dropped = reasons[DROP_SEND_META_MISSING];
+	/* ADR-0046: a transport this build does not model. Reported separately so
+	 * an unmodelled family is a visible coverage fact, not silence. */
+	uint64_t unmodelled_family = reasons[DROP_UNMODELLED_FAMILY];
 	uint64_t observed = user_read_target + user_read_outside +
 			    user_read_unresolved;
 	uint64_t missing = global_user_read > observed ?
@@ -802,7 +898,18 @@ void print_loss_stats(const uint64_t reasons[DROP_REASON_MAX])
 		"\"user_read_scope_consistent\":%s,"
 		"\"tracker_stale_events\":%llu,"
 		"\"send_meta_dropped\":%llu,"
-		"\"rate_limit_drops\":%llu,\"aggregation_table_full\":%llu}\n",
+		"\"unmodelled_family_dropped\":%llu,"
+		"\"rate_limit_drops\":%llu,\"aggregation_table_full\":%llu,"
+		/* Helper-side timing (ADR-0110): separates a full stdout pipe from a slow
+		 * tracker from CPU contention. Observational only. */
+		"\"flush_calls\":%llu,\"flush_ns_avg\":%llu,\"flush_ns_max\":%llu,"
+		"\"flush_over_1ms\":%llu,\"handle_calls\":%llu,"
+		"\"handle_ns_avg\":%llu,\"handle_ns_max\":%llu,"
+		/* Busiest one-second window (ADR-0170): the average hides bursts, and a
+		 * burst is what actually overruns the ringbuf. */
+		"\"peak_window_calls\":%llu,"
+		/* Busiest 100 ms window, scaled to events/s (ADR-0171). */
+		"\"peak_fine_per_s\":%llu}\n",
 		(unsigned long long)dropped,
 		(unsigned long long)raw_dropped,
 		(unsigned long long)ringbuf_dropped,
@@ -816,8 +923,18 @@ void print_loss_stats(const uint64_t reasons[DROP_REASON_MAX])
 		user_read_scope_consistent ? "true" : "false",
 		(unsigned long long)tracker_stale_events,
 		(unsigned long long)send_meta_dropped,
+		(unsigned long long)unmodelled_family,
 		(unsigned long long)rate_limit_drops,
-		(unsigned long long)aggregation_table_full);
+		(unsigned long long)aggregation_table_full,
+		(unsigned long long)flush_calls,
+		(unsigned long long)(flush_calls ? flush_ns_total / flush_calls : 0),
+		(unsigned long long)flush_ns_max,
+		(unsigned long long)flush_ns_over_1ms,
+		(unsigned long long)handle_calls,
+		(unsigned long long)(handle_calls ? handle_ns_total / handle_calls : 0),
+		(unsigned long long)handle_ns_max,
+		(unsigned long long)rate_peak_window_calls,
+		(unsigned long long)(rate_peak_fine_calls * 10));
 }
 
 static void print_dropped_events(struct process_bpf *skel)
@@ -838,7 +955,49 @@ static void print_dropped_events(struct process_bpf *skel)
 	print_loss_stats(reasons);
 }
 
+/* Emit a synthetic EXEC when FILTER mode adopts a process from a file/network
+ * event after its real EXEC was dropped. Delegation needs a spawn witness; a
+ * file event alone is not one. `/proc/<pid>/exe` supplies the executable path
+ * so custom-named agent binaries still match the agent catalog. */
+static void emit_synthetic_exec(const struct event *e, uint64_t timestamp_ns)
+{
+	char exe[512] = {};
+	char proc_path[64];
+	ssize_t len;
+
+	snprintf(proc_path, sizeof(proc_path), "/proc/%d/exe", e->pid);
+	len = readlink(proc_path, exe, sizeof(exe) - 1);
+	if (len <= 0)
+		snprintf(exe, sizeof(exe), "%s", e->comm);
+
+	printf("{");
+	printf("\"timestamp\":%llu,", (unsigned long long)timestamp_ns);
+	printf("\"event\":\"EXEC\",\"outcome\":\"succeeded\",\"syscall_ret\":0,");
+	printf("\"synthetic\":true,");
+	printf("\"comm\":"); json_print_str(e->comm); printf(",");
+	printf("\"pid\":%d,", e->pid);
+	printf("\"ppid\":%d", e->ppid);
+	printf(",\"start_time_ns\":%llu", (unsigned long long)e->start_time_ns);
+	printf(",\"parent_start_time_ns\":%llu", (unsigned long long)e->parent_start_time_ns);
+	printf(",\"filename\":"); json_print_str(exe);
+	printf(",\"full_command\":\"\"");
+	printf("}\n");
+	fflush(stdout);
+}
+
+static int handle_event_inner(void *ctx, void *data, size_t data_sz);
+static int handle_event_inner(void *ctx, void *data, size_t data_sz);
+
+/* Wrapper that records how long one event takes to handle (ADR-0110). */
 static int handle_event(void *ctx, void *data, size_t data_sz)
+{
+	uint64_t t0 = now_ns_monotonic();
+	int rc = handle_event_inner(ctx, data, data_sz);
+	record_handle_ns(now_ns_monotonic() - t0);
+	return rc;
+}
+
+static int handle_event_inner(void *ctx, void *data, size_t data_sz)
 {
 	const struct event *e = data;
 	struct pid_tracker *tracker = (struct pid_tracker *)ctx;
@@ -905,7 +1064,11 @@ static int handle_event(void *ctx, void *data, size_t data_sz)
 					printf(",\"rate_limit_warning\":\"Process had %d+ file ops per second\"", MAX_DISTINCT_FILES_PER_SEC);
 				}
 				printf("}\n");
-				fflush(stdout);
+				{
+					uint64_t _t0 = now_ns_monotonic();
+					fflush(stdout);
+					record_flush_ns(now_ns_monotonic() - _t0);
+				}
 
 				// Flush all pending FILE_OPEN aggregations for this PID
 				flush_pid_file_opens(e->pid, timestamp_ns);
@@ -928,7 +1091,11 @@ static int handle_event(void *ctx, void *data, size_t data_sz)
 					printf(",\"full_command\":"); json_print_str(e->full_command);
 					print_exec_metadata(e);
 					printf("}\n");
+					{
+					uint64_t _t0 = now_ns_monotonic();
 					fflush(stdout);
+					record_flush_ns(now_ns_monotonic() - _t0);
+				}
 				} else if (tracker->filter_mode == FILTER_MODE_FILTER) {
 					// In filter mode, don't report untracked processes
 					break;
@@ -951,7 +1118,11 @@ static int handle_event(void *ctx, void *data, size_t data_sz)
 					printf(",\"full_command\":"); json_print_str(e->full_command);
 					print_exec_metadata(e);
 					printf("}\n");
+					{
+					uint64_t _t0 = now_ns_monotonic();
 					fflush(stdout);
+					record_flush_ns(now_ns_monotonic() - _t0);
+				}
 				}
 			}
 			break;
@@ -971,13 +1142,18 @@ static int handle_event(void *ctx, void *data, size_t data_sz)
 			printf(",\"parent_start_time_ns\":%llu", (unsigned long long)e->parent_start_time_ns);
 			printf(",\"command\":"); json_print_str(e->command);
 			printf("}\n");
-			fflush(stdout);
+			{
+					uint64_t _t0 = now_ns_monotonic();
+					fflush(stdout);
+					record_flush_ns(now_ns_monotonic() - _t0);
+				}
 			break;
 
 		case EVENT_TYPE_NETWORK_OPERATION:
 			if (!should_report_network(tracker, e->pid)) {
 				if (!pid_tracker_is_tracked(tracker, e->pid)
 				    && pid_tracker_parent_matches(tracker, e->ppid, e->parent_start_time_ns)) {
+					emit_synthetic_exec(e, timestamp_ns);
 					pid_tracker_add(tracker, e->pid, e->ppid);
                     pid_tracker_observe_identity(tracker, e->pid, e->start_time_ns);
 				}
@@ -1000,8 +1176,19 @@ static int handle_event(void *ctx, void *data, size_t data_sz)
 			break;
 
 		case EVENT_TYPE_FILE_OPERATION:
-			// Only handle FILE_OPEN events, skip FILE_CLOSE
-			if (!e->file_op.is_open) {
+			/* `is_open` only marks the open variants. Every other descriptor
+			 * lifecycle event must survive this filter or the user-space fd->path
+			 * map goes stale:
+			 *   - READ/WRITE carry content I/O against an open descriptor;
+			 *   - CLOSE invalidates the mapping (ADR-0204);
+			 *   - DUP aliases one descriptor onto another (ADR-0205).
+			 * Missing CLOSE here meant the hook fired but nothing was ever
+			 * printed, so `forget_fd` never ran and 3.4% of writes stayed
+			 * mis-associated (ADR-0206). */
+			if (!e->file_op.is_open && e->file_op.op != FILE_OP_READ &&
+			    e->file_op.op != FILE_OP_WRITE &&
+			    e->file_op.op != FILE_OP_CLOSE &&
+			    e->file_op.op != FILE_OP_DUP) {
 				break;
 			}
 
@@ -1015,6 +1202,7 @@ static int handle_event(void *ctx, void *data, size_t data_sz)
 			if (!should_report_file_ops(tracker, e->pid)) {
 				if (!pid_tracker_is_tracked(tracker, e->pid)
 				    && pid_tracker_parent_matches(tracker, e->ppid, e->parent_start_time_ns)) {
+					emit_synthetic_exec(e, timestamp_ns);
 					pid_tracker_add(tracker, e->pid, e->ppid);
                     pid_tracker_observe_identity(tracker, e->pid, e->start_time_ns);
 				}
@@ -1059,7 +1247,11 @@ static int handle_event(void *ctx, void *data, size_t data_sz)
 			printf("\"event\":\"UNKNOWN\",");
 			printf("\"event_type\":%d", e->type);
 			printf("}\n");
-			fflush(stdout);
+			{
+					uint64_t _t0 = now_ns_monotonic();
+					fflush(stdout);
+					record_flush_ns(now_ns_monotonic() - _t0);
+				}
 			break;
 	}
 
@@ -1201,7 +1393,14 @@ int main(int argc, char **argv)
         goto cleanup;
     err = 0;
 
-	/* Process events */
+	/* Process events.
+	 *
+	 * REVERTED (ADR-0137): draining with `ring_buffer__consume` before falling
+	 * back to `poll` measured *worse* — 20k-25k drops in 3 of 5 captures versus
+	 * 13k-20k in 4 of 5, and the event rate split into two modes (2.7k/s and
+	 * 5.0k/s) instead of one. Busy-draining the ring competes with the producer
+	 * for the same pages; the short `poll` lets the kernel commit samples before
+	 * we read them. */
 	while (!exiting) {
 		err = ring_buffer__poll(rb, 100 /* timeout, ms */);
 		/* Ctrl-C will cause -EINTR */

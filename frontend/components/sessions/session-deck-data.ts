@@ -109,7 +109,7 @@ function firstAttribute(attributes: SpanAttribute[], keys: string[]): string | n
 }
 
 const DETAIL_KEYS: Record<string, string[]> = {
-  request: ['gen_ai.request.model', 'gen_ai.response.model', 'mtl.protocol.family'],
+  request: ['gen_ai.request.model', 'gen_ai.response.model', 'mtl.protocol.family', 'mtl.reasoning.chars'],
   tool_proposed: ['gen_ai.tool.name', 'mtl.link.basis', 'gen_ai.tool.call.id'],
   tool_dispatched: ['gen_ai.tool.name', 'mtl.link.basis', 'gen_ai.tool.call.id'],
   process: ['process.executable.name', 'process.command', 'process.pid'],
@@ -117,7 +117,8 @@ const DETAIL_KEYS: Record<string, string[]> = {
   network: ['net.peer.name', 'server.address', 'mtl.effect.outcome'],
   effect: ['mtl.effect.kind', 'mtl.effect.outcome'],
   agent: ['gen_ai.agent.name', 'mtl.agent.name', 'mtl.agent.local_id'],
-  reasoning: ['mtl.reasoning.visibility', 'mtl.reasoning.source'],
+  reasoning: ['mtl.reasoning.chars', 'mtl.reasoning.visibility', 'mtl.reasoning.source'],
+  memory: ['mtl.memory.target_digest', 'mtl.effect.outcome', 'mtl.effect.kind'],
   error: ['error.type', 'mtl.error.type'],
   unknown: ['mtl.effect.kind', 'mtl.status'],
 };
@@ -252,6 +253,7 @@ export function buildDeckTimeline(
   spans: Span[] | null,
   rows: TrajectoryRow[],
   traceId: string | null = null,
+  stateFilter: string | null = null,
 ): DeckTimeline {
   const rowsByObservation = new Map<string, TrajectoryRow>();
   const rowsBySpanId = new Map<string, TrajectoryRow>();
@@ -298,13 +300,36 @@ export function buildDeckTimeline(
   const windowStartNs = startCandidates.length > 0 ? Math.min(...startCandidates) : 0;
   const windowEndNs = endCandidates.length > 0 ? Math.max(...endCandidates) : windowStartNs;
 
+  const filteredEntries = stateFilter ? entries.filter((entry) => stateMatchesLane(stateFilter, entry.lane)) : entries;
   return {
     basis: spans && spans.length > 0 ? 'spans' : 'trajectory',
     traceId,
-    entries,
+    entries: filteredEntries,
     windowStartNs,
     windowEndNs: windowEndNs > windowStartNs ? windowEndNs : windowStartNs + 1_000_000,
   };
+}
+
+/** Map a state interval to the span lanes it contains. */
+function stateMatchesLane(state: string, lane: SpanLane): boolean {
+  switch (state) {
+    case 'llm':
+      return lane === 'request';
+    case 'tool':
+      return lane === 'tool_proposed' || lane === 'tool_dispatched';
+    case 'memory':
+    case 'memory_read':
+    case 'memory_write':
+      return lane === 'memory';
+    case 'process':
+      return lane === 'process';
+    case 'effect':
+      return lane === 'file' || lane === 'network' || lane === 'effect';
+    case 'agent':
+      return lane === 'agent';
+    default:
+      return true;
+  }
 }
 
 export type EffectOutcome = 'success' | 'failure' | 'unknown';

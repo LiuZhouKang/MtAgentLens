@@ -98,3 +98,59 @@ def test_safe_decisions_set_is_explicit() -> None:
     assert "Safe" in SAFE_DECISIONS
     assert "Info" in SAFE_DECISIONS
     assert "Attack" not in SAFE_DECISIONS
+
+
+def _add_decision_layer(path: Path, *, nodes: int, claims: int) -> None:
+    conn = sqlite3.connect(path)
+    conn.execute("create table graph_nodes (node_id text)")
+    conn.execute("create table responsibility_claims (claim_id text)")
+    for _ in range(nodes):
+        conn.execute("insert into graph_nodes values ('n')")
+    for _ in range(claims):
+        conn.execute("insert into responsibility_claims values ('c')")
+    conn.commit()
+    conn.close()
+
+
+def test_reachability_reports_unreachable_decision_layer(tmp_path: Path) -> None:
+    """A corpus whose decision layer never ran cannot express a false positive.
+
+    Measured 2026-11-23 on the real G3 corpus: graph/claims/policy were all zero
+    in 60/60 captures, so the zero-event bound described a detector with no
+    decision-layer input. The bound must therefore carry its precondition.
+    """
+    from scripts.evaluation.g3_zero_event import decision_layer_reachability
+
+    db = tmp_path / "a.log.responsibility.db"
+    _make_db(db, ["Uncertain"])  # alerts exist, but no graph/claims/policy
+    report = decision_layer_reachability([db])
+    assert report["checked"] == 1
+    assert report["reachable"] == 0
+    assert report["fpr_bound_is_meaningful"] is False
+    assert "no decision-layer input" in report["reason"]
+
+
+def test_reachability_is_true_when_decision_layer_ran(tmp_path: Path) -> None:
+    from scripts.evaluation.g3_zero_event import decision_layer_reachability
+
+    db = tmp_path / "b.log.responsibility.db"
+    _make_db(db, ["Safe"])
+    _add_decision_layer(db, nodes=3, claims=1)
+    report = decision_layer_reachability([db])
+    assert report["reachable"] == 1
+    assert report["fpr_bound_is_meaningful"] is True
+
+
+def test_reachability_mixed_corpus_is_not_meaningful(tmp_path: Path) -> None:
+    from scripts.evaluation.g3_zero_event import decision_layer_reachability
+
+    reachable = tmp_path / "c.log.responsibility.db"
+    _make_db(reachable, ["Safe"])
+    _add_decision_layer(reachable, nodes=1, claims=0)
+    empty = tmp_path / "d.log.responsibility.db"
+    _make_db(empty, ["Uncertain"])
+    report = decision_layer_reachability([reachable, empty])
+    assert report["checked"] == 2
+    assert report["reachable"] == 1
+    assert report["fpr_bound_is_meaningful"] is False
+    assert report["unreachable_ids"] == ["d.log.responsibility.db"]

@@ -47,6 +47,10 @@ export type WorkspaceSession = {
   wall_ms: number | null;
   pairing: string | null;
   spans: number | null;
+  memory_reads: number;
+  memory_writes: number;
+  memory_targets: number;
+  reasoning_chars: number;
   started_at_ns: number | null;
   summary: SessionSummary | null;
 };
@@ -89,6 +93,10 @@ export function fromSummary(summary: SessionSummary): WorkspaceSession {
     wall_ms: summary.wall_ms,
     pairing: summary.pairing,
     spans: summary.spans,
+    memory_reads: 0,
+    memory_writes: 0,
+    memory_targets: 0,
+    reasoning_chars: 0,
     started_at_ns: summary.started_at_ns,
     summary,
   };
@@ -107,6 +115,10 @@ export function fromIndexRow(row: SessionIndexRow): WorkspaceSession {
     wall_ms: row.wall_ms,
     pairing: row.pairing,
     spans: row.spans,
+    memory_reads: row.memory_reads ?? 0,
+    memory_writes: row.memory_writes ?? 0,
+    memory_targets: row.memory_targets ?? 0,
+    reasoning_chars: row.reasoning_chars ?? 0,
     started_at_ns: row.started_at_ns,
     summary: null,
   };
@@ -114,7 +126,14 @@ export function fromIndexRow(row: SessionIndexRow): WorkspaceSession {
 
 /** Attach a full summary to an index row (selected session detail). */
 export function withSummary(item: WorkspaceSession, summary: SessionSummary): WorkspaceSession {
-  return { ...fromSummary(summary), run_id: summary.run_id || item.run_id };
+  return {
+    ...fromSummary(summary),
+    run_id: summary.run_id || item.run_id,
+    memory_reads: item.memory_reads,
+    memory_writes: item.memory_writes,
+    memory_targets: item.memory_targets,
+    reasoning_chars: item.reasoning_chars,
+  };
 }
 
 export function workspaceTokens(item: WorkspaceSession): number | null {
@@ -250,7 +269,7 @@ export function runLabel(run: RunIndexEntry): string {
 
 export function runStatusLabel(run: RunIndexEntry): string {
   if (run.run_id === 'live') return 'live';
-  if (run.state === 'final') return run.final_verdict ?? 'final';
+  if (run.state === 'final') return run.final_verdict?.decision ?? 'final';
   if (run.state === 'unknown') return 'unknown';
   return run.state;
 }

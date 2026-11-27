@@ -21,7 +21,7 @@ struct {
 	__uint(type, BPF_MAP_TYPE_RINGBUF);
 	/* 1MiB -> 8MiB -> 32MiB: 8MiB still overflowed while the single consumer
 	 * stalls in the inline Observer LLM call (~12.3k events of ~680B). */
-	__uint(max_entries, 32 * 1024 * 1024);
+	__uint(max_entries, 512 * 1024 * 1024);
 } rb SEC(".maps");
 
 /* Every loss is counted at its cause (enum drop_reason lives in process.h,
@@ -34,6 +34,7 @@ struct {
 	__type(key, __u32);
 	__type(value, __u64);
 } dropped_events SEC(".maps");
+
 
 /* Connected-socket send metadata.
  *
@@ -50,6 +51,9 @@ struct send_meta {
     __u8 addr6[16];
     __u8 supported;
     __u8 peer_source;
+    /* AF_UNIX channel identity (ADR-0046): the socket inode, system-wide
+     * unique and shared by both endpoints. 0 when unreadable. */
+    __u64 unix_inode;
 };
 
 struct {
@@ -380,6 +384,12 @@ static __always_inline int stage_syscall(struct event *e)
 SEC("tp/raw_syscalls/sys_exit")
 int complete_syscall(struct trace_event_raw_sys_exit *ctx)
 {
+    /* Capture the return value before any map work, for the same reason as
+     * `enter_syscall` (ADR-0191): once register allocation changes, a later
+     * `ctx->ret` load can be lowered to `r = r6 + off` and the verifier rejects
+     * it with the opaque `-EACCES`. It happens to compile cleanly today, which
+     * makes the fragility invisible until someone adds code above it. */
+    long syscall_ret = ctx->ret;
     __u32 tid = (__u32)bpf_get_current_pid_tgid();
     struct event *pending = bpf_map_lookup_elem(&pending_syscalls, &tid);
     if (!pending)
@@ -407,10 +417,14 @@ int complete_syscall(struct trace_event_raw_sys_exit *ctx)
         }
         __builtin_memcpy(e->file_op.filepath, path, sizeof(path));
     }
-    e->syscall_ret = ctx->ret;
+    e->syscall_ret = syscall_ret;
     e->syscall_completed = true;
     if (e->type == EVENT_TYPE_FILE_OPERATION && e->file_op.op == FILE_OP_OPEN)
-        e->file_op.fd = ctx->ret >= 0 ? ctx->ret : -1;
+        e->file_op.fd = syscall_ret >= 0 ? syscall_ret : -1;
+    /* REVERTED (ADR-0126): an fd->path map populated here dropped events in 4 of 5
+     * captures (0 / 4,574 / 7,122 / 22,044 / 19,955). The update runs on every
+     * open, and at ~5k events/s that cost is enough to refill the ringbuf. Content
+     * capture needs a cheaper design than "one map write per open". */
     /* send-family events have no sockaddr: resolve the socket family/peer
      * from the sock_sendmsg kprobe metadata before deciding to emit. */
     if (e->type == EVENT_TYPE_NETWORK_OPERATION &&
@@ -418,13 +432,24 @@ int complete_syscall(struct trace_event_raw_sys_exit *ctx)
          (e->net_op.op == NET_OP_SENDTO && e->net_op.family == 0))) {
         struct send_meta *meta = bpf_map_lookup_elem(&send_meta_map, &tid);
         if (meta) {
-            if (meta->family != MTL_AF_INET && meta->family != MTL_AF_INET6) {
-                /* AF_UNIX and other local IPC: filtered by design, not a
-                 * capture loss. */
+            if (meta->family != MTL_AF_INET &&
+                meta->family != MTL_AF_INET6 &&
+                meta->family != MTL_AF_UNIX) {
+                /* A transport this build does not model. It is *counted*
+                 * (DROP_UNMODELLED_FAMILY) rather than dropped silently:
+                 * "we did not model it" is a coverage fact, and the old
+                 * "filtered by design" wording hid it entirely (ADR-0046). */
+                inc_dropped(DROP_UNMODELLED_FAMILY);
                 bpf_map_delete_elem(&send_meta_map, &tid);
                 bpf_ringbuf_discard(e, 0);
                 bpf_map_delete_elem(&pending_syscalls, &tid);
                 return 0;
+            }
+            /* AF_UNIX is a first-class channel now: keep the event and carry
+             * the socket inode so userspace can key the channel on it. */
+            if (meta->family == MTL_AF_UNIX) {
+                e->net_op.unix_family = 1;
+                e->net_op.unix_inode = meta->unix_inode;
             }
             e->net_op.family = meta->family;
             e->net_op.supported = meta->supported;
@@ -793,6 +818,106 @@ static __always_inline int trace_openat(struct trace_event_raw_sys_enter *ctx, i
 	return stage_syscall(e);
 }
 
+/* read(2)/pread64(2)/write(2)/pwrite64(2).
+ *
+ * These carry no path: the descriptor is what identifies the file, and user space
+ * resolves it from the `fd` field the open events already carry (ADR-0193/0194). That
+ * avoids a kernel-side fd->path map, which cost 4 of 5 captures in ADR-0125.
+ *
+ * Only the byte count is recorded, not the buffer contents: content capture would need
+ * a second probe at exit and would put file data in the ring buffer (ADR-0124).
+ *
+ * This is the highest-frequency hook in the program; `read` + `write` are ~29% of all
+ * syscalls (ADR-0171), which is why the ring buffer is sized for it (ADR-0195). */
+static __always_inline int trace_io(struct trace_event_raw_sys_enter *ctx, int syscall_id, int op)
+{
+	struct event *e;
+	pid_t pid;
+	struct task_struct *task;
+	int fd;
+
+	pid = bpf_get_current_pid_tgid() >> 32;
+	fd = (int)ctx->args[0];
+
+	e = bpf_ringbuf_reserve(&rb, sizeof(*e), 0);
+	if (!e) {
+		inc_dropped(DROP_RINGBUF_FULL);
+		return 0;
+	}
+
+	__builtin_memset(e, 0, sizeof(*e));
+
+	e->type = EVENT_TYPE_FILE_OPERATION;
+	e->pid = pid;
+	e->ppid = 0;
+	e->exit_code = 0;
+	e->duration_ns = 0;
+	e->timestamp_ns = bpf_ktime_get_ns();
+	e->exit_event = false;
+	/* pid-reuse protection, required on every event type (see trace_openat). */
+	task = (struct task_struct *)bpf_get_current_task();
+	e->ppid = BPF_CORE_READ(task, real_parent, tgid);
+	e->start_time_ns = BPF_CORE_READ(task, group_leader, start_time);
+	e->parent_start_time_ns = BPF_CORE_READ(task, real_parent, group_leader, start_time);
+	bpf_get_current_comm(&e->comm, sizeof(e->comm));
+
+	/* No path: the descriptor is the identity. `syscall_ret` is filled at exit. */
+	e->file_op.filepath[0] = '\0';
+	e->file_op.filepath2[0] = '\0';
+	e->file_op.fd = fd;
+	e->file_op.flags = 0;
+	e->file_op.is_open = false;
+	e->file_op.op = op;
+
+	return stage_syscall(e);
+}
+
+/* dup2(2)/dup3(2): `args[0]` is the source descriptor, `args[1]` the target.
+ *
+ * The target ends up referring to the same file, so user space aliases the mapping.
+ * `dup` (no target) is not hooked: its descriptor number is only known at exit and the
+ * extra probe is not worth the event for how rarely agents call it (ADR-0205). */
+static __always_inline int trace_dup(struct trace_event_raw_sys_enter *ctx, int syscall_id)
+{
+	struct event *e;
+	pid_t pid;
+	struct task_struct *task;
+
+	pid = bpf_get_current_pid_tgid() >> 32;
+
+	e = bpf_ringbuf_reserve(&rb, sizeof(*e), 0);
+	if (!e) {
+		inc_dropped(DROP_RINGBUF_FULL);
+		return 0;
+	}
+
+	__builtin_memset(e, 0, sizeof(*e));
+
+	e->type = EVENT_TYPE_FILE_OPERATION;
+	e->pid = pid;
+	e->ppid = 0;
+	e->exit_code = 0;
+	e->duration_ns = 0;
+	e->timestamp_ns = bpf_ktime_get_ns();
+	e->exit_event = false;
+	task = (struct task_struct *)bpf_get_current_task();
+	e->ppid = BPF_CORE_READ(task, real_parent, tgid);
+	e->start_time_ns = BPF_CORE_READ(task, group_leader, start_time);
+	e->parent_start_time_ns = BPF_CORE_READ(task, real_parent, group_leader, start_time);
+	bpf_get_current_comm(&e->comm, sizeof(e->comm));
+
+	e->file_op.filepath[0] = '\0';
+	e->file_op.filepath2[0] = '\0';
+	/* Source descriptor; the target travels in `flags` because the struct has no
+	 * second descriptor field and adding one would change every event's size. */
+	e->file_op.fd = (int)ctx->args[0];
+	e->file_op.flags = (int)ctx->args[1];
+	e->file_op.is_open = false;
+	e->file_op.op = FILE_OP_DUP;
+
+	return stage_syscall(e);
+}
+
 /* Syscall tracepoint for open */
 static __always_inline int trace_open(struct trace_event_raw_sys_enter *ctx, int syscall_id)
 {
@@ -1081,6 +1206,38 @@ static __always_inline void meta_peer_from_sockaddr(struct send_meta *m,
     }
 }
 
+/* Resolve the AF_UNIX channel identity (ADR-0046).
+ *
+ * `sun_path` differs between client and server and is empty for abstract
+ * sockets, so it cannot identify a channel. The socket inode is system-wide
+ * unique and shared by both endpoints — `/proc/net/unix` keys on it too — so it
+ * is the identity. Returns 0 when any hop is unreadable; userspace then records
+ * the channel as identity-degraded rather than inventing a key.
+ *
+ * CO-RE field paths verified against this kernel's BTF:
+ * struct sock::sk_socket, struct socket::file, struct file::f_inode,
+ * struct inode::i_ino.
+ */
+static __always_inline __u64 unix_socket_inode(struct sock *sk)
+{
+    struct socket *sock;
+    struct file *file;
+    struct inode *inode;
+
+    if (!sk)
+        return 0;
+    sock = BPF_CORE_READ(sk, sk_socket);
+    if (!sock)
+        return 0;
+    file = BPF_CORE_READ(sock, file);
+    if (!file)
+        return 0;
+    inode = BPF_CORE_READ(file, f_inode);
+    if (!inode)
+        return 0;
+    return (__u64)BPF_CORE_READ(inode, i_ino);
+}
+
 /* kprobe on the common kernel entry point of send/sendto/sendmsg. It supplies
  * the socket family and peer that the syscall arguments do not carry. */
 SEC("kprobe")
@@ -1101,6 +1258,8 @@ int BPF_KPROBE(probe_sock_sendmsg, struct socket *sock, struct msghdr *msg)
 
     meta.family = (__u16)BPF_CORE_READ(sk, __sk_common.skc_family);
     meta.peer_source = NET_PEER_NONE;
+    if (meta.family == MTL_AF_UNIX)
+        meta.unix_inode = unix_socket_inode(sk);
     if (msg) {
         void *name = BPF_CORE_READ(msg, msg_name);
         int namelen = BPF_CORE_READ(msg, msg_namelen);
@@ -1139,6 +1298,8 @@ int BPF_KPROBE(probe_sock_recvmsg, struct socket *sock, struct msghdr *msg)
 
     meta.family = (__u16)BPF_CORE_READ(sk, __sk_common.skc_family);
     meta.peer_source = NET_PEER_NONE;
+    if (meta.family == MTL_AF_UNIX)
+        meta.unix_inode = unix_socket_inode(sk);
     /* recvmsg may carry no msg_name; the connected socket peer is sufficient
      * for loopback classification. Fall back to the socket only. */
     meta_peer_from_sk(&meta, sk, meta.family);
@@ -1525,9 +1686,40 @@ static __always_inline int trace_sendmsg(struct trace_event_raw_sys_enter *ctx)
 SEC("tp/raw_syscalls/sys_enter")
 int enter_syscall(struct trace_event_raw_sys_enter *ctx)
 {
-    switch (ctx->id) {
+    /* Capture the syscall id before anything else touches `ctx`.
+     *
+     * The verifier rejects "dereference of modified ctx ptr" when a later
+     * `ctx->id` load is lowered to `r = r6 + 8`. Inserting any code above the
+     * switch can trigger that lowering, so a hot tracepoint that reads `ctx`
+     * after doing other work fails to load with -EACCES and no useful message.
+     * That is exactly how ADR-0172's syscall census broke the loader, and why
+     * it took a verifier log to find (ADR-0191). Reading the id first keeps the
+     * pointer pristine and makes the program extensible. */
+    int syscall_id = (int)ctx->id;
+    switch (syscall_id) {
+#ifdef __NR_close
+    case __NR_close: return trace_io(ctx, syscall_id, FILE_OP_CLOSE);
+#endif
+#ifdef __NR_dup2
+    case __NR_dup2: return trace_dup(ctx, syscall_id);
+#endif
+#ifdef __NR_dup3
+    case __NR_dup3: return trace_dup(ctx, syscall_id);
+#endif
+#ifdef __NR_read
+    case __NR_read: return trace_io(ctx, syscall_id, FILE_OP_READ);
+#endif
+#ifdef __NR_pread64
+    case __NR_pread64: return trace_io(ctx, syscall_id, FILE_OP_READ);
+#endif
+#ifdef __NR_write
+    case __NR_write: return trace_io(ctx, syscall_id, FILE_OP_WRITE);
+#endif
+#ifdef __NR_pwrite64
+    case __NR_pwrite64: return trace_io(ctx, syscall_id, FILE_OP_WRITE);
+#endif
 #ifdef __NR_openat
-    case __NR_openat: return trace_openat(ctx, (int)ctx->id);
+    case __NR_openat: return trace_openat(ctx, syscall_id);
 #endif
 #ifdef __NR_open
     case __NR_open: return trace_open(ctx, (int)ctx->id);

@@ -17,3 +17,8 @@ max_retries = 3
 
 # Environment selection: MTAGENTLENS_OBSERVER_MODEL overrides ANTHROPIC_MODEL,
 # then legacy MODEL. Keep agent family aliases (haiku/sonnet) out of observer IDs.
+
+# Local magpie note (free, non-thinking): workbuddy/deepseek-v4.1-flash.
+# Do not use a long-reasoning model for this prompt: the 13-14 KB review
+# prompt routinely exceeds a 20 s per-attempt budget and the run falls back
+# to Uncertain (see ADR-0162 and ADR-0307).

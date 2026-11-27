@@ -180,6 +180,16 @@ pub struct EvidenceNode {
     pub kind: NodeKind,
     pub roles: Vec<Role>,
     pub witness_ok: bool,
+    /// True only when the evidence behind this node was produced by a
+    /// separately validated producer boundary (an attested bridge), not merely
+    /// observed by the passive pipeline.
+    ///
+    /// `witness_ok` answers "did we see it"; `attested` answers "was the
+    /// producer of that observation independently trusted". Conflating the two
+    /// is exactly the audit's "do not promote correlations into causes" defect:
+    /// a singleton candidate set would otherwise certify a unique root from
+    /// observational correlation alone.
+    pub attested: bool,
     pub claim_key: String,
     pub observed_at_ns: u64,
     pub evidence_refs: Vec<String>,
@@ -197,6 +207,7 @@ impl Default for EvidenceNode {
             kind: NodeKind::ContentSpan,
             roles: Vec::new(),
             witness_ok: false,
+            attested: false,
             claim_key: String::new(),
             observed_at_ns: 0,
             evidence_refs: Vec::new(),
@@ -430,6 +441,9 @@ pub fn graph_from_report(report: &WamReport) -> TypedEvidenceGraph {
                         kind: NodeKind::Dispatch,
                         roles: vec![Role::ToolDispatcher, Role::OperationalPivot],
                         witness_ok: true,
+                        // Attestation is carried by the fact, never inferred from
+                        // the fact's mere presence (ADR-0044).
+                        attested: fact.is_some_and(|fact| fact.attested),
                         claim_key: claim.clone(),
                         observed_at_ns: witness.observed_at_ns,
                         evidence_refs: witness.evidence_refs.clone(),
@@ -511,6 +525,9 @@ pub fn graph_from_report(report: &WamReport) -> TypedEvidenceGraph {
                         kind: NodeKind::Effect,
                         roles,
                         witness_ok: true,
+                        // syscall-observed effect: witnessed; attested only when
+                        // the producing boundary validated it (ADR-0044).
+                        attested: fact.attested,
                         claim_key: claim.clone(),
                         observed_at_ns: witness.observed_at_ns,
                         evidence_refs: witness.evidence_refs.clone(),
@@ -548,6 +565,8 @@ pub fn graph_from_report(report: &WamReport) -> TypedEvidenceGraph {
                                     kind: NodeKind::Impact,
                                     roles: vec![Role::IndependentImpact],
                                     witness_ok: true,
+                                    // Receiver confirmation is observed, not attested.
+                                    attested: false,
                                     claim_key: claim.clone(),
                                     observed_at_ns: witness.observed_at_ns,
                                     evidence_refs: witness.evidence_refs.clone(),
@@ -1060,7 +1079,13 @@ pub fn certify(request: CersRequest<'_>) -> CersCertificate {
     }
 
     // 6) Uniqueness predicate: all D candidates singleton, benign refuted,
-    // coverage complete. "One chain exists" is never enough.
+    // coverage complete, AND at least one attested association witness.
+    //
+    // "One chain exists" is never enough, and neither is "exactly one candidate
+    // was correlated": a singleton candidate set produced entirely by passive
+    // correlation is a MAY, not a MUST. Without the attestation requirement the
+    // certificate would certify a unique root from observational correlation
+    // alone — the audit's "do not promote correlations into causes" defect.
     let all_singleton = Role::DECISION_RELEVANT
         .iter()
         .all(|role| candidates.get(role).is_some_and(|values| values.len() == 1));
@@ -1068,7 +1093,13 @@ pub fn certify(request: CersRequest<'_>) -> CersCertificate {
         && explanations
             .iter()
             .all(|explanation| !explanation.benign_survives && !explanation.refuted_by.is_empty());
-    if all_singleton && benign_refuted && coverage.complete() {
+    // An attested witness must sit inside the certified slice: an attestation
+    // for a node the certificate never reasoned over cannot support this claim.
+    let attested_witness = slice
+        .iter()
+        .filter_map(|node_id| request.graph.node(node_id))
+        .any(|node| node.attested && node.witness_ok);
+    if all_singleton && benign_refuted && coverage.complete() && attested_witness {
         certificate.uniqueness = true;
         certificate.result = CersOutcome::UniqueWithinCertifiedScope;
     } else {
@@ -1493,24 +1524,27 @@ mod tests {
     }
 
     #[test]
-    fn unique_requires_singletons_benign_refuted_and_complete_coverage() {
+    fn unique_requires_singletons_benign_refuted_complete_coverage_and_attestation() {
         let facts = chain_facts("claim-a", 42, Some(100), None);
         let snapshot = authority(AuthorityDecision::Forbidden);
         let report = report_for(&facts, Some(&snapshot), complete_capture());
         let certificate = certificate_for(&report, Some(&snapshot));
-        // Complete coverage but no independent-impact witness means the
-        // certificate may not claim uniqueness (this case is a file read, so no
-        // receiver role is expected; the graph marks impact missing only for
-        // network effects). File-only effects have no impact role at all.
+        // Every other uniqueness condition holds — singleton decision roles,
+        // refuted benign explanations, complete coverage — but the chain is
+        // built from passive observation only (no attested bridge). The
+        // certificate must therefore abstain: singleton candidates are a MAY,
+        // and "one correlated chain exists" is not a certified cause.
         let reason = format!(
             "{:?} missing={:?}",
             certificate.result, certificate.missing_evidence
         );
         assert!(
-            certificate.result.is_unique(),
-            "expected unique within certified scope: {reason}"
+            !certificate.result.is_unique(),
+            "a passively correlated chain must not certify uniqueness: {reason}"
         );
-        assert!(certificate.uniqueness);
+        assert!(!certificate.uniqueness);
+        // The rest of the predicate still holds, which is what makes this test
+        // meaningful: only the attestation gate is what blocks the claim.
         assert_eq!(certificate.role_candidate_count(Role::ToolDispatcher), 1);
         assert!(
             certificate
@@ -1518,6 +1552,60 @@ mod tests {
                 .iter()
                 .all(|explanation| !explanation.benign_survives)
         );
+    }
+
+    /// R0 evidence-kind contract: a UNIQUE certificate must require at least one
+    /// *attested* association witness, not merely singleton candidates.
+    ///
+    /// This is the falsifiable claim the external audit's §2/M2 row demands
+    /// ("do not promote correlations into causes"). The chain fixture below
+    /// carries no trusted dispatch bridge at all — every link is an
+    /// observational candidate — yet the current predicate declares UNIQUE
+    /// because it only checks singleton candidates + authority refutation +
+    /// complete coverage. Production cannot reach this state today only
+    /// because a live capture has no authority snapshot; ADR-0042 is making
+    /// authority available, which would remove that accidental guard.
+    #[test]
+    fn unique_without_any_attested_bridge_is_forbidden() {
+        let facts = chain_facts("claim-a", 42, Some(100), None);
+        let snapshot = authority(AuthorityDecision::Forbidden);
+        let report = report_for(&facts, Some(&snapshot), complete_capture());
+        let certificate = certificate_for(&report, Some(&snapshot));
+        assert!(
+            !certificate.result.is_unique(),
+            "a certificate with zero attested association witnesses must not claim \
+             uniqueness: {:?}",
+            certificate.result
+        );
+    }
+
+    /// The attestation gate must be *sufficient* as well as necessary: with one
+    /// attested witness the same chain must certify UNIQUE. Otherwise the gate
+    /// could be blocking for an unrelated reason and the previous test would be
+    /// a false confirmation.
+    #[test]
+    fn attested_witness_enables_unique_within_certified_scope() {
+        let mut facts = chain_facts("claim-a", 42, Some(100), None);
+        // Mark the dispatch fact as attested: in production this can only come
+        // from a validated producer boundary, never from a JSON field.
+        for fact in &mut facts {
+            if fact.kind == FactKind::Dispatch {
+                fact.attested = true;
+            }
+        }
+        let snapshot = authority(AuthorityDecision::Forbidden);
+        let report = report_for(&facts, Some(&snapshot), complete_capture());
+        let certificate = certificate_for(&report, Some(&snapshot));
+        let reason = format!(
+            "{:?} missing={:?}",
+            certificate.result, certificate.missing_evidence
+        );
+        assert!(
+            certificate.result.is_unique(),
+            "one attested witness plus a singleton, refuted, complete chain must \
+             certify uniqueness: {reason}"
+        );
+        assert!(certificate.uniqueness);
     }
 
     #[test]

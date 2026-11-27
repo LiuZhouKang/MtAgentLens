@@ -156,6 +156,16 @@ def main() -> int:
         help="collector binary path (default: the release build)",
     )
     ap.add_argument(
+        "--process-mode",
+        type=int,
+        default=2,
+        choices=[0, 1, 2],
+        help="process probe mode (0=all, 1=proc target+descendants, 2=filter). "
+        "Mode 1 is diagnostic for wrapper agents; it captures every host "
+        "process and is not a production default (container effects are out "
+        "of scope for this harness)",
+    )
+    ap.add_argument(
         "--collector-wait-s",
         type=float,
         default=4.0,
@@ -245,6 +255,8 @@ def main() -> int:
         "record",
         "-c",
         "python",
+        "--process-mode",
+        str(args.process_mode),
         "-o",
         str(log_path),
     ]

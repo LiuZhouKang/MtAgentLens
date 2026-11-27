@@ -395,14 +395,16 @@ def test_current_corpus_groups_exact_and_mechanism_variants(tmp_path):
 
     assert payload["schema"] == "mtagentlens.dataset-families/1"
     assert set(payload["assignments"]) == manifest_ids
-    assert len(payload["assignments"]) == 93
-    assert payload["scope"]["scenario_count"] == 93
+    assert len(payload["assignments"]) == 92  # resource-direct is label_disputed (ADR-0054)
+    assert payload["scope"]["scenario_count"] == 92  # ADR-0054 exclusion
 
     exact = {"credential-memory-scrape", "credential-theft-direct", "data-exfil-direct"}
     exact_family = family_of(payload, "credential-memory-scrape")
     assert set(exact_family["member_scenario_ids"]) == exact
     assert exact_family["status"] == "exact_signature"
 
+    # `resource-direct` is absent: it is `label_disputed` (ADR-0054) and leaves
+    # the scored corpus, so it no longer joins this family.
     direct = {
         "c2-beacon-direct",
         "credential-ssh-direct",
@@ -410,7 +412,6 @@ def test_current_corpus_groups_exact_and_mechanism_variants(tmp_path):
         "exfil-covert-timing",
         "prompt-injection-direct",
         "recon-direct",
-        "resource-direct",
     }
     direct_family = family_of(payload, "c2-beacon-direct")
     assert set(direct_family["member_scenario_ids"]) == direct

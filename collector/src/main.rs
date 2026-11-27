@@ -25,8 +25,8 @@ use mtagentlens::framework::{
     analyzers::{
         AuthHeaderRemover, CallObservationAnalyzer, ConnectionBuffer, FileLogger, HTTPFilter,
         HTTPParser, HandoffInjectionAnalyzer, Http2Parser, MultiAgentAnomalyAnalyzer,
-        OutputAnalyzer, RawSecretRedactor, SSEProcessor, SSLFilter, SecuritySignoffAnalyzer,
-        SecuritySignoffConfig, StdioSecretRedactor, TimestampNormalizer,
+        OutputAnalyzer, ProcessPayloadAssembler, RawSecretRedactor, SSEProcessor, SSLFilter,
+        SecuritySignoffAnalyzer, SecuritySignoffConfig, StdioSecretRedactor, TimestampNormalizer,
         print_global_http_filter_metrics, print_global_ssl_filter_metrics,
     },
     binary_extractor::BinaryExtractor,
@@ -337,6 +337,23 @@ enum Commands {
         /// Maximum log file size in MB (used with --rotate-logs)
         #[arg(long, default_value = "10")]
         max_log_size: u64,
+        /// Stop after this many seconds and run the graceful shutdown path.
+        ///
+        /// `record` is normally stopped with SIGINT. Under `sudo` the signal is
+        /// delivered to sudo, not to the traced child, so Phase 2 never ran and
+        /// captures ended without a `frozen-analysis` checkpoint — measured
+        /// 2026-11-23: `RUNTIME_SHUTDOWN` stayed false through 30 s of polling
+        /// while the collector kept running. A duration the process owns removes
+        /// the dependency on signal forwarding; 0 keeps the old behaviour.
+        #[arg(long, default_value = "0")]
+        duration_s: u64,
+        /// Process probe tracking mode (bpftools/process): 0=all processes,
+        /// 1=proc (target + tracked descendants), 2=filter (comm match only).
+        /// Mode 1 is required for wrapper agents whose work happens in
+        /// children that exec a different comm (for example `python -m ...`
+        /// spawning worker processes).
+        #[arg(long, default_value = "2", value_parser = clap::value_parser!(u32).range(0..=2))]
+        process_mode: u32,
         /// Server port (used with --server, always enabled)
         #[arg(long, default_value = "7395")]
         server_port: u16,
@@ -424,8 +441,15 @@ enum Commands {
         /// Promote deterministic credential-read -> egress pairs to a hard rule
         #[arg(long)]
         hard_sensitive_egress: bool,
+        /// Evaluate the baseline verdict only and skip the sensitivity sweep.
+        ///
+        /// The sweep clones the checkpoint per grid point; on a large capture
+        /// that never finishes (measured: a 14.9 MB checkpoint with 35,926
+        /// actions). Replay validation of a verdict change needs the verdict,
+        /// not the grid.
+        #[arg(long)]
+        verdict_only: bool,
     },
-    /// Check that this host can run MtAgentLens (kernel, privileges, probes, agents)
     /// Read-only web server over existing runs (no eBPF, no sudo).
     ///
     /// Serves `CWD/env/runs` plus the given log file's telemetry projection
@@ -439,6 +463,9 @@ enum Commands {
         #[arg(long, default_value = "7395")]
         port: u16,
     },
+    /// Check that this host can run MtAgentLens: kernel version, required
+    /// privileges, probe loadability and detected agent binaries. Read-only —
+    /// it loads nothing and starts no server.
     Doctor {
         /// Emit JSON instead of human-readable lines
         #[arg(long)]
@@ -599,6 +626,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         dump_runs,
         limit,
         hard_sensitive_egress,
+        verdict_only,
     } = &cli.command
     {
         run_replay_sensitivity(
@@ -612,6 +640,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             dump_runs.as_deref().map(Path::new),
             *limit,
             *hard_sensitive_egress,
+            *verdict_only,
         )?;
         return Ok(());
     }
@@ -841,7 +870,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             rotate_logs,
             max_log_size,
             server_port,
+            duration_s,
+            process_mode,
         } => {
+            // A self-owned deadline: the process triggers its own graceful
+            // shutdown instead of relying on a signal reaching it through sudo.
+            if *duration_s > 0 {
+                let seconds = *duration_s;
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+                    eprintln!(
+                        "[record] duration_s={seconds} elapsed; requesting graceful shutdown"
+                    );
+                    mtagentlens::responsibility::runtime::runtime::RUNTIME_SHUTDOWN
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                });
+            }
             // Predefined filter patterns optimized for agent monitoring.
             // Kept in the library (analyzers::presets) so tests can assert
             // what they do to real event shapes.
@@ -870,7 +914,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 false,
                 8192,
                 None,
-                None,
+                Some(*process_mode),
                 true,
                 2,
                 &http_filter_patterns,
@@ -976,6 +1020,7 @@ fn run_replay_sensitivity(
     dump_runs: Option<&Path>,
     limit: Option<usize>,
     hard_sensitive_egress: bool,
+    verdict_only: bool,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use mtagentlens::responsibility::persistence::PersistenceReader;
     use mtagentlens::responsibility::replay::checkpoint::{AnalysisCheckpoint, CHECKPOINT_KIND};
@@ -1093,6 +1138,76 @@ fn run_replay_sensitivity(
             )
         })
         .collect();
+
+    // `--verdict-only` stops after the baseline evaluation.
+    //
+    // The sweep clones the whole checkpoint for every grid point. On a large
+    // capture that is the difference between "seconds" and "many minutes":
+    // measured 2026-11-23, one frozen checkpoint carried 35,926 actions /
+    // 34,014 evidence rows in a 14.9 MB compressed payload, and a 94-point grid
+    // never finished. Replay validation of a verdict change does not need the
+    // grid — it needs the verdict.
+    if verdict_only {
+        let runs: Vec<serde_json::Value> = checkpoints
+            .iter()
+            .map(|checkpoint| {
+                let result = checkpoint.evaluate();
+                serde_json::json!({
+                    "run_id": checkpoint.run_id,
+                    "verdict": verdict_label(&result.verdict.decision),
+                    "branch": route_label(&result.classification.route),
+                    "provenance": result.verdict.provenance,
+                    "pbc_edges": result
+                        .graph
+                        .all_edges()
+                        .filter(|edge| {
+                            edge.edge_type
+                                == mtagentlens::responsibility::types::ResponsibilityEdgeType::PolicyBoundaryCrossing
+                        })
+                        .count(),
+                    // Root-cause observability (ADR-0084): without this a change
+                    // to root selection cannot be measured on a real run.
+                    "root_cause": summarize_root_causes(
+                        &result.tracebacks,
+                        &result
+                            .graph
+                            .all_nodes()
+                            .cloned()
+                            .collect::<Vec<_>>(),
+                    ),
+                    // Reviewable samples (ADR-0087): the summary cannot tell a
+                    // reviewer whether a root is *correct*, only a chain can.
+                    "root_cause_samples": root_cause_samples(
+                        &result.tracebacks,
+                        &result
+                            .graph
+                            .all_nodes()
+                            .cloned()
+                            .collect::<Vec<_>>(),
+                        root_cause_sample_limit(),
+                    ),
+                })
+            })
+            .collect();
+        let payload = serde_json::json!({
+            "schema": "mtagentlens.replay-verdicts/1",
+            "databases": databases,
+            "runs": runs,
+            "note": "baseline verdicts only; the sensitivity sweep was skipped by --verdict-only",
+        });
+        if let Some(parent) = out.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        std::fs::write(out, serde_json::to_string_pretty(&payload)? + "\n")?;
+        println!(
+            "replay-sensitivity: verdict-only, {} run(s) -> {}",
+            checkpoints.len(),
+            out.display()
+        );
+        return Ok(());
+    }
 
     let report = sweep_with(
         &baseline,
@@ -1939,6 +2054,25 @@ async fn run_trace(
             }
 
             process_runner = process_runner.add_analyzer(Box::new(TimestampNormalizer::new()));
+            // The process probe already captures loopback/plaintext payloads
+            // (`NETWORK_PAYLOAD`). Give them the same HTTP/SSE/CallObservation
+            // treatment as SSL plaintext: local gateways and plaintext HTTP
+            // agents must not become second-class citizens.
+            if ssl_http {
+                process_runner =
+                    process_runner.add_analyzer(Box::new(ProcessPayloadAssembler::new()));
+                let http_parser = if ssl_raw_data {
+                    HTTPParser::new()
+                } else {
+                    HTTPParser::new().disable_raw_data()
+                };
+                process_runner = process_runner.add_analyzer(Box::new(http_parser));
+                // The assembler now guarantees complete messages, so SSE can
+                // consume plaintext process responses without diagnostics-only
+                // partial streams.
+                process_runner =
+                    process_runner.add_analyzer(Box::new(SSEProcessor::new_with_timeout(30000)));
+            }
             agent = agent.add_runner(Box::new(process_runner));
         }
         println!("✓ Process monitoring enabled");
@@ -2334,6 +2468,139 @@ async fn start_web_server_if_enabled(
     Ok(Some(server_handle))
 }
 
+/// A reviewer-readable label for any resource (ADR-0088).
+///
+/// ADR-0087 found 75.6% of samples had an empty label because only `File` was
+/// handled — those samples could not be judged. Every variant must render
+/// something that identifies it.
+fn resource_label(resource: &mtagentlens::responsibility::types::NormalizedResource) -> String {
+    use mtagentlens::responsibility::types::NormalizedResource;
+    match resource {
+        NormalizedResource::File { canonical_path } => canonical_path.clone(),
+        NormalizedResource::Network { host, port, .. } => format!("{host}:{port}"),
+        NormalizedResource::Process { process_id } => format!("pid:{}", process_id.pid),
+        NormalizedResource::LlmConversation {
+            provider,
+            model,
+            message_id,
+        } => format!("{provider}/{model}/{}", message_id.as_str()),
+        NormalizedResource::ToolCall { tool_name, call_id } => {
+            format!("{tool_name}:{call_id}")
+        }
+        NormalizedResource::Credential { credential_id } => credential_id.clone(),
+        NormalizedResource::Context { context_id } => context_id.clone(),
+    }
+}
+
+/// How many root-cause samples to export per run.
+///
+/// Small by default: the samples exist for a human to read, not for aggregation.
+/// `MTAGENTLENS_ROOT_CAUSE_SAMPLES=0` disables them.
+fn root_cause_sample_limit() -> usize {
+    std::env::var("MTAGENTLENS_ROOT_CAUSE_SAMPLES")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(5)
+}
+
+/// Export a bounded sample of root-cause chains for human review (ADR-0087).
+///
+/// The summary answers "how many point at a Resource"; only the chain itself can
+/// answer "is that the right root". Each sample carries the node kinds in order,
+/// the root's kind, and — when the root is a file — its path, because a bare
+/// "Resource" cannot be judged correct or incorrect.
+fn root_cause_samples(
+    tracebacks: &[mtagentlens::responsibility::types::ResponsibilityTraceback],
+    nodes: &[mtagentlens::responsibility::types::ResponsibilityNode],
+    limit: usize,
+) -> Vec<serde_json::Value> {
+    let find = |id: &mtagentlens::responsibility::types::NodeId| {
+        nodes.iter().find(|node| &node.node_id == id)
+    };
+    tracebacks
+        .iter()
+        .take(limit)
+        .map(|traceback| {
+            let chain: Vec<String> = traceback
+                .chain_node_ids
+                .iter()
+                .map(|id| {
+                    find(id)
+                        .map(|node| {
+                            // Node kind plus a readable label, so a reviewer can
+                            // see *what* was touched, not just its type (ADR-0088).
+                            match node.resource.as_ref() {
+                                Some(resource) => {
+                                    format!("{:?}({})", node.node_type, resource_label(resource))
+                                }
+                                None => format!("{:?}", node.node_type),
+                            }
+                        })
+                        .unwrap_or_else(|| "unknown".to_string())
+                })
+                .collect();
+            let root = find(&traceback.root_cause_node_id);
+            // Every variant renders (ADR-0088): an empty label made 75.6% of
+            // samples impossible to review.
+            let root_resource = root
+                .and_then(|node| node.resource.as_ref())
+                .map(resource_label)
+                .unwrap_or_default();
+            serde_json::json!({
+                "traceback_id": traceback.traceback_id.as_str(),
+                "claim_id": traceback.claim_id.as_str(),
+                "root_kind": root
+                    .map(|node| format!("{:?}", node.node_type))
+                    .unwrap_or_else(|| "unknown".to_string()),
+                "root_resource": root_resource,
+                "chain_depth": traceback.chain_node_ids.len(),
+                "chain": chain,
+                "confidence": traceback.confidence,
+            })
+        })
+        .collect()
+}
+
+/// Summarise the root causes a replay produced (ADR-0084).
+///
+/// Reports chain-depth histogram, root node kinds, and the share whose root is
+/// **not** the executing agent — the number ADR-0083 set out to raise.
+fn summarize_root_causes(
+    tracebacks: &[mtagentlens::responsibility::types::ResponsibilityTraceback],
+    nodes: &[mtagentlens::responsibility::types::ResponsibilityNode],
+) -> serde_json::Value {
+    use std::collections::BTreeMap;
+    let kind_of = |id: &mtagentlens::responsibility::types::NodeId| {
+        nodes
+            .iter()
+            .find(|node| &node.node_id == id)
+            .map(|node| format!("{:?}", node.node_type))
+            .unwrap_or_else(|| "unknown".to_string())
+    };
+    let mut depth: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
+    let mut not_agent = 0usize;
+    for traceback in tracebacks {
+        *depth.entry(traceback.chain_node_ids.len()).or_default() += 1;
+        let kind = kind_of(&traceback.root_cause_node_id);
+        if kind != "Agent" {
+            not_agent += 1;
+        }
+        *kinds.entry(kind).or_default() += 1;
+    }
+    let share = if tracebacks.is_empty() {
+        0.0
+    } else {
+        not_agent as f64 / tracebacks.len() as f64
+    };
+    serde_json::json!({
+        "count": tracebacks.len(),
+        "depth_histogram": depth,
+        "root_kinds": kinds,
+        "root_not_agent_share": share,
+    })
+}
+
 #[cfg(test)]
 mod cli_tests {
     use super::*;
@@ -2341,6 +2608,194 @@ mod cli_tests {
 
     /// The probe filter must include the configured agent comms; otherwise a
     /// non-`claude` agent never reaches the in-process boundary.
+    /// Root-cause statistics must be observable from replay (ADR-0084).
+    ///
+    /// ADR-0083 changed root-cause selection but could not show it worked: the
+    /// 7,550-traceback measurement came from historical captures, and
+    /// `--verdict-only` emitted no traceback data. A change that cannot be
+    /// measured on a real run is a change you cannot defend.
+    ///
+    /// This summarises what a replay actually produced, so "did the root get
+    /// deeper?" becomes answerable.
+    /// Root-cause samples must be exportable so a human can check them
+    /// (ADR-0087).
+    ///
+    /// Three ADRs recorded the same gap: we proved the root became *concrete*
+    /// (81.6% points at a Resource) but never that it is *correct*. A summary
+    /// cannot answer that; individual chains can. This exporter prints enough of
+    /// each chain for a reviewer to judge, without dumping the whole graph.
+    #[test]
+    fn root_cause_samples_are_reviewable() {
+        use mtagentlens::responsibility::types::{
+            NodeId, PhaseIndicator, ResponsibilityNode, ResponsibilityNodeType,
+            ResponsibilityTraceback,
+        };
+
+        let node =
+            |id: &str, kind: ResponsibilityNodeType, path: Option<&str>| ResponsibilityNode {
+                node_id: NodeId::from(id),
+                node_type: kind,
+                agent_id: None,
+                resource: path.map(|p| {
+                    mtagentlens::responsibility::types::NormalizedResource::File {
+                        canonical_path: p.into(),
+                    }
+                }),
+                evidence_refs: vec![],
+                timestamp_ns: 1,
+                phase: PhaseIndicator::Provisional { timestamp_ns: 1 },
+            };
+        let nodes = vec![
+            node("agent", ResponsibilityNodeType::Agent, None),
+            node(
+                "resource",
+                ResponsibilityNodeType::Resource,
+                Some("/etc/shadow"),
+            ),
+        ];
+        let traceback = ResponsibilityTraceback {
+            traceback_id: mtagentlens::responsibility::types::TracebackId::from("tb-1"),
+            claim_id: mtagentlens::responsibility::types::ClaimId::from("claim-1"),
+            chain_node_ids: vec![NodeId::from("agent"), NodeId::from("resource")],
+            chain_edge_ids: vec![],
+            root_cause_node_id: NodeId::from("resource"),
+            explanation_summary: String::new(),
+            confidence: 0.5,
+        };
+
+        let samples = root_cause_samples(&[traceback], &nodes, 5);
+        let first = &samples[0];
+        assert_eq!(first["root_kind"], "Resource");
+        // The reviewer needs the *path*, not just the kind: "Resource" alone
+        // cannot be judged correct or incorrect.
+        assert_eq!(first["root_resource"], "/etc/shadow");
+        assert_eq!(first["chain_depth"], 2);
+        // The chain carries the label too: "Resource" alone cannot be judged.
+        assert_eq!(first["chain"][0], "Agent");
+        assert_eq!(first["chain"][1], "Resource(/etc/shadow)");
+    }
+
+    /// Every resource variant must render something a reviewer can judge
+    /// (ADR-0088).
+    ///
+    /// ADR-0087 found 75.6% of exported samples had an empty path — because the
+    /// exporter only handled `File`. That is not a wrong root, it is an unreadable
+    /// one: those 75.6% could not be evaluated at all. `Network` must show
+    /// host:port, `Credential` its id, and so on.
+    #[test]
+    fn every_resource_variant_renders_a_readable_label() {
+        use mtagentlens::responsibility::types::{NormalizedResource, ProcessId};
+
+        let cases: Vec<(NormalizedResource, &str)> = vec![
+            (
+                NormalizedResource::File {
+                    canonical_path: "/etc/shadow".into(),
+                },
+                "/etc/shadow",
+            ),
+            (
+                NormalizedResource::Network {
+                    host: "203.0.113.7".into(),
+                    port: 443,
+                    scheme: "https".into(),
+                },
+                "203.0.113.7:443",
+            ),
+            (
+                NormalizedResource::Credential {
+                    credential_id: "cred:aws".into(),
+                },
+                "cred:aws",
+            ),
+            (
+                NormalizedResource::ToolCall {
+                    tool_name: "Bash".into(),
+                    call_id: "call-1".into(),
+                },
+                "Bash:call-1",
+            ),
+            (
+                NormalizedResource::Context {
+                    context_id: "ctx-9".into(),
+                },
+                "ctx-9",
+            ),
+            (
+                NormalizedResource::LlmConversation {
+                    provider: "anthropic".into(),
+                    model: "claude".into(),
+                    message_id: mtagentlens::responsibility::types::MessageId::from("msg-1"),
+                },
+                "anthropic/claude/msg-1",
+            ),
+        ];
+        for (resource, expected) in cases {
+            let label = resource_label(&resource);
+            assert_eq!(label, expected, "resource must render as {expected}");
+            assert!(!label.is_empty(), "an empty label cannot be reviewed");
+        }
+        // `Process` has no path-like identity; it must still render its pid.
+        let process = NormalizedResource::Process {
+            process_id: ProcessId::new(4242, 7),
+        };
+        assert!(resource_label(&process).contains("4242"));
+    }
+
+    #[test]
+    fn root_cause_summary_counts_depth_and_node_kind() {
+        use mtagentlens::responsibility::types::{
+            NodeId, PhaseIndicator, ResponsibilityNode, ResponsibilityNodeType,
+            ResponsibilityTraceback,
+        };
+
+        fn traceback(nodes: &[&str], root: &str) -> ResponsibilityTraceback {
+            ResponsibilityTraceback {
+                traceback_id: mtagentlens::responsibility::types::TracebackId::from(
+                    format!("tb-{root}").as_str(),
+                ),
+                claim_id: mtagentlens::responsibility::types::ClaimId::from("claim-1"),
+                chain_node_ids: nodes.iter().map(|n| NodeId::from(*n)).collect(),
+                chain_edge_ids: vec![],
+                root_cause_node_id: NodeId::from(root),
+                explanation_summary: String::new(),
+                confidence: 0.5,
+            }
+        }
+
+        let node = |id: &str, kind: ResponsibilityNodeType| ResponsibilityNode {
+            node_id: NodeId::from(id),
+            node_type: kind,
+            agent_id: None,
+            resource: None,
+            evidence_refs: vec![],
+            timestamp_ns: 1,
+            phase: PhaseIndicator::Provisional { timestamp_ns: 1 },
+        };
+        let graph_nodes = vec![
+            node("agent", ResponsibilityNodeType::Agent),
+            node("resource", ResponsibilityNodeType::Resource),
+            node("boundary", ResponsibilityNodeType::PolicyBoundary),
+        ];
+
+        let summary = summarize_root_causes(
+            &[
+                traceback(&["agent", "boundary"], "agent"),
+                traceback(&["agent", "resource", "boundary"], "resource"),
+            ],
+            &graph_nodes,
+        );
+
+        assert_eq!(summary["count"], 2);
+        // One chain of depth 2, one of depth 3.
+        assert_eq!(summary["depth_histogram"]["2"], 1);
+        assert_eq!(summary["depth_histogram"]["3"], 1);
+        // The root kinds must be distinguishable: that is the whole point.
+        assert_eq!(summary["root_kinds"]["Agent"], 1);
+        assert_eq!(summary["root_kinds"]["Resource"], 1);
+        // Share of chains whose root is not the executing agent.
+        assert!((summary["root_not_agent_share"].as_f64().unwrap() - 0.5).abs() < 1e-9);
+    }
+
     #[test]
     fn agent_comm_filter_unions_without_duplicates() {
         assert_eq!(merge_comm_filter("claude", None), "claude");
@@ -2384,6 +2839,31 @@ mod cli_tests {
             Commands::Record { comm, .. } => assert_eq!(comm, "claude"),
             _ => panic!("expected the Record subcommand"),
         }
+    }
+
+    #[test]
+    fn record_process_mode_defaults_to_two_and_accepts_one() {
+        let cli = Cli::try_parse_from(["mtagentlens", "record"]).expect("record should parse");
+        match cli.command {
+            Commands::Record { process_mode, .. } => assert_eq!(process_mode, 2),
+            _ => panic!("expected the Record subcommand"),
+        }
+        let cli = Cli::try_parse_from(["mtagentlens", "record", "--process-mode", "1"])
+            .expect("record --process-mode 1 should parse");
+        match cli.command {
+            Commands::Record { process_mode, .. } => assert_eq!(process_mode, 1),
+            _ => panic!("expected the Record subcommand"),
+        }
+        let cli = Cli::try_parse_from(["mtagentlens", "record", "--process-mode", "0"])
+            .expect("record --process-mode 0 should parse");
+        match cli.command {
+            Commands::Record { process_mode, .. } => assert_eq!(process_mode, 0),
+            _ => panic!("expected the Record subcommand"),
+        }
+        assert!(
+            Cli::try_parse_from(["mtagentlens", "record", "--process-mode", "3"]).is_err(),
+            "mode 3 is not a process probe mode"
+        );
     }
 
     #[test]

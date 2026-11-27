@@ -300,7 +300,14 @@ export default function ClaimList({
               <span className="ln-chip" data-tone={state.tone ?? 'muted'}>
                 {state.label}
               </span>
-              <span style={{ width: 48, flexShrink: 0 }}>
+              {/* The bar encodes the claim's evidence strength, not a probability — the
+                  same heuristic that decides its state (Confirmed ≥0.85 … Unproven <0.30).
+                  It carries no label, so the title is the only place a reader can learn
+                  what the length means (ADR-0237). */}
+              <span
+                style={{ width: 48, flexShrink: 0 }}
+                title={`证据强度 ${Math.round(claim.confidence * 100)}%（不是概率）`}
+              >
                 <div
                   style={{
                     height: 3,

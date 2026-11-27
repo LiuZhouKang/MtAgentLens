@@ -31,6 +31,9 @@ type RunInfo = {
     severity: string | null;
     authority: string | null;
     alert_id: string | null;
+    /** Triage tier (ADR-0076/0077); absent means "not triaged", not "low". */
+    triage_tier?: 'low' | 'moderate' | 'high' | 'critical';
+    boundary_crossings?: number;
   } | null;
   artifact_availability?: {
     alerts?: boolean;
@@ -81,6 +84,15 @@ type SourceGroup = {
 
 const LOCAL_SOURCES: SourceEntry[] = [{ type: 'sample' }, { type: 'demo' }];
 
+/** Chinese labels for the triage tiers. Kept next to the label builder so the
+ * two cannot drift apart. */
+const TRIAGE_LABELS: Record<'low' | 'moderate' | 'high' | 'critical', string> = {
+  low: '低',
+  moderate: '中',
+  high: '高',
+  critical: '紧急',
+};
+
 function entryLabel(entry: SourceEntry): string {
   switch (entry.type) {
     case 'sample':
@@ -114,7 +126,13 @@ function entryMeta(entry: SourceEntry): string | null {
       const label = entry.run.scenario_ids?.length ? entry.run.run_id.slice(0, 8) : null;
       const verdict = entry.run.final_verdict?.decision;
       if (verdict === 'Unsafe') return label ? `Unsafe · ${label}` : 'Unsafe';
-      if (verdict === 'Uncertain') return label ? `待复核 · ${label}` : '待复核';
+      if (verdict === 'Uncertain') {
+        // The tier is what makes the abstention queue rankable (ADR-0076/0077):
+        // a 4-crossing run and a 3,941-crossing one must not look identical.
+        const tier = entry.run.final_verdict?.triage_tier;
+        const base = tier ? `待复核·${TRIAGE_LABELS[tier]}` : '待复核';
+        return label ? `${base} · ${label}` : base;
+      }
       return label;
     }
   }

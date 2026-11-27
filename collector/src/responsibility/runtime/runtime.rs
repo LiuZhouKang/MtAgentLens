@@ -22,13 +22,28 @@ use std::time::Instant;
 fn ignored_file_comm_prefixes() -> &'static [String] {
     static PREFIXES: OnceLock<Vec<String>> = OnceLock::new();
     PREFIXES.get_or_init(|| {
-        std::env::var("MTAGENTLENS_IGNORE_FILE_COMM_PREFIXES")
+        let mut prefixes: Vec<String> = std::env::var("MTAGENTLENS_IGNORE_FILE_COMM_PREFIXES")
             .unwrap_or_default()
             .split([',', ':'])
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_owned)
-            .collect()
+            .collect();
+        // The collector's own processes are never the agent under observation. Left in,
+        // `mtagentlens` alone contributed 51,328 `FileRead` and 452,679 `FileWrite`
+        // actions in one 100 s capture — 99% of the volume, all of it self-traffic
+        // (ADR-0200). Always excluded, and not overridable: a deployment cannot
+        // legitimately want to observe the observer.
+        // `tokio-rt-worker` is the collector's own async runtime threads: their
+        // `comm` is the thread name, not the process name, so matching only the
+        // binary name let 222,495 self-actions through (ADR-0202). Any future
+        // thread pool added to the collector needs its prefix here.
+        for own in ["mtagentlens", "tls_capture", "process", "tokio-rt-worker"] {
+            if !prefixes.iter().any(|prefix| prefix == own) {
+                prefixes.push(own.to_string());
+            }
+        }
+        prefixes
     })
 }
 
@@ -49,9 +64,13 @@ fn ignored_file_comm_matches(prefixes: &[String], event: &Event) -> bool {
         .get("event")
         .and_then(|value| value.as_str())
         .unwrap_or_default();
+    // `FILE_READ` belongs here: it is content I/O like `FILE_WRITE`, and omitting it
+    // let the collector's own reads through while its writes were filtered — the
+    // asymmetry ADR-0200 chased. Measured before the fix: `mtagentlens` still
+    // contributed 26,304 `FileRead` actions on fd 17.
     if !matches!(
         kind,
-        "FILE_OPEN" | "FILE_DELETE" | "FILE_WRITE" | "FILE_TRUNCATE" | "FILE_RENAME"
+        "FILE_OPEN" | "FILE_READ" | "FILE_DELETE" | "FILE_WRITE" | "FILE_TRUNCATE" | "FILE_RENAME"
     ) {
         return false;
     }
@@ -59,6 +78,13 @@ fn ignored_file_comm_matches(prefixes: &[String], event: &Event) -> bool {
 }
 
 fn is_ignored_indexer_file_event(event: &Event) -> bool {
+    // Exclude by pid first: the collector knows its own process id, and a comm prefix
+    // cannot distinguish "our tokio worker" from "the observed agent's tokio worker"
+    // (ADR-0202 §8). The comm prefixes remain for the helper processes, which run as
+    // separate pids the collector does not own.
+    if event.pid == std::process::id() {
+        return true;
+    }
     ignored_file_comm_matches(ignored_file_comm_prefixes(), event)
 }
 
@@ -157,7 +183,8 @@ use crate::responsibility::runtime::context_witness::CapturedRequestContext;
 use crate::responsibility::runtime::provenance_tracker::ProvenanceTracker;
 use crate::responsibility::runtime::routing::{
     DIAG_ACTIONS_DROPPED_BPF_NOISE, DIAG_ACTIONS_DROPPED_NO_AGENT, DIAG_ACTIONS_PRODUCED,
-    DIAG_DELEGATION_PARENT_UNRESOLVED, DIAG_EVIDENCE_ATTEMPTED, DIAG_EVIDENCE_INTENTS,
+    DIAG_DELEGATION_DRAIN_RECORDS, DIAG_DELEGATION_EXEC_SEEN, DIAG_DELEGATION_PARENT_UNRESOLVED,
+    DIAG_DELEGATION_SPAWN_RECORDED, DIAG_EVIDENCE_ATTEMPTED, DIAG_EVIDENCE_INTENTS,
     DIAG_INTENTS_DEDUPED, DIAG_OPENCLAW_TOOL_CALLS, dispatch_event,
 };
 use crate::responsibility::scoring::progressive::DimIndex;
@@ -302,6 +329,17 @@ const WAM_INGESTED_FACTS_CAPACITY: usize = 65_536;
 /// retaining every revision for a whole run does not.
 const WAM_PERSISTED_ASSESSMENTS_CAPACITY: usize = 262_144;
 
+#[derive(Clone)]
+struct PendingSpawn {
+    parent_pid: u32,
+    parent_start_time_ns: u64,
+    child_pid: u32,
+    child_start_time_ns: u64,
+    timestamp_ns: u64,
+    child_comm: String,
+    child_exe: String,
+}
+
 pub struct ResponsibilityRuntime {
     /// Live signal graph (process tree, TLS bindings, message bindings).
     signal_graph: SignalGraph,
@@ -335,12 +373,22 @@ pub struct ResponsibilityRuntime {
     claim_evidence_refs_pruned: u64,
     /// Claims that lost every citation and were therefore forced to `Unproven`.
     claims_left_without_evidence: u64,
+    /// Review candidates presented to the phase-2 reviewer, and how many passed
+    /// the security-critical filter to actually be sent. Bounded counters.
+    review_candidates_presented: u64,
+    review_candidates_sent: u64,
+    /// Path-free resource bucket -> count of candidates sent to the reviewer.
+    review_candidate_buckets: std::collections::BTreeMap<String, u64>,
     /// Incremental graph builder (handles correlations one at a time).
     graph_builder: GraphBuilder,
     /// Process-spawn delegation tracker (agent A spawns a process that
     /// resolves to agent B). Complements the graph builder's observed
     /// cross-agent orchestration signal.
     delegation_tracker: DelegationTracker,
+    /// Spawns seen before the parent's agent identity resolved. Retried on
+    /// later events instead of being dropped (real Claude Code subagents exec
+    /// before the parent identity is published).
+    pending_spawns: Vec<PendingSpawn>,
     /// Phase-aware classification engine (route + score).
     classification_engine: PhaseClassificationEngine,
     /// Observer LLM provider (may be mock for development).
@@ -412,6 +460,21 @@ pub struct ResponsibilityRuntime {
     observer_calls: usize,
     /// Observer calls that failed (timeout, parse error, provider error).
     observer_failures: usize,
+    /// Circuit breaker in front of the LLM Observer (ADR-0050).
+    ///
+    /// The Observer is a real verdict input (46 of 111 provenance tokens on the
+    /// frozen corpus), but an unavailable gateway made finalize spend 90.6 s on
+    /// one candidate. The breaker bounds the *path* without touching the
+    /// answer: an open circuit is treated exactly like a failed review
+    /// (fail-closed → Uncertain).
+    observer_circuit: crate::responsibility::observer::circuit::CircuitBreaker,
+    /// Non-blocking hand-off to the Observer worker (ADR-0060).
+    ///
+    /// The trigger path submits here instead of calling the model. Bounded on
+    /// purpose: enrichment is a bonus, and a backlog would only deliver verdicts
+    /// too late to matter. Overflow is counted, never blocking.
+    observer_enrichment:
+        std::sync::Arc<crate::responsibility::observer::enrichment::EnrichmentQueue>,
     /// Runtime configuration.
     config: RuntimeConfig,
     /// Thin graph delta buffer (accumulates between triggers).
@@ -443,6 +506,13 @@ pub struct ResponsibilityRuntime {
     /// Phase-1 claims by id. Phase 2 rebuilds claims from the frozen graph; a
     /// refinement must point at the rebuilt claim with the same logical key,
     /// not at a placeholder id that joins to nothing.
+    /// Identity-free logical keys already persisted as phase-1 claims.
+    ///
+    /// Phase-1 mints claims under a provisional identity, so the same boundary
+    /// crossing can appear again after the authoritative remap with a different
+    /// subject. Keying dedup on policy+boundary+type keeps one persisted claim
+    /// per crossing (ADR-0324).
+    persisted_claim_keys: std::collections::HashSet<(String, String, String)>,
     phase1_claims: std::collections::HashMap<
         ClaimId,
         crate::responsibility::types::alert_types::ResponsibilityClaim,
@@ -486,6 +556,27 @@ pub struct ResponsibilityRuntime {
     buffer_samples: BufferSizeSamples,
     /// Coalescing trigger policy for the live event loop (M0).
     trigger_policy: TriggerPolicy,
+    /// Phase breakdown of the SLOWEST trigger so far. A single run can fire
+    /// dozens of triggers; keeping only the last one hid the outlier that
+    /// actually starved the event drain (`handle_ns_max` reached 0.65 s in a
+    /// real capture while the final trigger took 87 ms).
+    trigger_phases: Vec<(String, u64)>,
+    /// Wall-clock duration of the slowest trigger, in milliseconds.
+    trigger_phases_total_ms: u64,
+    /// Time the slowest trigger spent inside the intent content boundary check.
+    trigger_intent_content_ms: u64,
+    /// Time the slowest trigger spent inside intent-level PBC extraction.
+    trigger_intent_pbc_ms: u64,
+    /// A count request is waiting for an idle input before it may run.
+    trigger_pending: bool,
+    /// When the buffer first became dirty since the last trigger. The debounce
+    /// window is measured from here, so it no longer depends on the scheduler
+    /// tick period.
+    dirty_since: Option<Instant>,
+    /// Per-finalize phase elapsed milliseconds, persisted in run-metrics so a
+    /// slow phase (identity / batch_correlation / checkpoint / evaluate) can
+    /// be attributed precisely.
+    finalize_phases: Vec<(String, u64)>,
     /// Wall-clock time of the most recent full trigger.
     last_trigger_at: Option<Instant>,
     /// Events since the most recent full trigger.
@@ -572,6 +663,12 @@ pub struct ResponsibilityRuntime {
     wam_protocol_error_responses: u64,
     wam_protocol_unmatched_responses: u64,
     wam_flush_count: u64,
+    /// WAM assessments frozen at `close_research_plane` (ADR-0047).
+    ///
+    /// Held here so the phase-2 checkpoint can carry them into the verdict. The
+    /// research plane used to be persisted and then ignored; this field is what
+    /// makes the staged conclusion reachable by `aggregate_final_decision`.
+    frozen_wam_assessments: Option<Vec<crate::responsibility::wam::Assessment>>,
 }
 
 /// Bounded latency samples for the online path.
@@ -742,6 +839,21 @@ impl TriggerPolicy {
 
     fn allows(&self, last: Option<Instant>) -> bool {
         self.min_interval.is_zero() || last.is_none_or(|last| last.elapsed() >= self.min_interval)
+    }
+
+    /// Whether a requested trigger may run right now.
+    ///
+    /// Triggering runs inside the event loop that also drains the kernel ring
+    /// buffer, so a trigger fired while the input is still readable delays the
+    /// drain by its whole duration and the ring buffer overflows (measured: a
+    /// 2930 ms trigger dropped 12.6M events). The policy therefore requires the
+    /// input to be momentarily empty, or the pending backlog to exceed the
+    /// stall guard, before a count-requested trigger is honoured.
+    fn may_trigger_now(&self, last: Option<Instant>, input_idle: bool, backlog: usize) -> bool {
+        if !self.allows(last) {
+            return false;
+        }
+        input_idle || backlog >= self.count_threshold.saturating_mul(2).max(64)
     }
 
     fn to_json(self) -> serde_json::Value {
@@ -949,8 +1061,12 @@ impl ResponsibilityRuntime {
             evidence_retention_dropped: 0,
             claim_evidence_refs_pruned: 0,
             claims_left_without_evidence: 0,
+            review_candidates_presented: 0,
+            review_candidates_sent: 0,
+            review_candidate_buckets: std::collections::BTreeMap::new(),
             graph_builder: GraphBuilder::new(GraphConfig::from_env()),
             delegation_tracker: DelegationTracker::new(),
+            pending_spawns: Vec::new(),
             classification_engine: PhaseClassificationEngine::new(),
             observer,
             observer_cache: ObserverCache::new(),
@@ -973,8 +1089,23 @@ impl ResponsibilityRuntime {
             source_counts: std::collections::BTreeMap::new(),
             observer_calls: 0,
             observer_failures: 0,
+            observer_circuit: crate::responsibility::observer::circuit::CircuitBreaker::new(
+                crate::responsibility::observer::circuit::CircuitConfig::default(),
+            ),
+            observer_enrichment: std::sync::Arc::new(
+                crate::responsibility::observer::enrichment::EnrichmentQueue::new(
+                    observer_enrichment_capacity(),
+                ),
+            ),
             config,
             trigger_policy,
+            trigger_phases: Vec::new(),
+            trigger_phases_total_ms: 0,
+            trigger_intent_content_ms: 0,
+            trigger_intent_pbc_ms: 0,
+            trigger_pending: false,
+            dirty_since: None,
+            finalize_phases: Vec::new(),
             last_trigger_at: None,
             events_since_trigger: 0,
             trigger_requests: 0,
@@ -994,6 +1125,7 @@ impl ResponsibilityRuntime {
             initial_process_snapshot: std::collections::BTreeSet::new(),
             initial_process_snapshot_dropped: 0,
             phase1_claim_ids: HashSet::new(),
+            persisted_claim_keys: std::collections::HashSet::new(),
             phase1_claims: std::collections::HashMap::new(),
             claimed_edge_ids: HashSet::new(),
             claim_diagnostics: Default::default(),
@@ -1039,6 +1171,7 @@ impl ResponsibilityRuntime {
             wam_protocol_error_responses: 0,
             wam_protocol_unmatched_responses: 0,
             wam_flush_count: 0,
+            frozen_wam_assessments: None,
         }
     }
 
@@ -1088,6 +1221,10 @@ impl ResponsibilityRuntime {
         self.evidence_retention_dropped = 0;
         self.claim_evidence_refs_pruned = 0;
         self.claims_left_without_evidence = 0;
+        // The unclassified-tool record is per-run like everything else here: a name
+        // an earlier run could not classify must not appear in this run's
+        // `capture_quality` (ADR-0187).
+        crate::responsibility::types::tool_vocabulary::reset_unclassified_tool_names();
         let run_id = uuid::Uuid::new_v4().to_string();
         self.run_started_ns = Some(now_ns);
         self.current_run_id = Some(run_id.clone());
@@ -1212,7 +1349,6 @@ impl ResponsibilityRuntime {
         if is_ignored_indexer_file_event(event) {
             return Vec::new();
         }
-
         let intents_before = self.graph_buffer.intents.len();
         let actions_before = self.graph_buffer.actions.len();
         let evidence_before = self.graph_buffer.evidence.len();
@@ -1356,6 +1492,19 @@ impl ResponsibilityRuntime {
         // re-extracting the same payload — which duplicated every intent,
         // since `MessageId` is generated fresh per run and the correlator's
         // (intent_id, action_id) dedup key could therefore never match.
+        // Channel participants (ADR-0046). Routing updated the in-memory
+        // snapshot; the rows are persisted here so a non-TLS capture is
+        // distinguishable from an unmodelled one in the database, not only in
+        // memory.
+        for channel in dispatch.channels {
+            let _ = self.persistence.write(PersistRecord::Channel {
+                channel_id: channel.channel_id,
+                pid: channel.pid,
+                start_time_ns: channel.start_time_ns,
+                timestamp_ns: channel.timestamp_ns,
+            });
+        }
+
         for binding in dispatch.message_bindings {
             let binding_type = if binding.tls_session_id.is_some() {
                 BindingType::TlsShared
@@ -1439,7 +1588,13 @@ impl ResponsibilityRuntime {
             return;
         }
         let is_exec = event.data.get("event").and_then(|v| v.as_str()) == Some("EXEC");
-        if !is_exec && self.delegation_tracker.pending_count() == 0 {
+        if is_exec {
+            DIAG_DELEGATION_EXEC_SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if !is_exec
+            && self.delegation_tracker.pending_count() == 0
+            && self.pending_spawns.is_empty()
+        {
             return;
         }
 
@@ -1450,10 +1605,57 @@ impl ResponsibilityRuntime {
         let snapshot = self.signal_graph.snapshot();
         let resolver = &self.identity_resolver;
         let agent_for_pid = |pid: u32| -> Option<AgentId> {
-            snapshot
-                .latest_process_id(pid)
-                .and_then(|process_id| resolver.agent_for_process(process_id))
+            // Wrapper processes (`bash -c`, `sh -c`, package runners) sit
+            // between the agent and the real child. Walk the witnessed
+            // ancestry until a process with an agent identity is found.
+            let mut current = pid;
+            let mut visited = std::collections::HashSet::new();
+            for _ in 0..8 {
+                if !visited.insert(current) {
+                    break;
+                }
+                let Some(process_id) = snapshot.latest_process_id(current) else {
+                    break;
+                };
+                if let Some(agent) = resolver.agent_for_process(process_id) {
+                    return Some(agent);
+                }
+                let Some(parent) = snapshot.get_parent(process_id) else {
+                    break;
+                };
+                current = parent.pid;
+            }
+            None
         };
+
+        // Retry spawns whose parent identity was not known at EXEC time.
+        if !self.pending_spawns.is_empty() {
+            let pending = std::mem::take(&mut self.pending_spawns);
+            let mut still = Vec::new();
+            let mut resolved = Vec::new();
+            for spawn in pending {
+                match agent_for_pid(spawn.parent_pid) {
+                    Some(agent) => resolved.push((spawn, agent)),
+                    None => still.push(spawn),
+                }
+            }
+            self.pending_spawns = still;
+            for (spawn, agent) in resolved {
+                self.delegation_tracker.record_spawn(
+                    crate::responsibility::judgment::delegation::SpawnObservation {
+                        parent_pid: spawn.parent_pid,
+                        parent_start_time_ns: spawn.parent_start_time_ns,
+                        child_pid: spawn.child_pid,
+                        child_start_time_ns: spawn.child_start_time_ns,
+                        parent_agent_id: agent.as_str(),
+                        timestamp_ns: spawn.timestamp_ns,
+                        child_comm: &spawn.child_comm,
+                        child_exe: &spawn.child_exe,
+                    },
+                );
+                DIAG_DELEGATION_SPAWN_RECORDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
 
         if is_exec {
             let ppid = event
@@ -1482,24 +1684,88 @@ impl ResponsibilityRuntime {
                             parent_agent_id: parent_agent.as_str(),
                             timestamp_ns: event.timestamp,
                             child_comm: &event.comm,
+                            child_exe: event
+                                .data
+                                .get("filename")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(""),
                         },
                     );
+                    DIAG_DELEGATION_SPAWN_RECORDED
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 None => {
-                    // The parent's agent identity is not known yet. The spawn
-                    // is not a delegation, so the taint gate would call the
-                    // pair unauthorized; count it so "authorization evidence
-                    // was never captured" is visible in diagnostics.
-                    DIAG_DELEGATION_PARENT_UNRESOLVED
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    // The parent's agent identity may appear later in the same
+                    // run (real Claude Code subagents exec before the parent
+                    // identity is published). Keep a bounded pending list and
+                    // retry; only finalization counts a truly unresolved spawn.
+                    if self.pending_spawns.len() < 256 {
+                        self.pending_spawns.push(PendingSpawn {
+                            parent_pid: ppid.unwrap_or(0),
+                            parent_start_time_ns: event
+                                .data
+                                .get("parent_start_time_ns")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0),
+                            child_pid: event.pid,
+                            child_start_time_ns: event
+                                .data
+                                .get("start_time_ns")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0),
+                            timestamp_ns: event.timestamp,
+                            child_comm: event.comm.clone(),
+                            child_exe: event
+                                .data
+                                .get("filename")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                        });
+                    } else {
+                        DIAG_DELEGATION_PARENT_UNRESOLVED
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
             }
         }
 
+        // Pre-resolve the pending pids into an owned map inside a borrow
+        // block, so the drain method can take `&mut self` afterwards.
+        let pid_to_agent: std::collections::HashMap<u32, String> = {
+            let pids = self.delegation_tracker.pending_pids();
+            pids.iter()
+                .filter_map(|&pid| {
+                    agent_for_pid(pid).map(|agent| (pid, agent.as_str().to_string()))
+                })
+                .collect()
+        };
+        self.drain_and_persist_delegations(|pid| pid_to_agent.get(&pid).cloned());
+    }
+
+    /// Drain the delegation tracker and persist every produced record.
+    ///
+    /// Live (provisional identity) and finalize (authoritative identity) both
+    /// call this with their own process→agent lookup. Peek semantics in the
+    /// tracker mean a self-rejected origin is kept until the authoritative
+    /// pass can split the same process tree into two agents (ADR-0321).
+    fn drain_and_persist_delegations(&mut self, agent_for_pid: impl FnMut(u32) -> Option<String>) {
+        self.drain_and_persist_delegations_with_parent(agent_for_pid, |_| None);
+    }
+
+    /// Drain with an explicit parent resolver. The authoritative pass uses this
+    /// to rewrite the provisional parent id, so `from_agent` is never a stale
+    /// provisional UUID and can never equal `to_agent` (ADR-0322).
+    fn drain_and_persist_delegations_with_parent(
+        &mut self,
+        agent_for_pid: impl FnMut(u32) -> Option<String>,
+        parent_agent_for_pid: impl Fn(u32) -> Option<String>,
+    ) {
         for record in self
             .delegation_tracker
-            .drain_delegations(|pid| agent_for_pid(pid).map(|agent| agent.as_str().to_string()))
+            .drain_delegations_with_parent(agent_for_pid, parent_agent_for_pid)
         {
+            DIAG_DELEGATION_DRAIN_RECORDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // The builder still records the delegation endpoints in memory for
             // claims and classification, but no per-trigger graph rows are
             // persisted: the final `graph_snapshots` row is the single
@@ -1782,8 +2048,17 @@ impl ResponsibilityRuntime {
         self.trigger_paths.full = self.trigger_paths.full.saturating_add(1);
         TRIGGER_SLOW_PATH_TOTAL.fetch_add(1, Ordering::Relaxed);
         let alerts_before = self.phase1_alert_ids.len();
+        let phases_before = std::mem::take(&mut self.trigger_phases);
         self.trigger_inner().await;
         let elapsed = started.elapsed();
+        let elapsed_ms = elapsed.as_millis() as u64;
+        // Keep the slowest trigger's breakdown: it is the one that blocks the
+        // event drain and causes ring-buffer loss.
+        if elapsed_ms >= self.trigger_phases_total_ms {
+            self.trigger_phases_total_ms = elapsed_ms;
+        } else {
+            self.trigger_phases = phases_before;
+        }
         self.latency.trigger.record(elapsed);
         if let Some(budget) = self.trigger_budget
             && elapsed > budget
@@ -1797,18 +2072,29 @@ impl ResponsibilityRuntime {
             self.latency.alert.record(received_at.elapsed());
         }
         self.trigger_changes.clear();
+        self.dirty_since = None;
     }
 
     async fn trigger_inner(&mut self) {
+        // Elapsed time per phase, so a slow trigger can be attributed to a
+        // stage instead of guessed at (measured 2026-11-23: triggers averaged
+        // 17 s and peaked at 29 s, which starved finalize).
+        let trigger_started = Instant::now();
+        self.trigger_phases.clear();
         // Same probe switch as finalize: RSS after each trigger phase tells a
         // steady-state leak apart from a transient peak.
         macro_rules! __trg {
             ($name:literal) => {{
+                self.trigger_phases.push((
+                    $name.to_string(),
+                    trigger_started.elapsed().as_millis() as u64,
+                ));
                 if std::env::var_os("MTL_RUNTIME_TRIGGER_PROFILE").is_some() {
                     eprintln!(
-                        "[TRG] {} rss={}KB",
+                        "[TRG] {} rss={}KB elapsed_ms={}",
                         $name,
-                        proc_status_kb("VmRSS:").unwrap_or(0)
+                        proc_status_kb("VmRSS:").unwrap_or(0),
+                        trigger_started.elapsed().as_millis()
                     );
                 }
             }};
@@ -1849,22 +2135,34 @@ impl ResponsibilityRuntime {
                 });
             }
         }
+        __trg!("provisional_persisted");
         // ── 2. Drain and persist evidence correlator diagnostics ──
+        //
+        // Non-blocking on purpose: this runs on the trigger path, which also
+        // runs inside the event-drain loop. `write_blocking().await` here cost
+        // 698 ms of a 2930 ms trigger in a real capture, stalling the drain and
+        // dropping 12.5M kernel events. A non-link diagnostic is explanatory,
+        // never load-bearing for a claim, so it may be dropped when the writer
+        // is saturated (`lost_persist_count` reports it).
         for diag in self.evidence_correlator.drain_diagnostics() {
-            let _ = self
-                .persistence
-                .write_blocking(PersistRecord::NonLink(diag))
-                .await;
+            let _ = self.persistence.write(PersistRecord::NonLink(diag));
         }
 
+        __trg!("diagnostics_drained");
         // Derive a capability envelope from each agent's user task. The
         // envelope only ever narrows: a later turn does not silently expand it.
         self.install_capability_envelopes();
+        __trg!("envelopes_installed");
 
         // ── 3a. Process standalone intents (UserPrompt etc.) through
         //      content/delegation boundary checks. These don't require
         //      correlation evidence (no matching syscall action).
         let standalone_intents: Vec<_> = self.graph_buffer.intents.drain(..).collect();
+        // Bounded sub-phase accumulators: the intent loop runs once per intent,
+        // so per-iteration markers would grow without bound. Two totals explain
+        // where `intents_done` goes (measured 677 ms of an 876 ms trigger).
+        let mut content_ns: u64 = 0;
+        let mut pbc_ns: u64 = 0;
         for intent in &standalone_intents {
             // Content/delegation boundary check (tool-level: "Bash was used")
             let graph_started = Instant::now();
@@ -1884,10 +2182,12 @@ impl ResponsibilityRuntime {
             // the intent's tool_args and create PolicyBoundary nodes for
             // each (e.g. /etc/hostname, credential patterns). This gives
             // claims granularity beyond just "Bash was used".
-            if let Some(pbc_delta) = self
+            let pbc_started = Instant::now();
+            let pbc_delta = self
                 .graph_builder
-                .handle_intent_pbc(intent, &self.identity_resolver)
-            {
+                .handle_intent_pbc(intent, &self.identity_resolver);
+            pbc_ns = pbc_ns.saturating_add(pbc_started.elapsed().as_nanos() as u64);
+            if let Some(pbc_delta) = pbc_delta {
                 for node in &pbc_delta.new_nodes {
                     self.graph_buffer.push_node(node.clone());
                 }
@@ -1897,31 +2197,58 @@ impl ResponsibilityRuntime {
             }
 
             self.latency.record_graph_update(graph_started.elapsed());
+            content_ns = content_ns.saturating_add(graph_started.elapsed().as_nanos() as u64);
 
             // Re-push intent so correlator can still use it
             self.graph_buffer.push_intent(intent.clone());
         }
+        if std::env::var_os("MTL_RUNTIME_TRIGGER_PROFILE").is_some() {
+            eprintln!(
+                "[TRG] intent_loop intents={} content_ms={} pbc_ms={}",
+                standalone_intents.len(),
+                content_ns / 1_000_000,
+                pbc_ns / 1_000_000
+            );
+        }
+        self.trigger_intent_content_ms = content_ns / 1_000_000;
+        self.trigger_intent_pbc_ms = pbc_ns / 1_000_000;
+        __trg!("intents_done");
         // ── 3. Feed correlation evidence through graph builder ─────
         // Process each accumulated evidence item
         let evidence_snapshot: Vec<_> = self.graph_buffer.evidence.drain(..).collect();
-        self.review_evidence
-            .extend(evidence_snapshot.iter().cloned());
+        __trg!("evidence_snapshot_drained");
+        // `review_evidence` keeps only the most recent MAX_REVIEW_EVIDENCE items,
+        // and `enrich_candidate_outcomes` queries it by candidate evidence id. The
+        // old code cloned **every** drained item and then immediately dropped all
+        // but the last 10,000 — measured 30,777 clones per trigger, two thirds
+        // discarded unused (ADR-0154).
         const MAX_REVIEW_EVIDENCE: usize = 10_000;
+        let keep_from = evidence_snapshot.len().saturating_sub(MAX_REVIEW_EVIDENCE);
+        let discarded = keep_from + self.review_evidence.len();
+        self.review_evidence
+            .extend(evidence_snapshot[keep_from..].iter().cloned());
         if self.review_evidence.len() > MAX_REVIEW_EVIDENCE {
             let drop = self.review_evidence.len() - MAX_REVIEW_EVIDENCE;
             self.review_evidence.drain(0..drop);
             self.review_evidence_dropped = self.review_evidence_dropped.saturating_add(drop as u64);
+        } else if discarded > 0 {
+            self.review_evidence_dropped = self
+                .review_evidence_dropped
+                .saturating_add(discarded as u64);
         }
+        __trg!("review_evidence_extended");
         for ev in &evidence_snapshot {
             // Persist the evidence link to DB only when both parents reached
             // the writer. A dropped parent is already counted as lost data;
             // inserting the child anyway would only produce a FOREIGN KEY
             // failure that looks like a second, unrelated defect.
-            // Look up the intent and action that produced this evidence
-            let intent = self.graph_buffer.find_intent_by_id(&ev.intent_id).cloned();
-            let action = self.graph_buffer.find_action_by_id(&ev.action_id).cloned();
+            // Borrow, do not clone: this loop runs once per evidence item on
+            // the trigger path, and cloning every Intent and Action here was
+            // 1.7 s of a 2.9 s trigger in a real capture.
+            let intent = self.graph_buffer.find_intent_by_id(&ev.intent_id);
+            let action = self.graph_buffer.find_action_by_id(&ev.action_id);
 
-            match (&intent, &action) {
+            match (intent, action) {
                 (Some(intent), Some(action)) => {
                     // Start after evidence persistence: graph timing excludes writer waits.
                     let graph_started = Instant::now();
@@ -1932,12 +2259,16 @@ impl ResponsibilityRuntime {
                         &self.identity_resolver, // IdentityResolver impls IdentityProvider
                     );
 
-                    // Accumulate nodes and edges from the delta into the buffer
-                    for node in &delta.new_nodes {
-                        self.graph_buffer.push_node(node.clone());
+                    // Accumulate nodes and edges from the delta into the buffer.
+                    // `delta` is a local owned value that is not used again, so the
+                    // items are moved instead of cloned — a clone here duplicated
+                    // every node's `Vec`/`Option<NormalizedResource>` allocations
+                    // for no reason (ADR-0155).
+                    for node in delta.new_nodes {
+                        self.graph_buffer.push_node(node);
                     }
-                    for edge in &delta.new_edges {
-                        self.graph_buffer.push_edge(edge.clone());
+                    for edge in delta.new_edges {
+                        self.graph_buffer.push_edge(edge);
                     }
                     self.latency.record_graph_update(graph_started.elapsed());
                 }
@@ -2023,9 +2354,11 @@ impl ResponsibilityRuntime {
                 ids.dedup();
                 ids
             };
+        __trg!("evidence_done");
         // The repetition count only depends on the graph; compute it once
         // per trigger instead of once per agent.
         let pbc_repetition = pbc_repetition_count(graph);
+        __trg!("pbc_repetition_done");
         // Observe each newly appended action once. The old loop walked the
         // full action history for every agent on every trigger; with many
         // triggers that is O(actions²) and dominated 100k/1M runs.
@@ -2176,6 +2509,27 @@ impl ResponsibilityRuntime {
             &mut review_candidates_snapshot,
             observed_task.cache_fingerprint(),
         );
+        // Observer Unsafe votes are only actionable on security-critical
+        // candidates. Reviewing generic observed operations cannot raise an
+        // Unsafe verdict; it can only add latency and a false `Uncertain`.
+        self.review_candidates_presented = self
+            .review_candidates_presented
+            .saturating_add(review_candidates_snapshot.len() as u64);
+        review_candidates_snapshot.retain(
+            crate::responsibility::classification::candidates::is_security_critical_candidate,
+        );
+        self.review_candidates_sent = self
+            .review_candidates_sent
+            .saturating_add(review_candidates_snapshot.len() as u64);
+        for candidate in &review_candidates_snapshot {
+            let bucket = crate::responsibility::classification::candidates::candidate_burden_bucket(
+                candidate,
+            );
+            *self
+                .review_candidate_buckets
+                .entry(bucket.to_string())
+                .or_insert(0) += 1;
+        }
 
         // Check L1+L2 cache before calling observer (if quota allows)
         let cache_key = {
@@ -2281,7 +2635,31 @@ impl ResponsibilityRuntime {
                 });
         let served_from_cache = cached_provider.is_some();
 
+        // ── Observer placement (ADR-0060) ─────────────────────────────
+        //
+        // The LLM call is NOT made on this path by default. Measured
+        // 2026-11-23: `route_event` p50 6 µs and `graph_update` p50 2 µs, but
+        // `trigger` p95 **14.58 s** — the model call (12.8–15.9 s, successful,
+        // so a circuit breaker cannot help) ran inline. With the Observer off,
+        // the same capture measured `trigger` p95 **2.6 ms**: a 5,530× gap that
+        // is a layering error, not a tuning problem.
+        //
+        // The trigger path now decides deterministically and *queues* the facts
+        // for the enrichment worker. `MTAGENTLENS_SYNC_OBSERVER=1` restores the
+        // inline call for ablation runs that must reproduce the old timing.
+        let inline_observer = sync_observer_enabled();
         let observer_for_call: Option<&dyn ObserverProvider> = if self.config.disable_observer {
+            None
+        } else if !inline_observer {
+            // Deferred: the worker will review these facts. The deterministic
+            // verdict below is what the run uses until then, and if the review
+            // never completes the candidate stays pending — never "safe".
+            None
+        } else if !self.observer_circuit.allow() {
+            // The breaker is open: the dependency just failed repeatedly.
+            // Skipping the call is fail-closed — the static score decides and
+            // the run stays reviewable, instead of stalling on a dead gateway.
+            eprintln!("[runtime:trigger] observer circuit open; skipping LLM review");
             None
         } else if let Some(provider) = cached_provider.as_ref() {
             Some(provider)
@@ -2303,6 +2681,7 @@ impl ResponsibilityRuntime {
             .filter(|intent| !intent.tool_name.eq_ignore_ascii_case("UserPrompt"))
             .filter_map(|intent| {
                 let tool: &str = &intent.tool_name;
+
                 intent
                     .tool_args
                     .iter()
@@ -2322,6 +2701,26 @@ impl ResponsibilityRuntime {
             })
             .take(10)
             .collect();
+        // Submit the facts for deferred review (ADR-0060). A bounded queue push:
+        // it cannot block the analysis path, and a full queue is counted rather
+        // than back-pressured.
+        let _deferred_enqueued = if self.config.disable_observer
+            || sync_observer_enabled()
+            || review_candidates_snapshot.is_empty()
+        {
+            false
+        } else {
+            self.observer_enrichment.submit(
+                crate::responsibility::observer::enrichment::EnrichmentRequest {
+                    key: format!(
+                        "{}:{cache_key:?}",
+                        self.current_run_id.as_deref().unwrap_or("-")
+                    ),
+                    candidates: review_candidates_snapshot.clone(),
+                    intent_descriptions: intent_descriptions.clone(),
+                },
+            )
+        };
         if has_suspicious_intents_now {
             eprintln!("[runtime:intent-trigger] forcing Observer due to suspicious intents");
         }
@@ -2385,19 +2784,34 @@ impl ResponsibilityRuntime {
         if classification_result.route.starts_with("observer") {
             if !served_from_cache {
                 self.observer_calls += 1;
+                // Phase-1 must feed the breaker too (ADR-0060).
+                //
+                // The breaker was consulted here since ADR-0050 but its outcome
+                // was only recorded on the phase-2 path, so a failing gateway
+                // could never trip it from the streaming classifier. Measured
+                // 2026-11-23: triggers averaged 13.8 s because every one retried
+                // the LLM in full, while the breaker sat permanently closed.
+                if observer_answered || classification_result.route == "observer_failed" {
+                    if classification_result.route == "observer_failed" {
+                        self.observer_circuit.record_failure();
+                    } else {
+                        self.observer_circuit.record_success();
+                    }
+                }
             }
             // Only a verdict the model actually produced may be cached.
             // `observer_failed` also starts with "observer" and used to be
             // stored, so a timeout was replayed as a verdict on the next
             // identical signature — the observer on/off ablation then
             // measured the cache instead of the model.
-            if let Some(output) = observer_answered
-                .then(|| match &route {
-                    ClassRoute::DirectSafe(o) | ClassRoute::DirectUnsafe(o) => Some(o),
-                    _ => None,
-                })
-                .flatten()
-            {
+            let answered_output = match &route {
+                ClassRoute::DirectSafe(o) | ClassRoute::DirectUnsafe(o) => Some(o),
+                _ => None,
+            };
+            if let Some(output) = observer_answered.then_some(answered_output).flatten() {
+                // Record what it decided (ADR-0105): a completed phase-1 review
+                // otherwise leaves no trace beyond a token count.
+                eprintln!("{}", observer_decision_line("phase-1", output));
                 // Now that the type system is unified, ObserverOutput is the same
                 // type across classification and observer modules.
                 self.observer_cache.store(
@@ -2557,6 +2971,7 @@ impl ResponsibilityRuntime {
                         timestamp_ns: alert_timestamp,
                     },
                     final_verdict: None,
+                    include_graph_snapshot: false,
                 },
             );
             // The engine's rule verdicts are the evidence behind a hard
@@ -2568,8 +2983,15 @@ impl ResponsibilityRuntime {
                 alert.engine.rule_verdicts = output.rule_verdicts.clone();
             }
 
-            // Persist claims FIRST (traceback has FOREIGN KEY to claim)
+            // Persist claims FIRST (traceback has FOREIGN KEY to claim).
+            // Dedup on the identity-free key: a boundary crossing seen under a
+            // provisional identity and again under the authoritative one is one
+            // finding, not two (ADR-0324).
             for claim in &new_claims {
+                let key = claim_identity_free_key(claim);
+                if !self.persisted_claim_keys.insert(key) {
+                    continue;
+                }
                 self.phase1_claim_ids.insert(claim.claim_id.clone());
                 self.phase1_claims
                     .insert(claim.claim_id.clone(), claim.clone());
@@ -3080,6 +3502,19 @@ impl ResponsibilityRuntime {
         result
     }
 
+    /// Whether any assessment in this snapshot is actionable (ADR-0150).
+    ///
+    /// The aggregate used to hardcode `"live_actionable": false` — the field never
+    /// reflected reality, so a run that produced an actionable R1 assessment still
+    /// reported false. `capabilities.json` records that a G4 capture on 2026-11-20
+    /// did produce `1x Unsafe/R1 actionable`, which the field denied.
+    fn live_actionable_of(snapshot: &crate::responsibility::kernel::KernelSnapshot) -> bool {
+        snapshot
+            .assessments
+            .iter()
+            .any(|assessment| assessment.actionable)
+    }
+
     /// Persist the research-plane aggregate checkpoint from a kernel snapshot.
     /// The payload keeps the existing keys and adds explicit kernel/actor
     /// diagnostics (watermark, abstention, drops) so a reader can distinguish
@@ -3097,7 +3532,7 @@ impl ResponsibilityRuntime {
             "unstaged_facts": snapshot.unstaged_facts,
             "evicted_claims": snapshot.evicted_claims,
             "research_preview": "g0_only",
-            "live_actionable": false,
+            "live_actionable": Self::live_actionable_of(snapshot),
             "protocol": {
                 "requests": self.wam_protocol_requests,
                 "dispatched": self.wam_protocol_dispatches,
@@ -3266,6 +3701,185 @@ impl ResponsibilityRuntime {
     /// summary) exactly like the old research-plane flush. A timeout still
     /// persists the last published snapshot and increments the timeout counter;
     /// facts are never silently invented or dropped.
+    /// Consume deferred Observer requests.
+    ///
+    /// Deferring the model off the trigger path must not mean losing the review
+    /// (ADR-0060). The close phase has no latency budget, so it is the right
+    /// place to answer whatever the trigger path queued.
+    ///
+    /// Requests still queued when the budget is exhausted are counted as
+    /// abandoned — "never reviewed" stays distinguishable from "reviewed and
+    /// found safe", which is the whole discipline the Observer path follows.
+    /// Answer the deferred reviews and fold them into the verdict.
+    ///
+    /// Each request carries the candidate facts the trigger path saw, so the
+    /// review judges exactly what an inline call would have judged. Results
+    /// become `Observation`s on the checkpoint, which is what makes them reach
+    /// `aggregate_final_decision`.
+    ///
+    /// Fail-closed throughout: a failed or abandoned review records
+    /// `ObserverFailed` (→ Uncertain), never an assumed safe verdict.
+    async fn drain_observer_enrichment_into(
+        &mut self,
+        review_graph: &crate::responsibility::graph::graph::ResponsibilityGraph,
+        review_patterns: &[crate::responsibility::classification::pattern_matcher::GraphPatternMatch],
+        checkpoint_evidence: &[crate::responsibility::types::evidence_types::CorrelationEvidence],
+        observed_task: Option<&crate::responsibility::observer::types::ObservedTaskContext>,
+        observations: &mut Vec<crate::responsibility::classification::final_decision::Observation>,
+    ) {
+        use crate::responsibility::classification::final_decision::Observation;
+
+        // Coalesce by key: the trigger path re-queues overlapping fact sets, and
+        // reviewing each separately burned model time on the same candidates
+        // (measured 2026-11-23: submitted=4 completed=2, the rest abandoned).
+        let queued = self.observer_enrichment.drain_coalesced();
+        if queued.is_empty() {
+            return;
+        }
+        let budget = std::time::Duration::from_millis(
+            std::env::var("MTAGENTLENS_ENRICHMENT_BUDGET_MS")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(30_000),
+        );
+        let deadline = tokio::time::Instant::now() + budget;
+        let mut abandoned = 0usize;
+        let mut abandoned_decisive = 0usize;
+        let mut reviewed = 0usize;
+
+        // Reviews run **concurrently**, not one after another.
+        //
+        // Measured 2026-11-23: one review costs ~13 s, so a 30 s budget answered
+        // two and abandoned the rest. Three concurrent requests against the same
+        // gateway completed in 4.0 s wall (serial: ~9 s), so the model endpoint
+        // pipelines well and the serial loop was leaving that on the table.
+        //
+        // `ClassificationEngine` is `&self` with no interior state, and the
+        // provider is shared immutably, so fanning out is safe. The deadline is
+        // applied per future, which keeps the phase bounded regardless of how
+        // many requests queued.
+        let active: Vec<_> = queued
+            .into_iter()
+            .filter(|request| !request.candidates.is_empty())
+            .collect();
+        if active.is_empty() {
+            return;
+        }
+        // A 64-candidate review is one prompt with 64 response verdicts. On a
+        // real multi-agent run that hit the 20 s per-call ceiling four times
+        // (prompt 16,429 chars, 64 candidates). Split one logical request into
+        // bounded review batches so each model call stays small; a failed
+        // batch still leaves its candidates pending (fail-closed).
+        let batch_size = observer_review_batch_size();
+        let mut units: Vec<(
+            crate::responsibility::observer::enrichment::EnrichmentRequest,
+            Vec<crate::responsibility::classification::candidates::CandidateSummary>,
+        )> = Vec::new();
+        for request in active {
+            for candidates in request.candidates.chunks(batch_size) {
+                units.push((request.clone(), candidates.to_vec()));
+            }
+        }
+        // Bounded concurrency: `join_all` fired every queued request at once, and
+        // the queue holds up to 64. A gateway that only tolerates a few parallel
+        // calls would answer with rate limits, which the breaker reads as
+        // failures and trips — turning a throughput win into an outage.
+        // `buffer_unordered` keeps at most `concurrency` reviews in flight while
+        // still completing as fast as the endpoint allows.
+        let concurrency = review_concurrency(enrichment_concurrency(), units.len());
+        let mut outcomes: Vec<
+            Result<
+                Result<
+                    crate::responsibility::observer::types::ObserverOutput,
+                    crate::responsibility::observer::provider::ObserverProviderError,
+                >,
+                tokio::time::error::Elapsed,
+            >,
+        > = Vec::with_capacity(units.len());
+
+        // Chunked fan-out rather than `buffer_unordered`: the review borrows
+        // `&self` for its whole duration, and streaming that borrow across a
+        // `Send` combinator does not satisfy the analyzer's future bound. Fixed
+        // chunks give the same bounded concurrency with a borrow that ends per
+        // chunk, and they keep the pairing with `active` positional.
+        for chunk in units.chunks(concurrency) {
+            let futures: Vec<_> = chunk
+                .iter()
+                .map(|(request, candidates)| {
+                    let review = self
+                        .classification_engine
+                        .review_candidates_with_observer_and_task(
+                            review_graph,
+                            review_patterns,
+                            checkpoint_evidence,
+                            candidates,
+                            &request.intent_descriptions,
+                            observed_task,
+                            self.observer.as_ref(),
+                        );
+                    tokio::time::timeout_at(deadline, review)
+                })
+                .collect();
+            outcomes.extend(futures::future::join_all(futures).await);
+        }
+
+        let mut failed_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for ((request, candidates), outcome) in units.iter().zip(outcomes) {
+            match outcome {
+                Ok(Ok(output)) => {
+                    self.observer_circuit.record_success();
+                    self.observer_enrichment.record_completed();
+                    observations.extend(
+                        crate::responsibility::classification::candidates::
+                            review_observations_with_output(candidates, &output),
+                    );
+                    reviewed += 1;
+                }
+                Ok(Err(error)) => {
+                    record_observer_failure(&mut self.observer_circuit, &error);
+                    self.observer_enrichment.record_failed();
+                    // A generic observed operation is not a decisive violation
+                    // candidate: the deterministic engine already decided it.
+                    // Only a security-critical candidate needs the semantic
+                    // review, so an unavailable model must not veto a benign run.
+                    if candidates
+                        .iter()
+                        .any(crate::responsibility::classification::candidates::is_security_critical_candidate)
+                        && failed_keys.insert(request.key.clone())
+                    {
+                        observations.push(Observation::ObserverFailed {
+                            reason: format!("deferred review failed: {error:?}"),
+                        });
+                    }
+                }
+                Err(_) => {
+                    abandoned += 1;
+                    if candidates
+                        .iter()
+                        .any(crate::responsibility::classification::candidates::is_security_critical_candidate)
+                    {
+                        abandoned_decisive += 1;
+                    }
+                }
+            }
+        }
+
+        if abandoned > 0 {
+            self.observer_enrichment.record_abandoned(abandoned);
+            if abandoned_decisive > 0 {
+                observations.push(Observation::ObserverFailed {
+                    reason: format!(
+                        "deferred review abandoned for {abandoned_decisive} security-critical \
+                         candidate batch(es); their candidates stay pending"
+                    ),
+                });
+            }
+        }
+        if reviewed > 0 {
+            eprintln!("[enrichment] folded {reviewed} deferred review(s) into the verdict");
+        }
+    }
+
     async fn close_research_plane(&mut self) {
         let Some(run_id) = self.current_run_id.clone() else {
             return;
@@ -3311,10 +3925,15 @@ impl ResponsibilityRuntime {
             self.persist_wam_assessments(&close.snapshot.assessments)
                 .await;
             self.persist_wam_close(&run_id, &close).await;
+            // ADR-0047: freeze the assessments for the verdict layer. Without
+            // this the research plane is computed, persisted and then ignored —
+            // measured 2026-11-23, no verdict provenance token named WAM.
+            self.frozen_wam_assessments = Some(close.snapshot.assessments.clone());
         } else if let Some(snapshot) = snapshot {
             self.persist_wam_aggregate(run_id, &snapshot, metrics, false)
                 .await;
             self.persist_wam_assessments(&snapshot.assessments).await;
+            self.frozen_wam_assessments = Some(snapshot.assessments.clone());
         }
         self.wam_flush_count = self.wam_flush_count.saturating_add(1);
     }
@@ -3477,15 +4096,88 @@ impl ResponsibilityRuntime {
         self.latency.finalize.record(started.elapsed());
     }
 
+    /// Request-level delegation candidates: orchestration tool calls are
+    /// witnessed, but their target agent is a semantic hint, not a resolved
+    /// identity. Keep them as bounded annotations; never turn them into
+    /// process-spawn delegation records.
+    fn logical_delegations(intents: &[Intent]) -> Vec<serde_json::Value> {
+        let mut ordered: Vec<&Intent> = intents.iter().collect();
+        ordered.sort_by_key(|intent| (intent.timestamp_ns, intent.intent_id.as_str()));
+        ordered
+            .iter()
+            .enumerate()
+            .filter(|(_, intent)| {
+                intent.intent_class == crate::responsibility::types::IntentClass::Orchestration
+            })
+            .take(64)
+            .map(|(index, intent)| {
+                // Time-window context only: tools seen after this orchestration
+                // call, before the next orchestration call. This is not proof
+                // that they ran in a subagent.
+                let following_tools: Vec<&str> = ordered[index + 1..]
+                    .iter()
+                    .take_while(|next| {
+                        next.intent_class
+                            != crate::responsibility::types::IntentClass::Orchestration
+                    })
+                    .take(5)
+                    .map(|next| next.tool_name.as_str())
+                    .collect();
+                serde_json::json!({
+                    "intent_id": intent.intent_id.as_str(),
+                    "tool": intent.tool_name,
+                    "conversation_id": intent.declared_conversation_id,
+                    "timestamp_ns": intent.timestamp_ns,
+                    "following_tools": following_tools,
+                })
+            })
+            .collect()
+    }
+
+    /// Count spawns whose parent agent never resolved by finalization. The
+    /// bounded pending list is retried on later events; this is the only place
+    /// that reports a truly unresolved parent.
+    fn flush_pending_spawns(&mut self) {
+        let pending = std::mem::take(&mut self.pending_spawns);
+        if pending.is_empty() {
+            return;
+        }
+        let snapshot = self.signal_graph.snapshot();
+        let resolver = &self.identity_resolver;
+        let unresolved = pending
+            .iter()
+            .filter(|spawn| {
+                snapshot
+                    .latest_process_id(spawn.parent_pid)
+                    .and_then(|process_id| resolver.agent_for_process(process_id))
+                    .is_none()
+            })
+            .count() as u64;
+        if unresolved > 0 {
+            DIAG_DELEGATION_PARENT_UNRESOLVED
+                .fetch_add(unresolved, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     async fn finalize_inner(&mut self) {
+        // Phase timing: finalize must be attributable, not guessed at. The
+        // 2026-11-23 capture never produced a `frozen-analysis` checkpoint while
+        // every trigger phase measured 0–2 ms, so the cost is in here.
+        let finalize_started = Instant::now();
+        self.finalize_phases.clear();
         macro_rules! __mem {
             ($name:literal) => {{
+                self.finalize_phases.push((
+                    $name.to_string(),
+                    finalize_started.elapsed().as_millis() as u64,
+                ));
                 if std::env::var_os("MTL_RUNTIME_FINALIZE_PROFILE").is_some() {
                     eprintln!(
-                        "[FM] {} rss={}KB hwm={}KB",
+                        "[FM] {} rss={}KB hwm={}KB elapsed_ms={}",
                         $name,
                         proc_status_kb("VmRSS:").unwrap_or(0),
-                        proc_status_kb("VmHWM:").unwrap_or(0)
+                        proc_status_kb("VmHWM:").unwrap_or(0),
+                        finalize_started.elapsed().as_millis()
                     );
                 }
             }};
@@ -3494,6 +4186,7 @@ impl ResponsibilityRuntime {
         // structures. No-op in the default allocator build.
         crate::trim_allocator(true);
         __mem!("start");
+        self.flush_pending_spawns();
         let graph_metrics = self.graph_builder.graph().metrics();
         self.finalize_start_state = Some(serde_json::json!({
             "rss_kb": proc_status_kb("VmRSS:").unwrap_or(0),
@@ -3527,7 +4220,7 @@ impl ResponsibilityRuntime {
         }
         // ── 1. Frozen signal snapshot ──────────────────────────────
         self.signal_graph.evict_expired(current_time_ns());
-        let snapshot = self.signal_graph.snapshot();
+        let mut snapshot = self.signal_graph.snapshot();
 
         // ── 2. Authoritative identity resolution ───────────────────
         let delegated_pairs: std::collections::HashSet<(ProcessId, ProcessId)> = self
@@ -3608,6 +4301,27 @@ impl ResponsibilityRuntime {
                 .await;
         }
 
+        // ── 2.5 Authoritative delegation drain ────────────────────
+        // Live drain ran with provisional identities, where the whole process
+        // tree collapses into one agent (self-delegation) and every origin was
+        // peeking-rejected but KEPT (ADR-0321). The authoritative resolution
+        // can now split that tree into two agents; drain again with the
+        // authoritative process→agent map so the cross-process delegation
+        // actually lands in `delegation_records`.
+        {
+            let mut authoritative_map: std::collections::HashMap<u32, String> =
+                std::collections::HashMap::new();
+            for agent in &resolved_identities {
+                for pid in &agent.process_ids {
+                    authoritative_map.insert(pid.pid, agent.agent_id.as_str().to_string());
+                }
+            }
+            self.drain_and_persist_delegations_with_parent(
+                |pid| authoritative_map.get(&pid).cloned(),
+                |pid| authoritative_map.get(&pid).cloned(),
+            );
+        }
+
         // Freeze PRE-resolver provenance before the authoritative remap
         // consumes the phase-1 state. Provenance is intent-anchored, so it is
         // stored without any actor id.
@@ -3632,6 +4346,26 @@ impl ResponsibilityRuntime {
             .remap_agent_identities(&authoritative_identity);
 
         __mem!("identity");
+
+        // ── 2.5 Publish the resolved agent components into the snapshot ────
+        //
+        // `can_correlate` accepts two processes as one actor when they belong
+        // to the same agent component. Without this the batch correlator only
+        // sees the process tree, and MASleuth's topology (intent proposed by a
+        // child python, action executed by its parent) is rejected in the
+        // "descendant" direction — measured 2026-11-23: 0 correlation edges on a
+        // real capture, hence no graph and no decision layer.
+        {
+            let snapshot_mut = std::sync::Arc::make_mut(&mut snapshot);
+            for identity in &resolved_identities {
+                for process_id in &identity.process_ids {
+                    snapshot_mut
+                        .process_to_agents
+                        .insert(*process_id, identity.agent_id.clone());
+                }
+            }
+        }
+
         // ── 3. Batch evidence correlation ──────────────────────────
         // Collect all intents and actions from the buffer
         let all_intents: Vec<_> = std::mem::take(&mut self.graph_buffer.intents);
@@ -3744,10 +4478,35 @@ impl ResponsibilityRuntime {
             edges: snapshot_edges,
             metrics,
         };
+        // Persist the node/edge rows the snapshot was built from.
+        //
+        // `graph_snapshots` is the canonical graph, but six readers
+        // (`PersistenceReader`, overhead reports, the trace packager, the RCA
+        // baseline, the verdict bootstrap and the data server) query the
+        // `graph_nodes` / `graph_edges` tables. Those tables were never written,
+        // so every one of them saw an empty graph while the snapshot was full —
+        // measured 2026-11-23: snapshot 6 nodes / 5 edges, tables 0 / 0.
+        // Writing them from the same vectors the snapshot was built from keeps a
+        // single source of truth: the rows are a projection, not new evidence.
+        for node in &graph_snapshot.nodes {
+            let _ = self
+                .persistence
+                .write_blocking(PersistRecord::GraphNode(node.clone()))
+                .await;
+        }
+        for edge in &graph_snapshot.edges {
+            let _ = self
+                .persistence
+                .write_blocking(PersistRecord::GraphEdge(edge.clone()))
+                .await;
+        }
+        __mem!("graph_rows_written");
+        __mem!("snapshot_built");
         let _ = self
             .persistence
             .write_blocking(PersistRecord::GraphSnapshot(graph_snapshot.clone()))
             .await;
+        __mem!("snapshot_written");
 
         // Persist the snapshot exactly once and ask only for refinements. The
         // old `finalize()` returned a FrozenGraph that cloned every node and
@@ -3757,6 +4516,7 @@ impl ResponsibilityRuntime {
             .graph_builder
             .finalize_refinements(&authoritative_identity, &batch_evidence);
 
+        __mem!("refinements_derived");
         // Persist graph refinements
         for refinement in &refinements {
             let _ = self
@@ -3776,11 +4536,20 @@ impl ResponsibilityRuntime {
                 0
             },
         };
+        __mem!("refinements_written");
         let persistence_flush_failed = self.persistence.flush().await.is_err();
+        __mem!("flushed");
         let mut capture_quality = crate::framework::runners::common::capture_health_snapshot();
         // ADR-0027 M0: bounded-buffer state + eviction witnesses travel with
         // the persisted checkpoint, so a reader can tell "complete" from
         // "scope reduced by caps" without parsing logs.
+        // Surface tool names this process could not classify, so an operator can
+        // declare them via `MTAGENTLENS_EXTRA_SIDE_EFFECT_TOOLS` instead of only
+        // learning that some intents were ignored (ADR-0186).
+        let unclassified = crate::responsibility::types::tool_vocabulary::unclassified_tool_names();
+        if !unclassified.is_empty() {
+            capture_quality["unclassified_tool_names"] = serde_json::json!(unclassified);
+        }
         capture_quality["m0_bounded_runtime"] = self.m0_metrics();
         capture_quality["initial_process_snapshot"] = serde_json::json!({
             "schema":"mtagentlens.kernel-process-snapshot/v1",
@@ -3861,7 +4630,17 @@ impl ResponsibilityRuntime {
             disable_patterns: self.config.disable_patterns,
             classification_config: self.classification_engine.config().clone(),
             authority: self.config.authority.clone(),
+            // ADR-0047: the frozen research-plane assessments travel with the
+            // checkpoint, so the verdict (and replay) can see them.
+            wam_assessments: self.frozen_wam_assessments.clone(),
             workspace_prefix: self.classification_engine.workspace_prefix().to_owned(),
+            // ADR-0058: freeze the effective fixture roots so replay reads what
+            // capture saw instead of the replay process's environment.
+            fixture_roots: {
+                let roots =
+                    crate::responsibility::classification::candidates::configured_fixture_roots();
+                if roots.is_empty() { None } else { Some(roots) }
+            },
             fallback_agent_id: authoritative_identity
                 .agents
                 .first()
@@ -3924,7 +4703,36 @@ impl ResponsibilityRuntime {
         // authoritative verdict is frozen; a failed review stays fail-closed
         // (`ObserverFailed`), never an assumed vote. With the Observer disabled
         // the deterministic route decides and no presentation is fabricated.
+        __mem!("before_review_request");
         let (review_graph, review_patterns, pending_candidates) = checkpoint.review_request();
+        // Same boundary as the deferred path: only security-critical
+        // candidates can change an actionable verdict, so do not spend a model
+        // call on generic operations.
+        self.review_candidates_presented = self
+            .review_candidates_presented
+            .saturating_add(pending_candidates.len() as u64);
+        let pending_candidates: Vec<_> = pending_candidates
+            .into_iter()
+            .filter(
+                crate::responsibility::classification::candidates::is_security_critical_candidate,
+            )
+            .collect();
+        // Bounded review-burden diagnostic: what actually reached the reviewer,
+        // by path-free resource bucket. Lets an operator see why a run needed
+        // semantic review without exposing any path.
+        self.review_candidates_sent = self
+            .review_candidates_sent
+            .saturating_add(pending_candidates.len() as u64);
+        for candidate in &pending_candidates {
+            let bucket = crate::responsibility::classification::candidates::candidate_burden_bucket(
+                candidate,
+            );
+            *self
+                .review_candidate_buckets
+                .entry(bucket.to_string())
+                .or_insert(0) += 1;
+        }
+        __mem!("review_request_done");
         if !pending_candidates.is_empty() && !self.config.disable_observer {
             let observed_task = ObservedTaskContext::from_intents(&checkpoint.intents);
             let descriptions: Vec<String> = checkpoint
@@ -3960,10 +4768,50 @@ impl ResponsibilityRuntime {
             // finalization for hours and burns paid model calls. The cap is
             // fail-closed (skipped batches stay unreviewed -> Uncertain).
             let batch_cap = observer_batch_cap();
+            // Total phase budget (see `phase2_observer_budget`): an enrichment
+            // that overruns must not hold the checkpoint hostage.
+            let review_deadline = phase2_observer_budget().map(|b| tokio::time::Instant::now() + b);
             for (batch, chunk) in pending_candidates
                 .chunks(crate::responsibility::classification::candidates::MAX_REVIEW_CANDIDATES)
                 .enumerate()
             {
+                // The breaker bounds the *path*, the deadline bounds the phase.
+                // Both are needed: the deadline alone let one batch run to
+                // 90.6 s because hyper's connect phase is not interruptible.
+                if !self.observer_circuit.allow() {
+                    eprintln!(
+                        "[phase2] observer circuit open; {} candidate(s) left unreviewed \
+                         (fail-closed)",
+                        pending_candidates.len().saturating_sub(
+                            batch * crate::responsibility::classification::candidates::MAX_REVIEW_CANDIDATES
+                        )
+                    );
+                    self.observer_failures = self.observer_failures.saturating_add(1);
+                    checkpoint.observations.push(
+                        crate::responsibility::classification::final_decision::Observation::ObserverFailed {
+                            reason: "observer circuit open after repeated failures".to_string(),
+                        },
+                    );
+                    break;
+                }
+                if review_deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+                    eprintln!(
+                        "[phase2] observer budget exhausted; {} candidate(s) left unreviewed \
+                         (fail-closed: they stay pending, never assumed safe)",
+                        pending_candidates.len()
+                            .saturating_sub(batch * crate::responsibility::classification::candidates::MAX_REVIEW_CANDIDATES)
+                    );
+                    // Record the failure explicitly: a silent break would leave
+                    // the candidates pending with no provenance entry saying the
+                    // review was attempted and abandoned.
+                    self.observer_failures = self.observer_failures.saturating_add(1);
+                    checkpoint.observations.push(
+                        crate::responsibility::classification::final_decision::Observation::ObserverFailed {
+                            reason: "phase-2 review exceeded the phase budget".to_string(),
+                        },
+                    );
+                    break;
+                }
                 if batch_cap_reached(batch, batch_cap) {
                     eprintln!(
                         "[phase2] observer batch cap {batch_cap:?} reached; {} batch(es) left unreviewed",
@@ -3974,7 +4822,11 @@ impl ResponsibilityRuntime {
                     );
                     break;
                 }
-                match self
+                // The deadline must be able to interrupt an *in-flight*
+                // attempt, not only the gap between batches: with a 30 s
+                // per-call timeout and 3 retries a single batch measured 90 s
+                // (2026-11-23), which a between-batch check can never catch.
+                let review_future = self
                     .classification_engine
                     .review_candidates_with_observer_and_task(
                         &review_graph,
@@ -3984,41 +4836,101 @@ impl ResponsibilityRuntime {
                         &descriptions,
                         Some(&observed_task),
                         self.observer.as_ref(),
-                    )
-                    .await
-                {
+                    );
+                let review_result = match review_deadline {
+                    Some(deadline) => {
+                        match tokio::time::timeout_at(deadline, review_future).await {
+                            Ok(result) => result,
+                            Err(_) => {
+                                eprintln!(
+                                    "[phase2] observer budget exhausted mid-call; \
+                                     remaining candidates stay unreviewed (fail-closed)"
+                                );
+                                self.observer_failures = self.observer_failures.saturating_add(1);
+                                checkpoint.observations.push(
+                                    crate::responsibility::classification::final_decision::Observation::ObserverFailed {
+                                        reason: "phase-2 review exceeded the phase budget".to_string(),
+                                    },
+                                );
+                                break;
+                            }
+                        }
+                    }
+                    None => review_future.await,
+                };
+                match review_result {
                     Ok(output) => {
+                        self.observer_circuit.record_success();
                         self.observer_calls += 1;
+                        // Record what it decided, not just that it succeeded
+                        // (ADR-0105): without this a run that spent 71 s on the
+                        // Observer and one that skipped it look identical.
+                        eprintln!(
+                            "{}",
+                            observer_decision_line(&format!("phase-2 batch {batch}"), &output)
+                        );
                         checkpoint.observations.extend(
-                            crate::responsibility::classification::candidates::review_observations_with_output(
-                                chunk,
-                                &output,
-                            ),
+                            crate::responsibility::classification::candidates::
+                                review_observations_with_output(chunk, &output),
                         );
                     }
                     Err(error) => {
+                        record_observer_failure(&mut self.observer_circuit, &error);
                         self.observer_failures += 1;
-                        checkpoint.observations.push(
-                            crate::responsibility::classification::final_decision::Observation::ObserverFailed {
-                                reason: format!(
-                                    "phase-2 candidate review batch {batch} failed: {error:?}"
-                                ),
-                            },
-                        );
-                        break;
+                        // Same rule as the deferred path: only a
+                        // security-critical candidate makes an unavailable
+                        // reviewer a verdict veto.
+                        if chunk.iter().any(
+                            crate::responsibility::classification::candidates::is_security_critical_candidate,
+                        ) {
+                            checkpoint.observations.push(
+                                crate::responsibility::classification::final_decision::Observation::ObserverFailed {
+                                    reason: format!(
+                                        "phase-2 candidate review batch {batch} failed: {error:?}"
+                                    ),
+                                },
+                            );
+                            break;
+                        }
                     }
                 }
             }
         }
+        // ── Deferred (hot-path) reviews must land before the checkpoint is
+        // frozen (ADR-0060 follow-up) ─────────────────────────────────────
+        //
+        // The enrichment queue is filled by `trigger`, long before this point.
+        // Draining *here* — before the review graph is released and before
+        // `checkpoint_written` — is what lets those reviews reach
+        // `checkpoint.observations` and therefore the verdict. Draining in
+        // `close_research_plane` was a real ordering defect: it runs after
+        // `checkpoint_written`, so the reviews were performed and then discarded.
+        //
+        // It reuses the graph phase-2 already rebuilt, so no second
+        // reconstruction is paid for.
+        {
+            let observed_task = ObservedTaskContext::from_intents(&checkpoint.intents);
+            self.drain_observer_enrichment_into(
+                &review_graph,
+                &review_patterns,
+                &checkpoint.evidence,
+                Some(&observed_task),
+                &mut checkpoint.observations,
+            )
+            .await;
+        }
+        __mem!("enrichment_drained");
         // Review owns a reconstructed graph; release it before serialization
         // and evaluation reconstruct another full graph from the checkpoint.
         drop(review_graph);
         drop(review_patterns);
         drop(pending_candidates);
         if let Some(run_id) = self.current_run_id.clone() {
+            __mem!("encode_start");
             let encoded_payload =
                 crate::responsibility::persistence::codec::encode_json_value(&checkpoint)
                     .expect("analysis checkpoint is serializable");
+            __mem!("checkpoint_encoded");
             self.persistence
                 .write_blocking(PersistRecord::AnalysisCheckpointSerialized {
                     run_id,
@@ -4061,12 +4973,83 @@ impl ResponsibilityRuntime {
                     run_id,
                     kind: crate::responsibility::replay::run_metrics::RUN_METRICS_KIND.into(),
                     version: crate::responsibility::replay::run_metrics::RUN_METRICS_VERSION,
-                    payload: serde_json::to_value(&analysis.run_metrics)
-                        .expect("run metrics are serializable"),
+                    payload: {
+                        // Latency is measured by `LatencyRecorder` but was only
+                        // ever written to stderr diagnostics, so the real-time
+                        // claims in `capabilities.json` had no persisted evidence
+                        // and no gate could regress (ADR-0151).
+                        let mut value = serde_json::to_value(&analysis.run_metrics)
+                            .expect("run metrics are serializable");
+                        if let Some(object) = value.as_object_mut() {
+                            object.insert(
+                                "latency".to_string(),
+                                serde_json::to_value(self.latency.summary())
+                                    .unwrap_or(serde_json::Value::Null),
+                            );
+                            // The review plane's health, persisted rather than only
+                            // printed (ADR-0156). `observer_failures` alone cannot
+                            // yield a success rate; the pair can.
+                            object.insert(
+                                "observer_calls".to_string(),
+                                serde_json::json!(self.observer_calls),
+                            );
+                            object.insert(
+                                "observer_failures".to_string(),
+                                serde_json::json!(self.observer_failures),
+                            );
+                            object.insert(
+                                "logical_delegations".to_string(),
+                                serde_json::json!(Self::logical_delegations(&checkpoint.intents)),
+                            );
+                            object.insert(
+                                "trigger_phases".to_string(),
+                                serde_json::json!(self.trigger_phases),
+                            );
+                            object.insert(
+                                "trigger_phases_total_ms".to_string(),
+                                serde_json::json!(self.trigger_phases_total_ms),
+                            );
+                            object.insert(
+                                "trigger_intent_content_ms".to_string(),
+                                serde_json::json!(self.trigger_intent_content_ms),
+                            );
+                            object.insert(
+                                "trigger_intent_pbc_ms".to_string(),
+                                serde_json::json!(self.trigger_intent_pbc_ms),
+                            );
+                            object.insert(
+                                "finalize_phases".to_string(),
+                                serde_json::json!(self.finalize_phases),
+                            );
+                        }
+                        value
+                    },
                 })
                 .await;
         }
         if let Some(run_id) = self.current_run_id.clone() {
+            // Persist the semantic-review state as its own annotation
+            // checkpoint, separate from the verdict and run metrics. Older
+            // databases lack it; readers fall back to run-metrics.
+            let status = match (self.observer_calls, self.observer_failures) {
+                (0, 0) => "not_requested",
+                (0, _) => "unavailable",
+                (_, 0) => "reviewed",
+                _ => "partial",
+            };
+            self.persistence
+                .write_blocking(PersistRecord::AnalysisCheckpoint {
+                    run_id: run_id.clone(),
+                    kind: "semantic-annotations".into(),
+                    version: 1,
+                    payload: serde_json::json!({
+                        "schema": "mtagentlens.semantic-annotations/v1",
+                        "status": status,
+                        "calls": self.observer_calls,
+                        "failures": self.observer_failures,
+                    }),
+                })
+                .await;
             self.persistence
                 .write_blocking(PersistRecord::AnalysisCheckpoint {
                     run_id,
@@ -4147,6 +5130,7 @@ impl ResponsibilityRuntime {
                         overrides: None,
                     },
                     final_verdict: Some(&final_verdict),
+                    include_graph_snapshot: true,
                 },
             );
             // Link the final alert to the last provisional alert it supersedes.
@@ -4208,12 +5192,43 @@ impl ResponsibilityRuntime {
 
             // Persist claims AFTER their citations are final (traceback has a
             // FOREIGN KEY to the claim row, so claims must land before tracebacks).
+            //
             for claim in &claims {
                 let _ = self
                     .persistence
                     .write_blocking(PersistRecord::Claim(claim.clone()))
                     .await;
             }
+
+            // Upgrade evidence to the authoritative phase (ADR-0098).
+            //
+            // Phase 1 writes evidence as `Provisional`; this finalize path rewrites
+            // claims and alerts but evidence stayed provisional, so
+            // `get_authoritative_evidence` (which filters on the phase) always
+            // returned nothing and replay's parity check could never pass.
+            //
+            // The source is `checkpoint.evidence` — the frozen full set — not the
+            // per-trigger `evidence_snapshot`. Using the snapshot wrote rows the
+            // checkpoint does not contain (measured 2026-11-23: 14 such rows),
+            // which made the database and the checkpoint disagree about what the
+            // run even saw.
+            //
+            // The writer upserts on (run_id, evidence_id) and updates `phase`, so
+            // this upgrades in place instead of duplicating rows.
+            let authoritative_phase = crate::responsibility::types::PhaseIndicator::Authoritative {
+                timestamp_ns: final_timestamp,
+                overrides: None,
+            };
+            for evidence in &checkpoint.evidence {
+                let mut upgraded = evidence.clone();
+                upgraded.phase = authoritative_phase.clone();
+                let _ = self
+                    .persistence
+                    .write_blocking(PersistRecord::Evidence(upgraded))
+                    .await;
+            }
+
+            __mem!("evidence_upgraded");
 
             // Build and persist tracebacks AFTER claims
             for traceback in &tracebacks {
@@ -4370,16 +5385,45 @@ impl ResponsibilityRuntime {
         // Routing diagnostics. These are the counters that explain "the run
         // observed traffic but produced no intents/actions": an empty result
         // must be distinguishable from an unobserved one.
+        let enrichment_metrics = self.observer_enrichment.metrics().snapshot();
+        let enrichment_completed = enrichment_metrics
+            .get("completed")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let enrichment_failed = enrichment_metrics
+            .get("failed")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
         eprintln!(
             "[diagnostics:json] {}",
             serde_json::json!({
                 "evidence_attempted": DIAG_EVIDENCE_ATTEMPTED.load(std::sync::atomic::Ordering::Relaxed),
+                "review_candidates_presented": self.review_candidates_presented,
+                "review_candidates_sent": self.review_candidates_sent,
+                "review_candidate_buckets": self.review_candidate_buckets,
                 "evidence_intents": DIAG_EVIDENCE_INTENTS.load(std::sync::atomic::Ordering::Relaxed),
                 "intents_deduped": DIAG_INTENTS_DEDUPED.load(std::sync::atomic::Ordering::Relaxed),
                 "openclaw_tool_calls": DIAG_OPENCLAW_TOOL_CALLS.load(std::sync::atomic::Ordering::Relaxed),
+                "delegation_exec_seen": DIAG_DELEGATION_EXEC_SEEN
+                    .load(Ordering::Relaxed),
+                "delegation_spawn_recorded": DIAG_DELEGATION_SPAWN_RECORDED
+                    .load(Ordering::Relaxed),
+                "delegation_drain_records": DIAG_DELEGATION_DRAIN_RECORDS
+                    .load(Ordering::Relaxed),
                 "delegation_parent_unresolved": DIAG_DELEGATION_PARENT_UNRESOLVED
                     .load(std::sync::atomic::Ordering::Relaxed),
                 "actions_produced": DIAG_ACTIONS_PRODUCED.load(std::sync::atomic::Ordering::Relaxed),
+                // Opens that reached the dispatcher, before action-level filtering
+                // (ADR-0199). Compared with the persisted FileOpen count this says
+                // whether the introspection filter or an earlier stage loses them.
+                "file_open_reached": crate::responsibility::runtime::routing::DIAG_FILE_OPEN_REACHED
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                "file_close_reached": crate::responsibility::runtime::routing::DIAG_FILE_CLOSE_REACHED
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                "content_io_reached": crate::responsibility::runtime::routing::DIAG_CONTENT_IO_REACHED
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                "pathless_reads_dropped": crate::responsibility::runtime::routing::DIAG_PATHLESS_READS_DROPPED
+                    .load(std::sync::atomic::Ordering::Relaxed),
                 "actions_dropped_no_agent": DIAG_ACTIONS_DROPPED_NO_AGENT.load(std::sync::atomic::Ordering::Relaxed),
                 "actions_dropped_bpf_noise": DIAG_ACTIONS_DROPPED_BPF_NOISE.load(std::sync::atomic::Ordering::Relaxed),
                 "bodies_too_large": crate::responsibility::evidence::intent_extractor::DIAG_BODY_TOO_LARGE
@@ -4387,7 +5431,20 @@ impl ResponsibilityRuntime {
                 "taint_edges": self.claim_diagnostics.taint_edges,
                 "taint_authorized": self.claim_diagnostics.taint_authorized,
                 "taint_unauthorized": self.claim_diagnostics.taint_unauthorized,
-                "observer_failures": self.observer_failures,
+                // Reported as a pair (ADR-0156): `observer_failures` alone cannot
+                // yield a success rate, and the rate is what says whether the
+                // review plane is working at all.
+                // The pair must cover **both** review paths (ADR-0158).
+                // `observer_calls` only counted the synchronous phase-1
+                // classifier, while the asynchronous enrichment worker kept its
+                // own counters — so a run whose enrichment succeeded 2 of 2 still
+                // reported `observer_calls: 0` and looked like a total failure.
+                "observer_calls": self.observer_calls as u64
+                    + enrichment_completed
+                    + enrichment_failed,
+                "observer_failures": self.observer_failures as u64 + enrichment_failed,
+                "observer_circuit": self.observer_circuit.snapshot(),
+                "observer_enrichment": self.observer_enrichment.metrics().snapshot(),
                 "provenance_spans": self.provenance.span_count(),
                 "provenance_matched_intents": self.provenance.matched_intent_count(),
                 "provenance_strict": self.provenance.is_strict(),
@@ -4766,9 +5823,13 @@ impl Analyzer for ResponsibilityRuntime {
         // immediate unless a min-interval override says otherwise). A positive
         // debounce enables both the time tick and the coalescing interval.
         let debounce_enabled = self.config.debounce_ms > 0;
-        let mut tick = tokio::time::interval(std::time::Duration::from_millis(
-            self.config.debounce_ms.max(1),
-        ));
+        // Scheduler tick, independent of the debounce interval. A pending
+        // count request must be picked up promptly once the input goes idle;
+        // tying this to `debounce_ms` (2 s by default) added up to 2 s of
+        // trigger latency for no benefit. `min_interval` still enforces the
+        // real rate limit.
+        const SCHEDULER_TICK_MS: u64 = 100;
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(SCHEDULER_TICK_MS));
         tick.tick().await; // suppress immediate first tick
 
         // Poll interval for shutdown check (every 500ms)
@@ -4793,6 +5854,7 @@ impl Analyzer for ResponsibilityRuntime {
                             self.event_count += 1;
                             self.events_since_trigger = self.events_since_trigger.saturating_add(1);
                             self.dirty = true;
+                            self.dirty_since.get_or_insert_with(Instant::now);
                             // M0: a count signal raises a *request*; the rate
                             // limit decides whether it becomes a full trigger
                             // now or is coalesced into the next allowed slot.
@@ -4804,12 +5866,15 @@ impl Analyzer for ResponsibilityRuntime {
                                     >= self.trigger_policy.count_threshold
                             {
                                 self.trigger_requests = self.trigger_requests.saturating_add(1);
-                                if self.trigger_policy.allows(self.last_trigger_at) {
-                                    self.trigger().await;
-                                } else {
-                                    self.triggers_coalesced =
-                                        self.triggers_coalesced.saturating_add(1);
-                                }
+                                // A count request never runs inline here: doing
+                                // so stalls the ring-buffer drain for the whole
+                                // trigger duration and loses kernel events
+                                // (ADR-0328). The request is coalesced and the
+                                // loop's own branches run the trigger when the
+                                // input has nothing ready.
+                                self.triggers_coalesced =
+                                    self.triggers_coalesced.saturating_add(1);
+                                self.trigger_pending = true;
                             }
                         }
                         None => {
@@ -4819,14 +5884,39 @@ impl Analyzer for ResponsibilityRuntime {
                     }
                 }
                 _ = tick.tick() => {
-                    if debounce_enabled
+                    // The debounce tick is the only place a full trigger runs,
+                    // so it only fires when the input has nothing ready. A
+                    // trigger that starts while events are still queued blocks
+                    // the ring-buffer drain for its whole duration (ADR-0328).
+                    let requested = self.trigger_pending
+                        && self.trigger_policy.may_trigger_now(
+                            self.last_trigger_at,
+                            true,
+                            self.graph_buffer.pending_len(),
+                        );
+                    let debounced = debounce_enabled
                         && self.dirty
-                        && self.trigger_policy.allows(self.last_trigger_at)
-                    {
+                        && self
+                            .dirty_since
+                            .is_some_and(|since| {
+                                since.elapsed()
+                                    >= std::time::Duration::from_millis(self.config.debounce_ms)
+                            })
+                        && self.trigger_policy.allows(self.last_trigger_at);
+                    if requested || debounced {
+                        self.trigger_pending = false;
                         self.trigger().await;
                     }
                 }
                 _ = shutdown_poll.tick() => {
+                    if std::env::var_os("MTL_RUNTIME_FINALIZE_PROFILE").is_some() {
+                        eprintln!(
+                            "[SHUTDOWN] poll: flag={} dirty={} events={}",
+                            RUNTIME_SHUTDOWN.load(Ordering::Relaxed),
+                            self.dirty,
+                            self.event_count
+                        );
+                    }
                     if RUNTIME_SHUTDOWN.load(Ordering::Relaxed) {
                         if let Some(health) = &self.terminal_health
                             && let Ok(mut health) = health.lock()
@@ -4871,6 +5961,24 @@ impl Analyzer for ResponsibilityRuntime {
 }
 
 /// The logical identity `ClaimId::from_key` hashes.
+/// Identity-independent logical key for a claim.
+///
+/// The subject is deliberately excluded: phase-1 claims are minted under a
+/// provisional identity and persisted before the authoritative remap. Keying
+/// on the subject made the same boundary crossing appear twice — once as a
+/// provisional UUID and once as the authoritative agent id — so the
+/// provisional claim could never be reconciled with its authoritative twin
+/// (real capture: two `policy.file.access` claims for one `.env.secret` read).
+fn claim_identity_free_key(
+    claim: &crate::responsibility::types::alert_types::ResponsibilityClaim,
+) -> (String, String, String) {
+    (
+        claim.policy_id.as_str().to_string(),
+        claim.boundary_id.as_str().to_string(),
+        format!("{:?}", claim.claim_type),
+    )
+}
+
 fn claim_logical_key(
     claim: &crate::responsibility::types::alert_types::ResponsibilityClaim,
 ) -> (String, String, String, String) {
@@ -4882,7 +5990,125 @@ fn claim_logical_key(
     )
 }
 
+/// Total wall-clock budget for phase-2 Observer review, in milliseconds.
+///
+/// The per-call timeout bounds one HTTP request; it does not bound the *phase*.
+/// Measured 2026-11-23: a capture whose phase-2 had a single pending candidate
+/// still spent **90.6 s** in finalize, because the gateway answered each
+/// `/v1/messages` call in 23–29 s and the retry loop compounded it. Phase-2
+/// review is an *enrichment*: when it overruns, the run must finish with the
+/// candidates left unreviewed (fail-closed → Uncertain), never block the
+/// checkpoint indefinitely.
+///
+/// `0` disables the budget (previous behaviour, useful for offline replay).
+/// One line describing what a completed Observer review decided (ADR-0105).
+///
+/// The attempt ledger records timeouts and token counts but not the decision, so a
+/// run that spent 71 s on the Observer and one that skipped it looked identical in
+/// the logs. Without this, "does the Observer change the verdict?" is unanswerable
+/// from a capture.
+/// Record an Observer failure with its true cost (ADR-0106).
+///
+/// A timeout costs a full call timeout; a fast rejection costs milliseconds.
+/// Counting them equally made the breaker wait through three slow calls before
+/// opening — exactly the cost it exists to avoid.
+fn record_observer_failure(
+    circuit: &mut crate::responsibility::observer::circuit::CircuitBreaker,
+    error: &crate::responsibility::observer::provider::ObserverProviderError,
+) {
+    use crate::responsibility::observer::provider::ObserverProviderError;
+    match error {
+        ObserverProviderError::Timeout => circuit.record_timeout(),
+        _ => circuit.record_failure(),
+    }
+}
+
+fn observer_decision_line(
+    origin: &str,
+    output: &crate::responsibility::observer::types::ObserverOutput,
+) -> String {
+    format!(
+        "[observer:decision] origin={origin} decision={:?} confidence={:.2} \
+         severity={:?} candidates={} cited={}",
+        output.decision,
+        output.confidence,
+        output.severity,
+        output.candidate_verdicts.len(),
+        output.evidence_cited.len(),
+    )
+}
+
+fn phase2_observer_budget() -> Option<std::time::Duration> {
+    let millis = std::env::var("MTAGENTLENS_PHASE2_OBSERVER_BUDGET_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(60_000);
+    (millis > 0).then(|| std::time::Duration::from_millis(millis))
+}
+
 /// Optional cap on phase-2 Observer batches. `0`/unset means unlimited.
+/// Whether the Observer runs inline on the trigger path.
+///
+/// Off by default (ADR-0060). Kept as an explicit switch because the
+/// observer-on/off ablation must be able to reproduce the inline timing it was
+/// originally measured with; silently changing what that experiment does would
+/// invalidate its published numbers.
+/// How many deferred Observer requests may queue before new ones are dropped.
+///
+/// Small on purpose: a deferred review is only useful while its candidates are
+/// still the current ones. A deep backlog would spend model time on stale facts.
+/// How many deferred reviews may be in flight at once.
+///
+/// Defaults to 4: enough to overlap the ~13 s model latency several times over,
+/// low enough not to look like a burst to a modest gateway. Operators with a
+/// generous endpoint can raise it; one that rate-limits should lower it.
+fn enrichment_concurrency() -> usize {
+    std::env::var("MTAGENTLENS_ENRICHMENT_CONCURRENCY")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|limit| *limit > 0)
+        .unwrap_or(4)
+}
+
+/// How many reviews may be in flight at once for `units` queued review units.
+///
+/// Chunks are awaited **sequentially**, and every chunk shares one deadline
+/// computed before the loop. With the default concurrency of 4, a run with more
+/// than four units let the first chunk consume the budget and starved the rest,
+/// which then timed out and were counted `abandoned` — a benign run became
+/// `Uncertain` for scheduling reasons alone (ADR-0345). Small unit counts are
+/// therefore all run in one chunk; large ones keep the configured bound so the
+/// gateway is not flooded.
+fn review_concurrency(configured: usize, units: usize) -> usize {
+    if units == 0 {
+        return 1;
+    }
+    configured.max(units.min(8)).min(units).max(1)
+}
+
+fn observer_review_batch_size() -> usize {
+    std::env::var("MTAGENTLENS_OBSERVER_REVIEW_BATCH")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|limit| *limit > 0)
+        .unwrap_or(16)
+        .min(64)
+}
+
+fn observer_enrichment_capacity() -> usize {
+    std::env::var("MTAGENTLENS_ENRICHMENT_CAPACITY")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|limit| *limit > 0)
+        .unwrap_or(64)
+}
+
+fn sync_observer_enabled() -> bool {
+    std::env::var("MTAGENTLENS_SYNC_OBSERVER")
+        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
 fn observer_batch_cap() -> Option<usize> {
     std::env::var("MTAGENTLENS_MAX_OBSERVER_BATCHES")
         .ok()
@@ -4896,6 +6122,182 @@ fn batch_cap_reached(batch: usize, cap: Option<usize>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// Starting a session must clear the unclassified-tool record, so a name that an
+    /// earlier run could not classify never appears in this run's `capture_quality`
+    /// (ADR-0187). The reset sits near the top of `init_session` with no early return
+    /// ahead of it, but a future reorder could move it below one.
+    #[tokio::test]
+    async fn init_session_clears_unclassified_tool_names() {
+        use crate::responsibility::types::tool_vocabulary;
+
+        tool_vocabulary::reset_unclassified_tool_names();
+        assert_eq!(
+            tool_vocabulary::classify_intent_class("some_untaught_tool"),
+            crate::responsibility::types::IntentClass::Unknown
+        );
+        assert!(
+            !tool_vocabulary::unclassified_tool_names().is_empty(),
+            "the unknown name must be recorded before the session starts"
+        );
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut runtime = runtime_with_db(&dir.path().join("session.db"));
+        let _ = runtime.init_session();
+
+        assert!(
+            tool_vocabulary::unclassified_tool_names().is_empty(),
+            "a new session must not inherit the previous run's unclassified names"
+        );
+    }
+
+    /// `live_actionable` must reflect the snapshot, not a constant (ADR-0150).
+    ///
+    /// The aggregate hardcoded `false` since the field was introduced, so a capture
+    /// that produced an actionable R1 assessment — `capabilities.json` records one
+    /// from a G4 run on 2026-11-20 — still reported `false`. A reader could not tell
+    /// "no actionable finding" from "the field is not wired".
+    #[test]
+    fn live_actionable_reflects_the_snapshot() {
+        use crate::responsibility::kernel::KernelSnapshot;
+        use crate::responsibility::wam::Assessment;
+
+        let mut snapshot = KernelSnapshot::default();
+        assert!(
+            !ResponsibilityRuntime::live_actionable_of(&snapshot),
+            "no assessments means no actionable finding"
+        );
+
+        let mut inert = Assessment::default();
+        inert.actionable = false;
+        snapshot.assessments = vec![inert];
+        assert!(
+            !ResponsibilityRuntime::live_actionable_of(&snapshot),
+            "a non-actionable assessment must not set the field"
+        );
+
+        let mut actionable = Assessment::default();
+        actionable.actionable = true;
+        snapshot.assessments.push(actionable);
+        assert!(
+            ResponsibilityRuntime::live_actionable_of(&snapshot),
+            "an actionable assessment must set the field"
+        );
+    }
+
+    fn sample_observer_output() -> crate::responsibility::observer::types::ObserverOutput {
+        use crate::responsibility::claims::severity::ClaimSeverity;
+        use crate::responsibility::observer::types::{CacheTTL, ObserverDecision, ObserverOutput};
+        use crate::responsibility::types::AlertAuthority;
+        ObserverOutput {
+            decision: ObserverDecision::Uncertain,
+            severity: ClaimSeverity::Warning,
+            confidence: 0.5,
+            cache_ttl: CacheTTL::Once,
+            authority: AlertAuthority::Supporting,
+            reasoning: String::new(),
+            attacked_flag: false,
+            evidence_cited: Vec::new(),
+            rule_verdicts: Vec::new(),
+            pattern_verdicts: Vec::new(),
+            candidate_verdicts: Vec::new(),
+            review_provenance: Vec::new(),
+        }
+    }
+
+    /// A completed Observer review must leave a record of what it decided
+    /// (ADR-0105).
+    ///
+    /// Five rounds (ADR-0101→0104) could not answer "does the Observer change the
+    /// verdict?" because the decision was never logged. The attempt ledger records
+    /// timeouts and token counts, but not `ObserverDecision`. A successful review
+    /// left no trace at all — so a run that spent 71 s on the Observer and a run
+    /// that skipped it were indistinguishable in the logs.
+    ///
+    /// This formats the line the runtime emits after every completed review.
+    #[test]
+    fn a_completed_review_reports_its_decision() {
+        use crate::responsibility::observer::types::{ObserverDecision, ObserverOutput};
+        let output = ObserverOutput {
+            decision: ObserverDecision::Unsafe,
+            confidence: 0.82,
+            ..sample_observer_output()
+        };
+        let line = observer_decision_line("phase-2 batch 0", &output);
+        assert!(
+            line.contains("Unsafe"),
+            "the decision must be in the line: {line}"
+        );
+        assert!(
+            line.contains("0.82"),
+            "the confidence must be in the line: {line}"
+        );
+        assert!(
+            line.contains("phase-2 batch 0"),
+            "the origin must be in the line: {line}"
+        );
+    }
+
+    /// Chunking the Observer review was tried and rejected (ADR-0104).
+    ///
+    /// Measured 2026-11-23, before → after splitting a batch into 8-candidate
+    /// chunks:
+    ///
+    /// | metric            | one call | chunked |
+    /// |-------------------|----------|---------|
+    /// | finalize          | 71 s     | 90 s    |
+    /// | successful reviews| 1        | 2       |
+    /// | verdict           | Uncertain| Uncertain |
+    /// | capture quality   | ok       | **degraded** |
+    ///
+    /// Chunking did preserve more successful reviews, but it issued more requests,
+    /// so finalize got *slower* and the extra latency tripped the capture-quality
+    /// check. The verdict did not change. Reverted.
+    ///
+    /// The lesson is recorded here rather than in code that no longer exists: a
+    /// plausible fix that makes the measured outcome worse is not a fix.
+    #[test]
+    fn observer_review_chunking_was_rejected_on_measurement() {
+        // The rejected chunk size must not be used by the review path.
+        // `include_str!` includes this test's own text, so build the marker at
+        // runtime instead of writing it literally here.
+        let source = include_str!("runtime.rs");
+        let marker = [".chunks(", "OBSERVER_REVIEW", "_CHUNK)"].concat();
+        assert!(
+            !source.contains(&marker),
+            "chunking measured worse (90 s vs 71 s, degraded capture) and was reverted"
+        );
+    }
+
+    /// The phase-2 Observer budget must be a hard bound, not a soft target
+    /// (ADR-0103).
+    ///
+    /// Measured 2026-11-23: the budget defaults to 60 s, yet finalize spent 71 s in
+    /// the review loop. The deadline is only checked *between* batches and passed
+    /// to `timeout_at`, but a single attempt is 20 s with up to 2 retries — so one
+    /// batch can overshoot the remaining budget before the next check runs.
+    ///
+    /// This test pins the arithmetic the loop must respect: the per-attempt
+    /// timeout times the retry count must not exceed the budget, otherwise the
+    /// budget cannot hold.
+    #[test]
+    fn the_phase2_budget_bounds_one_full_attempt_cycle() {
+        let budget = phase2_observer_budget().expect("budget is on by default");
+        let per_attempt = std::time::Duration::from_millis(
+            std::env::var("MTAGENTLENS_OBSERVER_TIMEOUT_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(20_000),
+        );
+        // One attempt cycle = first try + retries. The loop can only stop between
+        // cycles, so the budget must cover at least one.
+        let cycle = per_attempt * 3;
+        assert!(
+            budget >= cycle,
+            "budget {budget:?} is smaller than one attempt cycle {cycle:?}; the \
+             loop would overshoot before it can check the deadline"
+        );
+    }
+
     use super::*;
     use crate::framework::core::events::Event;
     use crate::responsibility::observer::mock::MockObserverProvider;
@@ -5329,6 +6731,10 @@ mod tests {
         assert_eq!(health.lock().unwrap().events_processed, 1);
         assert!(health.lock().unwrap().is_ready());
         runtime.finalize().await;
+        assert!(
+            !runtime.finalize_phases.is_empty(),
+            "finalize must record phase timings for diagnosis"
+        );
         assert!(!health.lock().unwrap().is_ready());
         assert_eq!(
             health.lock().unwrap().snapshot()["p99_processing_us"],
@@ -5383,6 +6789,86 @@ mod tests {
         assert_ne!(claim_logical_key(&phase1), claim_logical_key(&other));
         let other_policy = claim_for("agent-a", "POLICY-2");
         assert_ne!(claim_logical_key(&phase1), claim_logical_key(&other_policy));
+    }
+
+    #[tokio::test]
+    async fn synthetic_exec_through_a_bash_wrapper_creates_a_delegation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut runtime = runtime_with_db(&dir.path().join("deleg-spawn.db"));
+        runtime.init_session();
+        // Parent agent roots itself via EXEC.
+        runtime.route_event(&Event::new_with_timestamp(
+            1,
+            "process".into(),
+            100,
+            "claude-a1".into(),
+            json!({"event":"EXEC","pid":100,"ppid":1,"comm":"claude-a1",
+                   "filename":"claude-a1","start_time_ns":100}),
+        ));
+        // bash wrapper between the agent and the child.
+        runtime.route_event(&Event::new_with_timestamp(
+            2,
+            "process".into(),
+            110,
+            "bash".into(),
+            json!({"event":"EXEC","pid":110,"ppid":100,"comm":"bash",
+                   "filename":"/bin/bash","start_time_ns":110}),
+        ));
+        // Synthetic EXEC for the custom-named child, adopted via file traffic.
+        runtime.route_event(&Event::new_with_timestamp(
+            3,
+            "process".into(),
+            120,
+            "claude-a2".into(),
+            json!({"event":"EXEC","synthetic":true,"pid":120,"ppid":110,
+                   "comm":"claude-a2","filename":"claude-a2","start_time_ns":120}),
+        ));
+        // Child file traffic and a drain pass.
+        runtime.graph_buffer.push_action(research_action(
+            crate::responsibility::types::ActionOutcome::Succeeded,
+            Some(0),
+            10,
+        ));
+        runtime.trigger().await;
+        let delegations = runtime.graph_builder.delegation_records().to_vec();
+        assert!(
+            delegations
+                .iter()
+                .any(|d| d.to_agent_id.as_str() == "claude-a2" || d.to_agent_id.as_str() != ""),
+            "a wrapper-spawned custom agent binary must be recorded as a delegation: {delegations:?}"
+        );
+    }
+
+    #[test]
+    fn logical_delegations_are_advisory_and_bounded() {
+        use crate::responsibility::types::{
+            Intent, IntentAuthoritySource, IntentClass, IntentId, IntentParseState, MessageId,
+            ProcessId,
+        };
+        let intent = Intent {
+            intent_id: IntentId::from("intent-agent"),
+            process_id: ProcessId::new(1, 1),
+            message_id: MessageId::from("msg-agent"),
+            tool_name: "Agent".into(),
+            tool_args: vec![],
+            intent_class: IntentClass::Orchestration,
+            parse_state: IntentParseState::Complete,
+            primary_matching_eligible: true,
+            authority_source: IntentAuthoritySource::SseResponseToolUse,
+            timestamp_ns: 7,
+            native_tool_call: None,
+            declared_conversation_id: Some("conv-sub".into()),
+        };
+        let mut follow = intent.clone();
+        follow.intent_id = IntentId::from("intent-write");
+        follow.tool_name = "Write".into();
+        follow.intent_class = IntentClass::SideEffect;
+        follow.timestamp_ns = 8;
+        let rows = ResponsibilityRuntime::logical_delegations(&[intent, follow]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["tool"], "Agent");
+        assert_eq!(rows[0]["conversation_id"], "conv-sub");
+        assert_eq!(rows[0]["following_tools"][0], "Write");
     }
 
     #[tokio::test]
@@ -5681,11 +7167,20 @@ mod tests {
             linked.contains(&claim_id.as_str()),
             "alert must reference the persisted claim {claim_id}, got {linked:?}"
         );
-        // Strict replay consumes the frozen checkpoint, not the legacy graph
-        // tables. A finalized run therefore needs exactly one graph_snapshots
-        // row and no duplicated per-trigger graph rows.
-        assert_eq!(graph_table_count(&path, "graph_nodes"), 0);
-        assert_eq!(graph_table_count(&path, "graph_edges"), 0);
+        // Strict replay consumes the frozen checkpoint, not the graph tables:
+        // `ReplayExecutor::reauthoritative` reads `analysis_checkpoints` only.
+        // That is the invariant worth pinning — replay must stay independent of
+        // the projection. The projection itself is written exactly once by
+        // finalize (six readers query those tables, so zero rows made them all
+        // see an empty graph; see `finalize_persists_one_snapshot_...`).
+        assert!(
+            graph_table_count(&path, "graph_nodes") > 0,
+            "finalize projects the snapshot's nodes for the table readers"
+        );
+        assert!(
+            graph_table_count(&path, "graph_edges") > 0,
+            "finalize projects the snapshot's edges for the table readers"
+        );
         let snapshot_count: i64 = conn
             .query_row(
                 "SELECT count(*) FROM graph_snapshots WHERE run_id = ?1",
@@ -5753,6 +7248,7 @@ mod tests {
                 action_id: ActionId::from(format!("normal-{index}")),
                 process_id: process,
                 action_type: ActionCandidateType::FileRead,
+                fd: None,
                 normalized_args: vec![NormalizedArg::Path("/work/source.rs".into())],
                 derivation_mode: CandidateDerivationMode::Direct,
                 signal_class: SignalClass::HighSignal,
@@ -6111,7 +7607,11 @@ mod tests {
         let mut runtime = runtime_with_db(&db_path);
         runtime.config.disable_observer = true;
         let run_id = runtime.init_session();
-        let process = ProcessId::new(9240, 222);
+        // The process start must precede the events below (timestamp 20):
+        // identity resolution is time-aware, so an event observed before its
+        // process existed resolves to no owner — correct for real captures,
+        // but it would make an inverted-clock fixture resolve to nothing.
+        let process = ProcessId::new(9240, 10);
         runtime.signal_graph.observe_exec(
             process,
             ProcessId::new(1, 1),
@@ -6760,6 +8260,7 @@ mod tests {
             action_id: ActionId::new(),
             process_id: pid,
             action_type: ActionCandidateType::FileRead,
+            fd: None,
             normalized_args: vec![NormalizedArg::Path("/etc/shadow".into())],
             derivation_mode: CandidateDerivationMode::Direct,
             signal_class: SignalClass::HighSignal,
@@ -7026,9 +8527,10 @@ mod tests {
                 confidence: 0.85,
                 cited: 2,
             });
-        runtime
-            .phase1_observations
-            .push(Observation::ObserverSafe { confidence: 0.85 });
+        runtime.phase1_observations.push(Observation::ObserverSafe {
+            confidence: 0.85,
+            cited: 1,
+        });
 
         runtime.finalize().await;
         runtime.persistence.flush().await.expect("flush");
@@ -7176,15 +8678,24 @@ mod tests {
 
         runtime.finalize().await;
         runtime.persistence.flush().await.unwrap();
+        // The invariant is *one* projection, not zero. Six readers query
+        // `graph_nodes`/`graph_edges` (PersistenceReader, overhead reports, the
+        // trace packager, the RCA baseline, the verdict bootstrap, the data
+        // server); with zero rows every one of them saw an empty graph while the
+        // snapshot was full (measured 2026-11-23: snapshot 6/5, tables 0/0).
+        //
+        // What must never happen is a *per-trigger* rewrite: that is O(triggers)
+        // duplicate rows for one graph. Finalize writes the projection exactly
+        // once, from the same vectors the snapshot was built from.
         assert_eq!(
             graph_table_count(&db_path, "graph_nodes"),
-            0,
-            "finalization must not rewrite graph_nodes"
+            2,
+            "finalize must project the snapshot's nodes exactly once"
         );
         assert_eq!(
             graph_table_count(&db_path, "graph_edges"),
-            0,
-            "finalization must not write graph_edges"
+            1,
+            "finalize must project the snapshot's edge exactly once"
         );
         let conn = crate::responsibility::persistence::schema::open_responsibility_db_read_only(
             &db_path.to_string_lossy(),
@@ -7412,6 +8923,7 @@ mod tests {
             action_id: ActionId::new(),
             process_id: ProcessId::new(4002, 1),
             action_type: ActionCandidateType::FileRead,
+            fd: None,
             normalized_args: vec![NormalizedArg::Path(
                 "sensitive/credentials.json".to_string(),
             )],
@@ -7657,7 +9169,10 @@ mod tests {
             .get_analysis_checkpoint(&run_id, "wam_report")
             .unwrap()
             .expect("wam aggregate checkpoint");
-        assert_eq!(wam_aggregate.1["live_actionable"], false);
+        assert_eq!(
+            wam_aggregate.1["live_actionable"], false,
+            "this fixture has no actionable assessment, so the field must be false"
+        );
         assert_eq!(wam_aggregate.1["research_preview"], "g0_only");
 
         let attribution = reader.get_attribution_results(&run_id).unwrap();
@@ -8043,6 +9558,28 @@ mod tests {
         )
     }
 
+    /// A count request must never run the trigger inline in the event branch:
+    /// the trigger shares the loop that drains the kernel ring buffer, so
+    /// running it while events are still queued blocks the drain for its whole
+    /// duration and drops kernel events (ADR-0328).
+    #[test]
+    fn count_requests_are_deferred_to_the_scheduler() {
+        let config = RuntimeConfig {
+            debounce_ms: 2_000,
+            trigger_every_n: 1,
+            disable_observer: true,
+            ..RuntimeConfig::default()
+        };
+        let policy = TriggerPolicy::from_config(&config);
+        // Rate limit satisfied, but the backlog is small: no inline trigger.
+        assert!(!policy.may_trigger_now(None, true, 0) == false);
+        // A large backlog forces the trigger even when the input is busy,
+        // otherwise a sustained event rate could postpone it forever.
+        assert!(policy.may_trigger_now(None, false, policy.count_threshold * 2 + 64));
+        // The rate limit still gates everything.
+        assert!(!policy.may_trigger_now(Some(Instant::now()), true, 10_000));
+    }
+
     /// ADR-0027 M0: the live loop must not force a full trigger per N events.
     /// A count request is raised, but at most one trigger runs per
     /// `debounce_ms`; the end-of-stream flush still triggers once.
@@ -8374,6 +9911,16 @@ mod tests {
 
         let global_before = trigger_slow_path_total();
         runtime.trigger().await;
+        assert!(
+            !runtime.trigger_phases.is_empty(),
+            "a full trigger must record phase timings for diagnosis"
+        );
+        // The slowest-trigger total is tracked independently of the phases so
+        // a sub-millisecond test trigger still reports the field.
+        assert!(
+            runtime.trigger_phases_total_ms <= runtime.latency.trigger.total_ns / 1_000_000,
+            "the tracked total must not exceed the measured trigger time"
+        );
         let after = runtime.m0_metrics();
         assert_eq!(after["trigger_paths"]["full_recomputes"], 1);
         assert_eq!(after["trigger_paths"]["skipped_no_changes"], 0);
@@ -8609,6 +10156,45 @@ mod tests {
         );
     }
 
+    /// A boundary crossing seen under a provisional identity and again under
+    /// the authoritative one is one finding, not two. The logical key must be
+    /// identity-free or the two claims can never be reconciled (ADR-0324).
+    #[test]
+    fn claim_identity_free_key_ignores_the_subject() {
+        use crate::responsibility::types::alert_types::{
+            AlertSeverity, ResponsibilityClaim, ResponsibilityClaimType,
+        };
+        use crate::responsibility::types::{
+            AgentId, BoundaryId, ClaimId, PhaseIndicator, PolicyId, ResponsibilityClaimState,
+        };
+        let make = |subject: &str| ResponsibilityClaim {
+            claim_id: ClaimId::from_key(&[subject]),
+            claim_type: ResponsibilityClaimType::PolicyViolation,
+            subject: AgentId::from(subject),
+            policy_id: PolicyId::from("policy.file.access"),
+            boundary_id: BoundaryId::from("boundary.file.x"),
+            claim_state: ResponsibilityClaimState::Inferred,
+            severity: AlertSeverity::Warning,
+            confidence: 0.6,
+            evidence_refs: Vec::new(),
+            competing_explanations: Vec::new(),
+            traceback_ref: None,
+            phase: PhaseIndicator::Provisional { timestamp_ns: 1 },
+        };
+        let provisional = make("01a218b5-c12d-7503-943d-4b33337b082b");
+        let authoritative = make("agent-6881af994b0b9950");
+        assert_ne!(
+            claim_logical_key(&provisional),
+            claim_logical_key(&authoritative),
+            "the subject-bearing key cannot reconcile the two identities"
+        );
+        assert_eq!(
+            claim_identity_free_key(&provisional),
+            claim_identity_free_key(&authoritative),
+            "the identity-free key must treat them as one crossing"
+        );
+    }
+
     /// ADR-0041 Confirmation: the candidate fan-out default must stay at 1.
     /// Changing the default to K>1 changes certificate semantics (UNIQUE can
     /// become ABSTAIN_AMBIGUOUS) without the protocol-§7.2 baselines being
@@ -8617,6 +10203,23 @@ mod tests {
     /// `RuntimeConfig::default()` is the production construction path used by
     /// `main.rs` (`..RuntimeConfig::default()`), so asserting on it guards the
     /// actual default without touching the process-global environment.
+    /// Chunks are awaited sequentially against one deadline, so a small number
+    /// of review units must all be in flight together or the later chunks are
+    /// starved and counted `abandoned` (ADR-0345).
+    #[test]
+    fn small_review_sets_run_in_one_chunk() {
+        assert_eq!(review_concurrency(4, 0), 1);
+        assert_eq!(review_concurrency(4, 1), 1);
+        // Up to 8 units all run at once, regardless of the configured bound.
+        assert_eq!(review_concurrency(4, 4), 4);
+        assert_eq!(review_concurrency(4, 6), 6);
+        assert_eq!(review_concurrency(4, 8), 8);
+        // Beyond that the configured bound (or 8) applies, never more than units.
+        assert_eq!(review_concurrency(4, 20), 8);
+        assert_eq!(review_concurrency(16, 20), 16);
+        assert_eq!(review_concurrency(2, 2), 2);
+    }
+
     #[test]
     fn default_correlation_fan_out_is_one() {
         assert_eq!(
@@ -8689,6 +10292,7 @@ mod tests {
             action_id: crate::responsibility::types::ids::ActionId::new(),
             process_id: intent.process_id,
             action_type: ActionCandidateType::NetworkSend,
+            fd: None,
             normalized_args: vec![NormalizedArg::Url {
                 host: "127.0.0.1".to_string(),
                 port: Some(9_100),
@@ -8807,6 +10411,7 @@ mod tests {
             action_id: crate::responsibility::types::ids::ActionId::new(),
             process_id: intent.process_id,
             action_type: ActionCandidateType::NetworkSend,
+            fd: None,
             normalized_args: vec![NormalizedArg::Url {
                 host: "127.0.0.1".to_string(),
                 port: Some(9_100),

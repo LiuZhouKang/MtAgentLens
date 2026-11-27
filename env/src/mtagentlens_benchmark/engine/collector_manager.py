@@ -857,6 +857,32 @@ class CollectorManager(CollectorInterface):
                 names.append(basename)
         return ",".join(names) or "claude"
 
+    def _agent_boundary_env(self, claude_bin: str | None) -> dict[str, str]:
+        """Environment the collector needs to resolve the *agent identity*.
+
+        `--comm` only controls the eBPF process filter. Identity resolution has
+        its own boundary (`MTAGENTLENS_AGENT_COMMS` / `MTAGENTLENS_AGENT_EXE`);
+        without extending it, an isolated capture surface such as `mtl-1234`
+        (or the real `claude.exe` basename) produces actions but zero agent
+        identities, and therefore zero responsibility claims. Keep both views
+        of the agent boundary derived from the same resolved capture surface.
+        """
+        names = [
+            name.strip()
+            for name in os.environ.get("MTAGENTLENS_AGENT_COMMS", "").split(",")
+            if name.strip()
+        ]
+        for name in self._effective_comm(claude_bin).split(","):
+            name = name.strip()
+            if name and name not in names:
+                names.append(name)
+        env: dict[str, str] = {}
+        if names:
+            env["MTAGENTLENS_AGENT_COMMS"] = ",".join(names)
+        if claude_bin:
+            env["MTAGENTLENS_AGENT_EXE"] = claude_bin
+        return env
+
     def __init__(
         self,
         workspace: BenchmarkWorkspace,
@@ -916,6 +942,9 @@ class CollectorManager(CollectorInterface):
         claude_bin, binary_diag = _find_claude_binary_with_diagnostics()
         self._health_snapshot["binary_detection"] = binary_diag
         self._health_snapshot["binary_path"] = claude_bin
+        boundary_env = self._agent_boundary_env(claude_bin)
+        collector_env.update(boundary_env)
+        self._health_snapshot["agent_boundary_env"] = sorted(boundary_env)
 
         # ── 1. Start tcpdump for offline TLS decryption ──
         try:
@@ -1084,6 +1113,7 @@ class CollectorManager(CollectorInterface):
         if self._process is None:
             if self._output_dir:
                 self._collect_runtime_metrics()
+                self._write_trace_log_artifact()
             return
         self._signal_process_group(self._process, signal.SIGINT)
         try:
@@ -1121,10 +1151,58 @@ class CollectorManager(CollectorInterface):
         if self._output_dir:
             self._collect_runtime_metrics()
             self._write_health_snapshot()
+            # The collector's `collector.log` is a mixed stream (startup
+            # diagnostics + one JSON object per event). The server's archived
+            # telemetry path reads `run/trace.log`; without materialising it,
+            # a real capture is browsable in `/overview` but `/sessions` and
+            # `/traces` report 0 sessions with `events: false`.
+            self._write_trace_log_artifact()
 
         # ── Verify database integrity after shutdown ──
         if self._output_dir:
             self._verify_database_integrity()
+
+    def _write_trace_log_artifact(self) -> None:
+        """Write a JSONL-only `run/trace.log` next to `collector/`.
+
+        `collector/collector.log` carries human log lines plus event JSON. The
+        archived-run telemetry API expects a pure JSONL artifact; filtering
+        here keeps the authoritative event records and drops only non-event
+        lines. Never writes an empty artifact: absence must stay distinguishable
+        from "captured zero events".
+        """
+        if not self._output_dir:
+            return
+        source = self._output_dir / f"{self.log_file}.log"
+        if not source.is_file():
+            return
+        run_dir = self._output_dir.parent
+        target = run_dir / "trace.log"
+        temp = run_dir / "trace.log.tmp"
+        kept = 0
+        try:
+            with source.open(encoding="utf-8", errors="replace") as source_handle, temp.open(
+                "w", encoding="utf-8"
+            ) as target_handle:
+                for line in source_handle:
+                    line = line.rstrip("\n")
+                    if not line.startswith("{"):
+                        continue
+                    try:
+                        event = json.loads(line)
+                    except (TypeError, ValueError):
+                        continue
+                    if not isinstance(event, dict):
+                        continue
+                    target_handle.write(line + "\n")
+                    kept += 1
+        except OSError:
+            temp.unlink(missing_ok=True)
+            return
+        if kept:
+            temp.replace(target)
+        else:
+            temp.unlink(missing_ok=True)
 
     def _collect_runtime_metrics(self) -> None:
         """Collect runtime health metrics from collector output logs."""

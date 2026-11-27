@@ -40,6 +40,7 @@ use serde_json::{Map, Value, json};
 use super::attributes::{self, IMPORTED_SCOPE, TELEMETRY_SCOPE};
 use super::model::{
     Attribute, AttributeValue, Diagnostics, SessionSummary, Span, SpanEvent, SpanStatus, SpansData,
+    semantic_kind_for,
 };
 use super::projection::ProjectedRun;
 
@@ -1244,12 +1245,18 @@ fn import_span(
         attributes.push(Attribute::string("mtl.session.id", session));
     }
     let events = import_events(raw.get("events"))?;
+    let kind_label = attributes
+        .iter()
+        .find(|attribute| attribute.key == "mtl.span.kind")
+        .and_then(|attribute| attribute.value.string_value.as_deref())
+        .unwrap_or("unknown");
     Ok(Span {
         trace_id: trace_id.to_string(),
         span_id: span_id.to_string(),
         parent_span_id,
         name: name.to_string(),
         kind: kind.to_string(),
+        semantic_kind: semantic_kind_for(kind_label).to_string(),
         start_time_ns,
         end_time_ns,
         duration_ms: end_time_ns
@@ -1424,6 +1431,31 @@ fn summarize_imported_session(run_id: &str, session_id: &str, spans: &[Span]) ->
     let wall_ms = started_at_ns
         .zip(ended_at_ns)
         .and_then(|(start, end)| end.checked_sub(start).map(|ns| ns / 1_000_000));
+    let memory_reads = spans
+        .iter()
+        .filter(|span| span.semantic_kind == "memory_read")
+        .count() as u64;
+    let memory_writes = spans
+        .iter()
+        .filter(|span| span.semantic_kind == "memory_write")
+        .count() as u64;
+    let reasoning_chars = spans
+        .iter()
+        .filter_map(|span| int_attr(span, "mtl.reasoning.chars"))
+        .sum();
+    let reasoning_requests = spans
+        .iter()
+        .filter(|span| int_attr(span, "mtl.reasoning.chars").is_some())
+        .count() as u64;
+    let reasoning_tokens = spans
+        .iter()
+        .filter_map(|span| int_attr(span, "mtl.reasoning.tokens"))
+        .sum();
+    let memory_targets = spans
+        .iter()
+        .filter_map(|span| string_attr(span, "mtl.memory.target_digest"))
+        .collect::<std::collections::BTreeSet<_>>()
+        .len() as u64;
     SessionSummary {
         session_id: session_id.to_string(),
         run_id: run_id.to_string(),
@@ -1453,6 +1485,12 @@ fn summarize_imported_session(run_id: &str, session_id: &str, spans: &[Span]) ->
         processes: 0,
         files: 0,
         network: 0,
+        memory_reads,
+        memory_writes,
+        memory_targets,
+        reasoning_chars,
+        reasoning_requests,
+        reasoning_tokens,
         // Imported OTLP spans are not priced here: attribution requires the
         // local request/usage witnesses the projection has, and imported data
         // must not be silently billed.
@@ -1519,6 +1557,7 @@ mod tests {
             parent_span_id: None,
             name: name.to_string(),
             kind: "CLIENT".to_string(),
+            semantic_kind: semantic_kind_for(kind).to_string(),
             start_time_ns: 1_000,
             end_time_ns: if closed { Some(2_000) } else { None },
             duration_ms: if closed { Some(1) } else { None },
@@ -1571,6 +1610,12 @@ mod tests {
                 processes: 2,
                 files: 1,
                 network: 1,
+                memory_reads: 0,
+                memory_writes: 0,
+                memory_targets: 0,
+                reasoning_chars: 0,
+                reasoning_requests: 0,
+                reasoning_tokens: 0,
                 cost_micros: None,
                 cost_currency: None,
                 cost_kind: None,

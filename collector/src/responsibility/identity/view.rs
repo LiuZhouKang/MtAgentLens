@@ -1321,6 +1321,8 @@ mod tests {
             message_conversation_bindings: Vec::new(),
             native_tool_call_observations: Vec::new(),
             thread_to_process: HashMap::new(),
+            channel_participants: HashMap::new(),
+            process_to_agents: HashMap::new(),
             metrics: SignalMetrics {
                 process_count: 2,
                 tls_session_count: 2,

@@ -181,16 +181,30 @@ fn adopting_a_v1_database_stamps_the_header_and_preserves_data() {
     assert_eq!(application_id, APPLICATION_ID);
 
     let after = (table_row_counts(&conn), identity_multiset(&conn));
+    // Capture the legacy TLS count *before* `before.0` is consumed below.
+    let legacy_tls_rows = before
+        .0
+        .iter()
+        .find(|(table, _)| table == "tls_sessions")
+        .map(|(_, count)| *count)
+        .unwrap_or(0);
     let mut expected_counts = before.0;
     expected_counts.push(("analysis_checkpoints".into(), 0));
     // v6/v7 add empty research-plane tables; adoption must not populate them.
     expected_counts.push(("attribution_results".into(), 0));
     expected_counts.push(("wam_assessments".into(), 0));
     expected_counts.push(("cers_certificates".into(), 0));
+    // v9 (ADR-0046) adds the channel model and *projects* every existing TLS
+    // session into it as `kind='tls'`. The projection is not new evidence: the
+    // channel rows are exactly the TLS rows that were already present, which is
+    // what makes the historical identifier survive the migration.
+    expected_counts.push(("channel_messages".into(), 0));
+    expected_counts.push(("channels".into(), legacy_tls_rows));
     expected_counts.sort();
     assert_eq!(
         expected_counts, after.0,
-        "adoption must preserve every legacy row and add only the empty checkpoint table"
+        "adoption must preserve every legacy row; the only additions are the empty \
+         checkpoint/research tables plus the channel projection of existing TLS rows"
     );
     assert_eq!(before.1, after.1, "identity mappings must survive adoption");
 

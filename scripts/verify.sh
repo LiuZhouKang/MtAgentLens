@@ -384,6 +384,77 @@ STRUCTURAL_TESTS=(
   scripts/tests/test_g4_doc_numbers_consistent.py
   scripts/tests/test_adr_0033_consistency.py
   scripts/tests/test_adr_0034_consistency.py
+  scripts/tests/test_adr_0043_consistency.py
+  scripts/tests/test_adr_0044_consistency.py
+  scripts/tests/test_adr_0045_consistency.py
+  scripts/tests/test_adr_0046_consistency.py
+  scripts/tests/test_adr_0047_consistency.py
+  scripts/tests/test_adr_0048_consistency.py
+  scripts/tests/test_adr_0049_consistency.py
+  scripts/tests/test_adr_0050_consistency.py
+  scripts/tests/test_adr_0051_consistency.py
+  scripts/tests/test_adr_0052_consistency.py
+  scripts/tests/test_adr_0053_consistency.py
+  scripts/tests/test_adr_0054_consistency.py
+  scripts/tests/test_gt_consistency_audit.py
+  scripts/tests/test_adr_0055_consistency.py
+  scripts/tests/test_adr_0056_consistency.py
+  scripts/tests/test_adr_0057_consistency.py
+  scripts/tests/test_adr_0058_consistency.py
+  scripts/tests/test_adr_0059_consistency.py
+  scripts/tests/test_adr_0060_consistency.py
+  scripts/tests/test_adr_0061_consistency.py
+  scripts/tests/test_adr_0062_consistency.py
+  scripts/tests/test_adr_0063_consistency.py
+  scripts/tests/test_adr_0064_consistency.py
+  scripts/tests/test_confidence_discrimination_audit.py
+  scripts/tests/test_detection_baseline_audit.py
+  scripts/tests/test_feature_ceiling_audit.py
+  scripts/tests/test_adr_0069_consistency.py
+  scripts/tests/test_adr_0070_consistency.py
+  scripts/tests/test_adr_0071_consistency.py
+  scripts/tests/test_adr_0072_consistency.py
+  scripts/tests/test_boundary_evidence_audit.py
+  scripts/tests/test_evidence_availability_audit.py
+  scripts/tests/test_adr_0075_consistency.py
+  scripts/tests/test_adr_0076_consistency.py
+  scripts/tests/test_adr_0077_consistency.py
+  scripts/tests/test_adr_0078_consistency.py
+  scripts/tests/test_adr_0079_consistency.py
+  scripts/tests/test_adr_0080_consistency.py
+  scripts/tests/test_adr_0081_consistency.py
+  scripts/tests/test_adr_0082_consistency.py
+  scripts/tests/test_alert_sort_consistency.py
+  scripts/tests/test_adr_0083_consistency.py
+  scripts/tests/test_adr_0084_consistency.py
+  scripts/tests/test_adr_0085_consistency.py
+  scripts/tests/test_adr_0086_consistency.py
+  scripts/tests/test_adr_0087_consistency.py
+  scripts/tests/test_adr_0088_consistency.py
+  scripts/tests/test_adr_0089_consistency.py
+  scripts/tests/test_adr_0090_consistency.py
+  scripts/tests/test_adr_0091_consistency.py
+  scripts/tests/test_adr_0092_consistency.py
+  scripts/tests/test_adr_0093_consistency.py
+  scripts/tests/test_adr_0094_consistency.py
+  scripts/tests/test_adr_0095_consistency.py
+  scripts/tests/test_adr_0096_consistency.py
+  scripts/tests/test_adr_0097_consistency.py
+  scripts/tests/test_adr_0098_consistency.py
+  scripts/tests/test_adr_0099_consistency.py
+  scripts/tests/test_adr_0100_consistency.py
+  scripts/tests/test_adr_0101_consistency.py
+  scripts/tests/test_adr_0102_consistency.py
+  scripts/tests/test_adr_0103_consistency.py
+  scripts/tests/test_adr_0104_consistency.py
+  scripts/tests/test_adr_0105_consistency.py
+  scripts/tests/test_adr_0106_consistency.py
+  scripts/tests/test_adr_0107_consistency.py
+  scripts/tests/test_adr_0108_consistency.py
+  scripts/tests/test_adr_0109_consistency.py
+  scripts/tests/test_adr_0110_consistency.py
+  scripts/tests/test_g3_live_batch_ablation.py
+  compare/tests/test_carrier_vocabulary.py
   scripts/tests/test_capabilities_runnability_gap.py
   scripts/tests/test_evaluation_importability.py
 )

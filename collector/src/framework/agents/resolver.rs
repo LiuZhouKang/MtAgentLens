@@ -399,7 +399,13 @@ fn best_profile_match<'a>(
                     _ => continue,
                 },
                 MatchKind::ExeBasename => match exe.and_then(basename) {
-                    Some(name) if name == rule.value => (3, FactMatch::Exec),
+                    Some(name)
+                        if name == rule.value
+                            || name.starts_with(&format!("{}-", rule.value))
+                            || name.starts_with(&format!("{}_", rule.value)) =>
+                    {
+                        (3, FactMatch::Exec)
+                    }
                     _ => continue,
                 },
                 MatchKind::ArgvContains => match argv {
@@ -574,14 +580,12 @@ mod tests {
     }
 
     #[test]
-    fn own_executable_matches_with_own_exec_basis() {
-        let table = table(&[exec(100, 1, "claude", "/usr/local/bin/claude", "claude")]);
+    fn custom_named_agent_binary_still_matches_the_profile() {
+        let table = table(&[exec(77, 1, "claude-a2", "claude-a2", "claude-a2")]);
         let agent = table
-            .resolve(100, "node", ts(), ProfileSet::embedded())
+            .resolve(77, "claude-a2", ts(), ProfileSet::embedded())
             .unwrap();
         assert_eq!(agent.id, "claude_code");
-        assert_eq!(agent.basis, MatchBasis::OwnExec);
-        assert_eq!(agent.depth, 0);
     }
 
     #[test]

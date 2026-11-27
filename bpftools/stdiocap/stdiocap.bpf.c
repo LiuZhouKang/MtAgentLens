@@ -10,6 +10,11 @@ struct io_args_t {
 	__u64 start_ns;
 	__s32 fd;
 	__u8 is_read;
+	/* Vector I/O (writev/readv): the user iovec array and its length. A plain
+	 * read/write leaves `iov` zero and `iovcnt` at 1. */
+	__u64 iov;
+	__u32 iovcnt;
+	__u8 io_kind;
 };
 
 struct {
@@ -46,6 +51,13 @@ static __always_inline void inc_dropped(enum stdio_drop_reason reason)
 const volatile __u32 targ_pid = 0;
 const volatile __u32 targ_uid = 0xffffffffU;
 const volatile bool trace_stdio_only = true;
+/* Highest fd treated as stdio when `trace_stdio_only` is set. The default 2
+ * covers stdin/stdout/stderr; raising it lets a deployment capture a bridged
+ * stdio channel whose fds are higher (an agent started with extra descriptors).
+ * `trace_stdio_only = false` disables the bound entirely (see the capture
+ * contract: capturing every fd of every process is a deliberate, expensive
+ * choice, never the default). */
+const volatile __s32 stdio_fd_max = 2;
 const volatile __u32 max_capture_bytes = MAX_BUF_SIZE;
 
 static __always_inline bool target_allowed(__u32 uid, __u32 pid)
@@ -55,6 +67,31 @@ static __always_inline bool target_allowed(__u32 uid, __u32 pid)
 	if (targ_uid != 0xffffffffU && targ_uid != uid)
 		return false;
 	return true;
+}
+
+static __always_inline int enter_vector(int fd, const void *iov, __u32 iovcnt,
+					 bool is_read, __u8 io_kind)
+{
+	__u64 pid_tgid = bpf_get_current_pid_tgid();
+	__u32 pid = pid_tgid >> 32;
+	__u32 uid = bpf_get_current_uid_gid();
+	struct io_args_t args = {};
+
+	if (!target_allowed(uid, pid))
+		return 0;
+
+	args.buf = 0;
+	args.iov = (__u64)iov;
+	args.iovcnt = iovcnt;
+	args.io_kind = io_kind;
+	args.start_ns = bpf_ktime_get_ns();
+	args.fd = fd;
+	args.is_read = is_read;
+	if (bpf_map_update_elem(&io_args, &pid_tgid, &args, BPF_ANY)) {
+		inc_dropped(STDIO_DROP_ARGS_MAP_FAILED);
+		return 0;
+	}
+	return 0;
 }
 
 static __always_inline int enter_common(int fd, const void *buf, bool is_read)
@@ -71,11 +108,80 @@ static __always_inline int enter_common(int fd, const void *buf, bool is_read)
 	args.start_ns = bpf_ktime_get_ns();
 	args.fd = fd;
 	args.is_read = is_read;
+	args.io_kind = is_read ? STDIO_IO_READ : STDIO_IO_WRITE;
 	if (bpf_map_update_elem(&io_args, &pid_tgid, &args, BPF_ANY)) {
 		inc_dropped(STDIO_DROP_ARGS_MAP_FAILED);
 		return 0;
 	}
 	return 0;
+}
+
+/* Copy a vector I/O into the event buffer, segment by segment.
+ *
+ * Node.js and CPython flush buffered output with writev(2), not write(2): a
+ * capture that only hooks write() sees nothing at all for such a process
+ * (measured 2026-11-23: a Python child writing through buffered stdout produced
+ * zero stdio events). The segments are concatenated in order because that is
+ * what the peer sees on the wire.
+/* Copy a vector I/O into the event buffer, one segment at a time.
+ *
+ * Node.js and CPython flush buffered output with writev(2), not write(2): a
+ * capture that only hooks write() sees nothing at all for such a process
+ * (measured 2026-11-23: a Python child writing through buffered stdout produced
+ * zero stdio events). Segments are concatenated in order, which is what the
+ * peer sees on the wire.
+ *
+ * Why the segment cap and the per-segment copy: the verifier cannot prove a
+ * write at `buf + total` where `total` is a runtime scalar ("invalid access to
+ * memory, mem_size=8256 off=8251 size=8191"). Each segment therefore writes at
+ * the compile-time offset of its own slot, and the slot count is a constant.
+ * A segment longer than its slot is truncated to the slot; that truncation is
+ * counted (STDIO_DROP_IOV_READ_FAILED) so a short read is never mistaken for a
+ * complete one.
+ */
+#define STDIO_MAX_IOV 8
+#define STDIO_IOV_SLOT (MAX_BUF_SIZE / STDIO_MAX_IOV)
+
+static __always_inline __u32 copy_iov_to_event(struct stdiocap_event_t *event,
+					       const struct iovec *iov,
+					       __u32 iovcnt, __u32 limit,
+					       __u32 *segments)
+{
+	__u32 total = 0;
+	__u32 copied_segments = 0;
+	__u32 i;
+
+	if (iovcnt > STDIO_MAX_IOV)
+		iovcnt = STDIO_MAX_IOV;
+
+	for (i = 0; i < iovcnt; i++) {
+		struct iovec segment = {};
+		__u32 want;
+		__u32 slot = i * STDIO_IOV_SLOT;
+
+		if (bpf_probe_read_user(&segment, sizeof(segment),
+					(const void *)&iov[i]) < 0) {
+			inc_dropped(STDIO_DROP_IOV_READ_FAILED);
+			break;
+		}
+		if (!segment.iov_base || segment.iov_len == 0)
+			continue;
+		want = segment.iov_len;
+		/* Compile-time bound: the slot size. */
+		if (want > STDIO_IOV_SLOT)
+			want = STDIO_IOV_SLOT;
+		if (want == 0)
+			break;
+		if (bpf_probe_read_user(event->buf + slot, want,
+					segment.iov_base) < 0) {
+			inc_dropped(STDIO_DROP_IOV_READ_FAILED);
+			break;
+		}
+		total += want;
+		copied_segments++;
+	}
+	*segments = (__u8)copied_segments;
+	return total;
 }
 
 static __always_inline int exit_common(long ret)
@@ -103,7 +209,7 @@ static __always_inline int exit_common(long ret)
 
 	/* The enter side stores every read/write for the target so the exit can
 	 * decide by fd; an untracked fd is filtered here, not counted as loss. */
-	if (trace_stdio_only && (args->fd < 0 || args->fd > 2)) {
+	if (trace_stdio_only && (args->fd < 0 || args->fd > stdio_fd_max)) {
 		bpf_map_delete_elem(&io_args, &pid_tgid);
 		return 0;
 	}
@@ -138,15 +244,34 @@ static __always_inline int exit_common(long ret)
 	event->buf_size = copy_size;
 
 	event->copy_failed = 0;
+	event->io_kind = args->io_kind;
+	event->iov_count = 1;
 	if (copy_size > 0) {
-		long copied = bpf_probe_read_user(event->buf, copy_size,
-						  (const void *)args->buf);
+		if (args->iov) {
+			/* Vector I/O: concatenate the segments in order. */
+			__u32 segments = 0;
+			__u32 copied = copy_iov_to_event(
+				event, (const struct iovec *)args->iov,
+				args->iovcnt, copy_size, &segments);
 
-		if (copied < 0) {
-			/* Never let uninitialised ring-buffer bytes look like
-			 * content: zero the length and record the failure. */
-			event->copy_failed = 1;
-			event->buf_size = 0;
+			if (copied == 0) {
+				event->copy_failed = 1;
+				event->buf_size = 0;
+			} else {
+				event->buf_size = copied;
+				event->iov_count = segments;
+			}
+		} else {
+			long copied = bpf_probe_read_user(event->buf, copy_size,
+							  (const void *)args->buf);
+
+			if (copied < 0) {
+				/* Never let uninitialised ring-buffer bytes
+				 * look like content: zero the length and record
+				 * the failure. */
+				event->copy_failed = 1;
+				event->buf_size = 0;
+			}
 		}
 	}
 
@@ -167,13 +292,23 @@ int trace_raw_enter(struct trace_event_raw_sys_enter *ctx)
 		return enter_common((int)ctx->args[0], (const void *)ctx->args[1], false);
 	if (ctx->id == __NR_read)
 		return enter_common((int)ctx->args[0], (const void *)ctx->args[1], true);
+	/* Vector I/O: buffered runtimes flush through these. */
+	if (ctx->id == __NR_writev)
+		return enter_vector((int)ctx->args[0],
+				    (const void *)ctx->args[1],
+				    (__u32)ctx->args[2], false, STDIO_IO_WRITEV);
+	if (ctx->id == __NR_readv)
+		return enter_vector((int)ctx->args[0],
+				    (const void *)ctx->args[1],
+				    (__u32)ctx->args[2], true, STDIO_IO_READV);
 	return 0;
 }
 
 SEC("tp/raw_syscalls/sys_exit")
 int trace_raw_exit(struct trace_event_raw_sys_exit *ctx)
 {
-	if (ctx->id != __NR_read && ctx->id != __NR_write)
+	if (ctx->id != __NR_read && ctx->id != __NR_write &&
+	    ctx->id != __NR_readv && ctx->id != __NR_writev)
 		return 0;
 	return exit_common(ctx->ret);
 }

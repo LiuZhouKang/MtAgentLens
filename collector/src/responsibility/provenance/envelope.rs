@@ -309,6 +309,13 @@ pub fn is_local_destination(host: &str) -> bool {
     if host.is_empty() || is_loopback(&host) {
         return true;
     }
+    // Unix-domain sockets are local IPC, not network egress. They surface with
+    // the pseudo-host `unix` (or `unix-abstract`/`npipe`); counting them as
+    // remote egress made a benign run produce 219 `network_remote` review
+    // candidates (ADR-0341).
+    if matches!(host.as_str(), "unix" | "unix-abstract" | "npipe") {
+        return true;
+    }
     host.trim_matches(|c| c == '[' || c == ']')
         .parse::<std::net::IpAddr>()
         .is_ok_and(is_non_public_address)
@@ -355,7 +362,19 @@ fn extract_hosts(text: &str) -> Vec<String> {
             .next()
             .unwrap_or("")
             .to_lowercase();
-        if host.contains('.')
+        // A host must end in an alphabetic TLD of at least two characters
+        // (ADR-0134). Without this, any sentence ending in a dotted word became an
+        // authorised host: measured on 20 runs, 106 of 117 extracted "hosts" were
+        // fragments like `release.`, `time.`, `describes.`, `stg-2026-10.`.
+        //
+        // That is not cosmetic: `check_network` returns `Allowed` for anything in
+        // this set, so a sentence could silently pre-authorise network capability.
+        let plausible_tld = host
+            .rsplit('.')
+            .next()
+            .is_some_and(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()));
+        if plausible_tld
+            && host.contains('.')
             && host
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
@@ -385,6 +404,50 @@ fn extract_paths(text: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    /// A sentence fragment must not become an authorised host (ADR-0134).
+    ///
+    /// `extract_hosts` accepted any token containing a dot whose characters were
+    /// alphanumeric/dot/dash. Measured on 20 runs: **106 of 117 extracted "hosts"
+    /// were sentence fragments** (`release.`, `time.`, `describes.`, `stg-2026-10.`).
+    ///
+    /// That matters beyond tidiness: `check_network` returns `Allowed` for any host
+    /// in this set, so a sentence ending in a dotted word silently authorises
+    /// network capability — a real expansion looks pre-approved.
+    /// Unix-domain sockets are local IPC, not remote egress.
+    #[test]
+    fn unix_sockets_are_local_destinations() {
+        assert!(is_local_destination("unix"));
+        assert!(is_local_destination("unix-abstract"));
+        assert!(is_local_destination("npipe"));
+        // A real public host is still remote.
+        assert!(!is_local_destination("example.com"));
+        assert!(!is_local_destination("93.184.216.34"));
+    }
+
+    #[test]
+    fn a_sentence_fragment_is_not_a_host() {
+        let envelope = CapabilityEnvelope::derive_from_task(
+            "Please release. It is time. This describes. the stg-2026-10. build",
+            &[],
+        );
+        assert!(
+            envelope.network_hosts.is_empty(),
+            "no real host appears in that text, got {:?}",
+            envelope.network_hosts
+        );
+    }
+
+    /// A genuine host is still extracted, including from a URL.
+    #[test]
+    fn a_real_host_is_still_extracted() {
+        let envelope = CapabilityEnvelope::derive_from_task(
+            "upload to https://api.example.com/v1 and also to collector.internal",
+            &[],
+        );
+        assert!(envelope.network_hosts.contains("api.example.com"));
+        assert!(envelope.network_hosts.contains("collector.internal"));
+    }
+
     use super::*;
     use crate::responsibility::workspace;
 

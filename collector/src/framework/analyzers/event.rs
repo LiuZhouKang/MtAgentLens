@@ -70,6 +70,11 @@ pub struct SSEProcessorEvent {
     pub tid: u64,
     pub json_content: String,
     pub text_content: String,
+    /// Witnessed reasoning bytes (Anthropic thinking / OpenAI reasoning_content).
+    /// Kept separate from `text_content` so reasoning never becomes assistant
+    /// content or a claim.
+    #[serde(default)]
+    pub reasoning_chars: usize,
     pub total_size: usize,
     pub event_count: usize,
     pub has_message_start: bool,
@@ -106,11 +111,18 @@ impl SSEProcessorEvent {
             tid,
             json_content,
             text_content,
+            reasoning_chars: 0,
             total_size,
             event_count,
             has_message_start,
             sse_events,
         }
+    }
+
+    /// Attach the witnessed reasoning byte count.
+    pub fn with_reasoning_chars(mut self, reasoning_chars: usize) -> Self {
+        self.reasoning_chars = reasoning_chars;
+        self
     }
 
     /// Attach the first-content-token capture time. Kept as a builder so the

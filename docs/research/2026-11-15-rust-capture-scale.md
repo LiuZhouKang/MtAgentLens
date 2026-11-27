@@ -826,8 +826,10 @@ struct Projection {
 | **ADR-E** | **自观测契约**：`/metrics` 指标名/标签集合冻结 + 关键 SLO 门 | 指标名一旦发布即为契约；需定义 cardinality 上限（避免 `run_id` 进 label 导致基数爆炸） |
 | **ADR-F** | **上游代码复用许可边界**（ecapture Apache-2.0 / AgentSight 逐文件 SPDX / OpenObserve AGPL 禁用） | 法务边界，且已有 ADR-0020 引用 AgentSight 但未记录逐文件 SPDX 差异 |
 
-**ADR-0020 需要补的一处**：其 Outcome 只声明"只重组 HTTP/1.1"，但未记录
-**`SSL_write_ex/_ex2`、`SSL_sendfile`、`SSL_read_ex` 的覆盖面缺口**（§2.3）。
+**ADR-0020 需要补的一处**：其 Outcome 只声明"只重组 HTTP/1.1"，
+**而那句话本身已过时**（ADR-0024 实现了 HTTP/2 解析，实测 144/144 请求、140/140 响应，
+见 ADR-0264/0265 的清理）。**仍然成立的缺口**是未记录
+**`SSL_write_ex/_ex2`、`SSL_sendfile`、`SSL_read_ex` 的覆盖面缺口**（§2.3）——
 建议在 ADR-0020 追加"已知 API 覆盖缺口"小节，否则未来"零事件"仍无法归因。
 
 ---

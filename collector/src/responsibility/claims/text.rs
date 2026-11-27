@@ -5,8 +5,8 @@
 
 use crate::responsibility::graph::ResponsibilityGraph;
 use crate::responsibility::types::{
-    AgentId, AlertSeverity, DisplayProfile, ResponsibilityClaim, ResponsibilityClaimState,
-    ResponsibilityClaimType,
+    AgentId, AlertDecision, AlertSeverity, DisplayProfile, ResponsibilityClaim,
+    ResponsibilityClaimState, ResponsibilityClaimType,
 };
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -31,8 +31,16 @@ impl AlertBuilderText {
             Some(c) => c,
             None => {
                 return match profile {
-                    DisplayProfile::SafeBaseline | DisplayProfile::UnsafeByEngine => {
+                    // The engine verdict and the absence of claims are different facts.
+                    // `UnsafeByEngine` means the engine found the run unsafe even though no
+                    // claim was materialised; saying "no policy violations" there contradicts
+                    // the decision (ADR-0214).
+                    DisplayProfile::SafeBaseline => {
                         "Agent activity observed — no policy violations detected".to_string()
+                    }
+                    DisplayProfile::UnsafeByEngine => {
+                        "Agent activity observed — engine flagged the run unsafe without a materialised claim"
+                            .to_string()
                     }
                     DisplayProfile::ObserverJudged => {
                         "Observer review complete — no claims generated".to_string()
@@ -74,8 +82,28 @@ impl AlertBuilderText {
 
     /// Generate a multi-sentence summary covering all claims and graph context.
     pub fn generate_summary(claims: &[ResponsibilityClaim], graph: &ResponsibilityGraph) -> String {
+        Self::generate_summary_for_decision(claims, graph, AlertDecision::Safe)
+    }
+
+    /// Summary that knows the decision.
+    ///
+    /// With no claims the wording depends on the verdict: an `Unsafe` run whose claims
+    /// never materialised must not be described as safe, which is what the decision-blind
+    /// version did (ADR-0214).
+    pub fn generate_summary_for_decision(
+        claims: &[ResponsibilityClaim],
+        graph: &ResponsibilityGraph,
+        decision: AlertDecision,
+    ) -> String {
         if claims.is_empty() {
-            return "No responsibility claims detected — graph appears safe.".to_string();
+            return match decision {
+                AlertDecision::Unsafe | AlertDecision::Uncertain => format!(
+                    "No responsibility claims materialised, but the engine verdict is {decision:?} —                      treat the absence of claims as missing evidence, not as safety."
+                ),
+                AlertDecision::Safe => {
+                    "No responsibility claims detected — graph appears safe.".to_string()
+                }
+            };
         }
 
         let agent_count = graph.metrics().agent_count;
@@ -386,6 +414,40 @@ mod tests {
         assert_eq!(
             title,
             "Agent activity observed — no policy violations detected"
+        );
+    }
+
+    /// A `UnsafeByEngine` alert must never say "no policy violations": measured on a
+    /// synthetic credential-read capture, the alert carried `decision: Unsafe`,
+    /// `severity: Critical` and `confidence: 0.9997` while its title claimed
+    /// "no policy violations detected" and its summary claimed "graph appears safe"
+    /// (ADR-0214). The text layer branched on the display profile but not on the
+    /// decision, so an engine-unsafe alert with zero claims read as safe.
+    #[test]
+    fn unsafe_by_engine_never_reads_as_safe() {
+        let title = AlertBuilderText::generate_title(
+            None,
+            &DisplayProfile::UnsafeByEngine,
+            &AlertSeverity::Critical,
+        );
+        assert!(
+            !title.contains("no policy violations"),
+            "an engine-unsafe alert must not claim there were no violations: {title}"
+        );
+        assert!(
+            title.to_lowercase().contains("unsafe") || title.to_lowercase().contains("without"),
+            "the title must state the engine's verdict: {title}"
+        );
+
+        let graph = crate::responsibility::graph::ResponsibilityGraph::default();
+        let summary = AlertBuilderText::generate_summary_for_decision(
+            &[],
+            &graph,
+            crate::responsibility::types::AlertDecision::Unsafe,
+        );
+        assert!(
+            !summary.contains("appears safe"),
+            "an engine-unsafe summary must not claim the graph is safe: {summary}"
         );
     }
 

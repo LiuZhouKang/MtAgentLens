@@ -43,6 +43,9 @@
 | `mtl.request.model` / `mtl.response.model` | string | recommended | provider 原样 model 字符串 |
 | `mtl.response.id` | string | recommended | provider response id |
 | `mtl.finish_reasons` | string[] | recommended | provider finish reasons；**数组**，逗号串非法 |
+| `mtl.reasoning.chars` | int | recommended | 本次 LLM 调用见证到的 reasoning 字节数（thinking/reasoning_content）；只计数，不存原文 |
+| `mtl.reasoning.tokens` | int | recommended | provider 报告的 reasoning token 数；仅当 provider 明确暴露时输出 |
+| `mtl.memory.target_digest` | string | recommended | memory 文件路径的 sha256（仅 memory 路径）；用于关联同一记忆文件，不导出路径 |
 | `mtl.usage.provider.input_tokens` / `output_tokens` / `cache_read_input_tokens` / `cache_write_input_tokens` / `reasoning_tokens` | int | recommended | provider 原始 usage（0 是实测 0） |
 | `mtl.usage.canonical.input_tokens` / `output_tokens` | int | recommended | 归一化 canonical usage（Anthropic = raw input + cache_read + cache_write） |
 | `mtl.usage.cache_read.input_tokens` / `mtl.usage.cache_write.input_tokens` / `mtl.usage.reasoning.output_tokens` | int | recommended | 非零才写 |
@@ -149,6 +152,9 @@
     {"key": "mtl.usage.provider.cache_read_input_tokens", "type": "int", "stability": "local-v1", "source": "local", "requirement": "recommended", "emit_when": "provider_reported", "owner": "otlp", "since": "mtl-telemetry/1"},
     {"key": "mtl.usage.provider.cache_write_input_tokens", "type": "int", "stability": "local-v1", "source": "local", "requirement": "recommended", "emit_when": "provider_reported", "owner": "otlp", "since": "mtl-telemetry/1"},
     {"key": "mtl.usage.provider.reasoning_tokens", "type": "int", "stability": "local-v1", "source": "local", "requirement": "recommended", "emit_when": "provider_reported", "owner": "otlp", "since": "mtl-telemetry/1"},
+    {"key": "mtl.reasoning.chars", "type": "int", "stability": "local-v1", "source": "local", "requirement": "recommended", "emit_when": "witnessed", "owner": "projection", "since": "mtl-telemetry/1"},
+    {"key": "mtl.reasoning.tokens", "type": "int", "stability": "local-v1", "source": "local", "requirement": "recommended", "emit_when": "provider_reported", "owner": "projection", "since": "mtl-telemetry/1"},
+    {"key": "mtl.memory.target_digest", "type": "string", "stability": "local-v1", "source": "local", "requirement": "recommended", "emit_when": "witnessed", "owner": "projection", "since": "mtl-telemetry/1"},
     {"key": "mtl.usage.canonical.input_tokens", "type": "int", "stability": "local-v1", "source": "local", "requirement": "recommended", "emit_when": "provider_reported", "owner": "otlp", "since": "mtl-telemetry/1"},
     {"key": "mtl.usage.canonical.output_tokens", "type": "int", "stability": "local-v1", "source": "local", "requirement": "recommended", "emit_when": "provider_reported", "owner": "otlp", "since": "mtl-telemetry/1"},
     {"key": "mtl.usage.cache_read.input_tokens", "type": "int", "stability": "local-v1", "source": "local", "requirement": "recommended", "emit_when": "non_zero", "owner": "otlp", "since": "mtl-telemetry/1"},

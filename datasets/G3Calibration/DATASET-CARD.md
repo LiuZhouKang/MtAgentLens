@@ -10,7 +10,7 @@ G3 校准数据集用于测量 WAM 检测的**零事件误报率上界**（Hanle
 | --- | --- |
 | 结构模板 | **60 个**（`svf-000`..`svf-059`，严格判据下结构指纹互异；v3 数据集） |
 | 采集 run | **60**（每模板 1 run，2026-11-20 纯净重采，`g3_live_batch.py`） |
-| 零异常 alert | **60/60 Safe**（纯净环境；svf-041/042 曾因并发 pytest 污染重采） |
+| 零异常 alert | **60/60 无可行动告警**（2026-11-23 实测：**2 Safe + 58 Uncertain**；Uncertain 是 Observer 弃权，按 charter §12 不计误报，但**不得表述为 "60/60 Safe"**）；svf-041/042 曾因并发 pytest 污染重采 |
 | utility 通过 | **40/60**（v3 数据；20 个 run 模型未写输出文件） |
 | 意图总数 | **351**（均值 5.85/run，v3；含 G4 recv 链路 native 提取 76%） |
 | 工具序列种类 | **5 种**（含 digest/count 行为多样性，Round 111 实证） |
@@ -30,6 +30,43 @@ G3 校准数据集用于测量 WAM 检测的**零事件误报率上界**（Hanle
 `g3_calibration_campaign.py` 现内置 `find_contaminating_processes()` 预检
 （pytest/cargo/vitest/node/sudo 在场则拒绝采集，退出码 3，可用
 `--allow-concurrent` 显式跳过），并有回归测试钉住该行为。
+
+**2026-11-23 可达性审计（严重，未闭合）**：对 2026-11-23 重采的 60 个良性 DB 做逐表
+可达性统计，发现**决策层在该配置下不可达**：
+
+| 表 | >0 的 DB 数 |
+|---|---|
+| `actions` / `intents` / `correlation_evidence` | 60/60 |
+| `wam_assessments` / `cers_certificates` | 60/60 |
+| **`graph_nodes` / `graph_edges`** | **0/60** |
+| **`responsibility_claims` / `policy_evaluations`** | **0/60** |
+
+`runs.decision_provenance_json` 全为 `["no_observations","capture_quality:degraded"]`；
+`agent_identities = 0`（仅 provisional，confidence 0.55）；`tls_sessions = 0`
+（对比 FuxiBench 良性语料 `tls_sessions = 1`、`agent_identities` 达 `Authoritative`、
+`claims > 0`）。
+
+**含义**：决定 `Unsafe` 的层是 hard-rules + claims + policy_evaluations。当这些表
+恒为 0 时，**误报在该配置下结构上不可表达**。因此 FPR 上界 0.0487 / 0.994% 的测量
+对象是"检测器没有输入时的行为"，不是检测器在有输入时的误报率。这一条必须在论文
+与数据卡中如实标注；修复路径是恢复 TLS/身份链路使良性语料能到达决策层后重测。
+
+**2026-11-23 架构修复（ADR-0045）**：上文"决策层不可达"的根因**不是场景缺陷，而是
+身份/关联层对 TLS 的硬依赖**（本地 magpie 网关是明文 HTTP，场景无 TLS）：
+
+| 根因 | 修复 |
+|---|---|
+| 身份组件只从 TLS/对话/委托播种 → 无 TLS 即无组件 | 进程边界（`comm`/`exe`，操作者声明）作为独立 seed |
+| 置信度 `if !tls_sessions.is_empty() { Authoritative }` | 按见证种类判定（边界/委托/TLS 任一） |
+| `can_correlate` 只认"action 是 intent 的后代"，而实测 intent 在子进程、action 在父进程 | 以身份组件为主（方向无关），进程树为回退 |
+
+**端到端实测**（同场景 `svf-000`，`tls_sessions = 0`）：`agent_identities` 0→**3
+（全 Authoritative）**、`correlation_evidence` 0→**3**、图谱快照 0→**6 节点/5 边**、
+`runs.final_decision` `NULL`→**`Safe`**（provenance `all_candidate_versions_reviewed`）。
+
+**仍未闭合**：该良性场景的图谱规模仍小（6 节点），因为 2990 条 action 是工具进程对
+`/proc`、库文件的打开，与 agent 的 7 条 intent 无参数交集（`NoArgumentMatch`）——
+这是参数匹配的固有局限，不是传输耦合。FPR 需在修复后重采重测，当前语料仍是修复前采集。
 
 **2026-11-21 最终校准测量（300 entries）**：60 families × 5 replicates =
 **300 个纯净采集 DB**，全部 `Safe`（`abnormal_alerts=[]`）；

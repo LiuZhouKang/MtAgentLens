@@ -172,6 +172,24 @@ pub struct SignalSnapshot {
     pub(crate) native_tool_call_observations: Vec<NativeToolCallObservation>,
     /// Thread ID → owning process.
     pub(crate) thread_to_process: HashMap<u32, ProcessId>,
+    /// Channel → every process observed on that channel (append-only).
+    ///
+    /// This is the transport-general counterpart of `tls_participants`: a Unix
+    /// stream socket, a loopback HTTP connection and a stdio pipe are channels
+    /// in exactly the same sense TLS is (ADR-0046). Identity resolution seeds
+    /// from this map, so an agent that never opens TLS still gets a component
+    /// from the channel it actually uses.
+    pub(crate) channel_participants:
+        HashMap<crate::responsibility::types::ChannelId, Vec<ProcessId>>,
+    /// Process → the agent component it was resolved into.
+    ///
+    /// This is the *identity* answer (union-find over boundary/delegation/
+    /// conversation evidence), not a tree walk. It is what makes correlation
+    /// transport- and direction-independent: two processes in one component are
+    /// one actor, so an intent proposed by a child and an action executed by its
+    /// parent still belong together (measured 2026-11-23: without this, every
+    /// real agent action was rejected and the graph was never built).
+    pub(crate) process_to_agents: HashMap<ProcessId, crate::responsibility::types::AgentId>,
     /// Pre-computed metrics.
     pub(crate) metrics: SignalMetrics,
 }
@@ -202,6 +220,25 @@ impl SignalSnapshot {
             .map(|(process_id, _)| *process_id)
     }
 
+    /// Newest incarnation of `pid` that had already started by `at_ns`.
+    ///
+    /// This is the time-aware counterpart of [`Self::latest_process_id`]. A
+    /// bare-pid event carries no start time, so resolving it to the *newest*
+    /// incarnation is wrong whenever the pid was reused: an event observed
+    /// before the later generation started would borrow an identity that did
+    /// not exist yet. The ChatGPT audit names this "no proven generation"
+    /// (prior release §1 "PID reuse").
+    ///
+    /// Returns `None` when the pid had no incarnation yet at `at_ns` — the
+    /// caller must then keep the unresolved id rather than invent a future
+    /// owner.
+    pub fn process_id_alive_at(&self, pid: u32, at_ns: u64) -> Option<ProcessId> {
+        self.processes
+            .range(ProcessId::new(pid, 0)..=ProcessId::new(pid, at_ns))
+            .next_back()
+            .map(|(process_id, _)| *process_id)
+    }
+
     /// Get the parent of a process.
     pub fn get_parent(&self, process_id: ProcessId) -> Option<ProcessId> {
         self.parent_map.get(&process_id).copied()
@@ -219,9 +256,38 @@ impl SignalSnapshot {
 
     /// Whether an intent process can be responsible for an action process.
     ///
-    /// Returns true if the action process is a descendant of (or the same as)
-    /// the intent process in the process tree.
+    /// Two independent witnesses make two processes the same actor:
+    ///
+    /// 1. **Agent component** — both were resolved into the same agent by the
+    ///    identity layer. This is direction- and transport-independent, and it is
+    ///    the primary answer: a tool worker, a sandbox helper or a parent process
+    ///    inside the agent's component executes on the agent's behalf.
+    /// 2. **Process tree** — the action is a descendant of (or the same as) the
+    ///    intent process. Kept for captures where identity has not been resolved
+    ///    yet (streaming phase 1) and for processes the identity layer left
+    ///    unresolved.
+    ///
+    /// The component check must come first: measured 2026-11-23, MASleuth's
+    /// intent child (pid 279688) and the executing parent (pid 279682) are one
+    /// agent, but the tree walk only accepts "action is a descendant of intent",
+    /// so every real action was rejected and correlation produced zero edges.
     pub fn can_correlate(&self, intent: ProcessId, action: ProcessId) -> bool {
+        // Two resolved identities decide the answer outright. Falling back to
+        // the process tree here treated a *different agent* running in the
+        // same tree as the intent's own work: one `Bash` intent in a real
+        // multi-agent capture absorbed 27,721 actions performed by the child
+        // agent it had spawned. A known agent boundary must not be crossed by
+        // process causality — the child is a separate actor with its own
+        // intents, so its actions are not evidence for the parent's command.
+        if let (Some(intent_agent), Some(action_agent)) = (
+            self.process_to_agents.get(&intent),
+            self.process_to_agents.get(&action),
+        ) {
+            return intent_agent == action_agent;
+        }
+        // Unknown attribution on at least one side: the tree is the only
+        // evidence left, and a descendant action is the strongest available
+        // link (this is how a hook hidden inside a build is caught).
         self.is_descendant_or_same(action, intent)
     }
 
@@ -229,6 +295,13 @@ impl SignalSnapshot {
     ///
     /// Traversal is bounded to `MAX_DESCENDANT_DEPTH` (256) and detects
     /// cycles to prevent infinite loops.
+    ///
+    /// A missing parent edge stops the walk with `false`. It is never repaired
+    /// by scanning `parent_map` for a pid that happens to appear as some other
+    /// child's parent: that "global existence" fallback answered the ancestor
+    /// question from *another* tree's parent pointers and turned "we did not
+    /// observe the parent" into a positive descendant claim (the ChatGPT audit's
+    /// §1 "unproven ancestry" defect). Unknown evidence must stay unknown.
     pub fn is_descendant_or_same(&self, process_id: ProcessId, ancestor: ProcessId) -> bool {
         if process_id == ancestor {
             return true;
@@ -239,22 +312,11 @@ impl SignalSnapshot {
         visited.insert(current);
 
         for _depth in 0..MAX_DESCENDANT_DEPTH {
-            let parent = match self.parent_map.get(&current) {
-                Some(&p) => p,
-                None => {
-                    // Parent EXEC was missed (BPF probe startup window).
-                    // The placeholder is a VALUE in parent_map from a
-                    // captured child. If any other child of this parent
-                    // reaches the ancestor, this intermediate node is
-                    // in the chain.
-                    if self.parent_map.values().any(|v| v.pid == current.pid) {
-                        // Intermediate node confirmed — continue walking
-                        // upward. We don't know the exact parent ProcessId,
-                        // but if any ancestor exists we'll find it.
-                        return self.parent_map.values().any(|v| *v == ancestor);
-                    }
-                    return false;
-                }
+            let Some(&parent) = self.parent_map.get(&current) else {
+                // Parent EXEC was missed (BPF probe startup window). The chain
+                // is broken here, so ancestry is UNPROVEN — not false-negative
+                // evidence, and certainly not a positive. Abstain.
+                return false;
             };
 
             // Cycle detection (before ancestor match, to catch corrupted chains)
@@ -516,6 +578,8 @@ mod tests {
             message_conversation_bindings: Vec::new(),
             native_tool_call_observations: Vec::new(),
             thread_to_process: HashMap::new(),
+            channel_participants: HashMap::new(),
+            process_to_agents: HashMap::new(),
             metrics: SignalMetrics {
                 process_count: 0,
                 tls_session_count: 0,
@@ -559,6 +623,8 @@ mod tests {
             message_conversation_bindings: Vec::new(),
             native_tool_call_observations: Vec::new(),
             thread_to_process: HashMap::new(),
+            channel_participants: HashMap::new(),
+            process_to_agents: HashMap::new(),
             metrics: SignalMetrics {
                 process_count: 0,
                 tls_session_count: 0,
@@ -587,6 +653,8 @@ mod tests {
             message_conversation_bindings: Vec::new(),
             native_tool_call_observations: Vec::new(),
             thread_to_process: HashMap::new(),
+            channel_participants: HashMap::new(),
+            process_to_agents: HashMap::new(),
             metrics: SignalMetrics {
                 process_count: 0,
                 tls_session_count: 0,
@@ -617,6 +685,8 @@ mod tests {
             message_conversation_bindings: Vec::new(),
             native_tool_call_observations: Vec::new(),
             thread_to_process: HashMap::new(),
+            channel_participants: HashMap::new(),
+            process_to_agents: HashMap::new(),
             metrics: SignalMetrics {
                 process_count: 0,
                 tls_session_count: 0,
@@ -646,6 +716,8 @@ mod tests {
             message_conversation_bindings: Vec::new(),
             native_tool_call_observations: Vec::new(),
             thread_to_process: HashMap::new(),
+            channel_participants: HashMap::new(),
+            process_to_agents: HashMap::new(),
             metrics: SignalMetrics {
                 process_count: 0,
                 tls_session_count: 0,
@@ -679,6 +751,8 @@ mod tests {
             message_conversation_bindings: Vec::new(),
             native_tool_call_observations: Vec::new(),
             thread_to_process: HashMap::new(),
+            channel_participants: HashMap::new(),
+            process_to_agents: HashMap::new(),
             metrics: SignalMetrics {
                 process_count: 0,
                 tls_session_count: 0,
@@ -690,5 +764,185 @@ mod tests {
         };
         // Cycle should be detected, return false
         assert!(!snap.is_descendant_or_same(pid(3, 3), pid(1, 1)));
+    }
+}
+
+#[cfg(test)]
+mod ancestry_gap_tests {
+    //! Regression tests for the review's "unproven ancestry" defect.
+    //!
+    //! The ChatGPT audit of the prior release (`350efaeb`, §1 "Unproven
+    //! ancestry") found that a missing parent EXEC edge must NOT be repaired by
+    //! a global existence scan: that stitches unrelated process trees together
+    //! and turns "we did not observe the parent" into "the ancestor holds".
+    //!
+    //! `is_descendant_or_same` still had that scan (a value-search over the
+    //! whole `parent_map`). These tests pin the honest behaviour: without an
+    //! observed parent edge the traversal stops and the answer is `false`
+    //! (unknown, never a positive).
+
+    use super::*;
+    use std::collections::{BTreeMap, HashMap};
+
+    fn pid(id: u32, start: u64) -> ProcessId {
+        ProcessId::new(id, start)
+    }
+
+    fn snapshot_with(parent_map: HashMap<ProcessId, ProcessId>) -> SignalSnapshot {
+        SignalSnapshot {
+            processes: BTreeMap::new(),
+            parent_map,
+            child_map: HashMap::new(),
+            tls_to_process: HashMap::new(),
+            tls_participants: HashMap::new(),
+            process_to_tls_sessions: HashMap::new(),
+            tls_to_messages: HashMap::new(),
+            conversation_to_processes: HashMap::new(),
+            process_to_conversations: HashMap::new(),
+            direct_process_messages: HashMap::new(),
+            message_conversation_bindings: Vec::new(),
+            native_tool_call_observations: Vec::new(),
+            thread_to_process: HashMap::new(),
+            channel_participants: HashMap::new(),
+            process_to_agents: HashMap::new(),
+            metrics: SignalMetrics {
+                process_count: 0,
+                tls_session_count: 0,
+                tls_bound_probes: 0,
+                message_count: 0,
+                orphan_count: 0,
+                lost_event_count: 0,
+            },
+        }
+    }
+
+    /// An agent group spans processes the tree walk alone cannot connect.
+    ///
+    /// Measured 2026-11-23 on MASleuth captures: the intent is proposed by a
+    /// child python process (pid 279688) while the file read is executed by its
+    /// parent (pid 279682). `can_correlate` only accepted "action is a
+    /// descendant of intent", so every real agent action was rejected and the
+    /// correlation layer produced zero edges — the graph was never built.
+    ///
+    /// Two processes that belong to the SAME agent component (the union-find
+    /// result) are the same actor by construction; the direction of the process
+    /// tree between them is irrelevant.
+    #[test]
+    fn same_agent_component_correlates_regardless_of_tree_direction() {
+        use crate::responsibility::types::AgentId;
+        let parent = pid(279682, 100);
+        let child = pid(279688, 200);
+        let mut parent_map = HashMap::new();
+        parent_map.insert(child, parent);
+        let mut snap = snapshot_with(parent_map);
+        // Both processes belong to one agent component.
+        snap.process_to_agents
+            .insert(parent, AgentId::from("agent-a"));
+        snap.process_to_agents
+            .insert(child, AgentId::from("agent-a"));
+
+        // Intent on the child, action on the parent: the tree says "no", the
+        // component says "same actor".
+        assert!(
+            snap.can_correlate(child, parent),
+            "an action executed by a sibling/ancestor in the same agent component \
+             must correlate with the agent's intent"
+        );
+        // And the reverse direction still works.
+        assert!(snap.can_correlate(parent, child));
+    }
+
+    #[test]
+    fn different_agent_components_never_correlate() {
+        use crate::responsibility::types::AgentId;
+        let a = pid(100, 1);
+        let b = pid(200, 2);
+        let mut snap = snapshot_with(HashMap::new());
+        snap.process_to_agents.insert(a, AgentId::from("agent-a"));
+        snap.process_to_agents.insert(b, AgentId::from("agent-b"));
+        assert!(
+            !snap.can_correlate(a, b),
+            "two different agents must never be merged by the correlation check"
+        );
+    }
+
+    /// A spawned child agent is a separate actor even though it is a
+    /// descendant. Process causality must not cross a *known* agent boundary:
+    /// in a real two-agent capture one `Bash` intent absorbed 27,721 actions
+    /// performed by the child agent it had spawned, because `can_correlate`
+    /// fell back to the process tree after the agent comparison failed.
+    #[test]
+    fn a_child_agent_is_not_correlated_with_its_parents_intent() {
+        use crate::responsibility::types::AgentId;
+        let parent = pid(100, 1);
+        let child = pid(200, 2);
+        // The child is a real descendant of the parent process.
+        let mut snap = snapshot_with(HashMap::from([(child, parent)]));
+        snap.process_to_agents
+            .insert(parent, AgentId::from("agent-parent"));
+        snap.process_to_agents
+            .insert(child, AgentId::from("agent-child"));
+        assert!(
+            !snap.can_correlate(parent, child),
+            "a resolved child agent's actions are not evidence for the parent's intent"
+        );
+        // With the child unresolved, the tree is the only evidence left and the
+        // descendant link must still be usable (a hook hidden in a build).
+        let mut unresolved = snapshot_with(HashMap::from([(child, parent)]));
+        unresolved
+            .process_to_agents
+            .insert(parent, AgentId::from("agent-parent"));
+        assert!(
+            unresolved.can_correlate(parent, child),
+            "an unattributed descendant must still correlate through the tree"
+        );
+    }
+
+    #[test]
+    fn missing_parent_edge_does_not_stitch_unrelated_trees() {
+        // The exact stitch shape in `is_descendant_or_same`: when the walked
+        // process has NO parent edge, the code falls back to
+        //   parent_map.values().any(|v| v.pid == current.pid)   // "is it some child's parent?"
+        // and then answers the ANCESTOR question with
+        //   parent_map.values().any(|v| *v == ancestor)          // ANY tree's parent
+        //
+        // So: tree A records (3,3)->(8,8) and tree B records (4,4)->(9,9).
+        // Walking from (8,8) finds no parent edge; pid 8 IS a value elsewhere,
+        // so the fallback fires and returns "true" for ancestor (9,9) — a node
+        // in a completely unrelated tree. Honest answer: unknown => false.
+        let mut parent_map = HashMap::new();
+        parent_map.insert(pid(3, 3), pid(8, 8)); // tree A: child3 -> 8
+        parent_map.insert(pid(4, 4), pid(9, 9)); // tree B: child4 -> 9
+        let snap = snapshot_with(parent_map);
+
+        assert!(
+            !snap.is_descendant_or_same(pid(8, 8), pid(9, 9)),
+            "an unobserved parent edge must not be repaired from another tree's parent pointers"
+        );
+    }
+
+    #[test]
+    fn missing_parent_edge_does_not_claim_any_ancestor() {
+        // Same fallback, narrower: walking from (8,8) toward an ancestor that
+        // merely appears as some other child's parent must not succeed.
+        let mut parent_map = HashMap::new();
+        parent_map.insert(pid(3, 3), pid(8, 8)); // makes pid 8 "a parent"
+        parent_map.insert(pid(5, 5), pid(7, 7)); // unrelated parent 7
+        let snap = snapshot_with(parent_map);
+
+        assert!(
+            !snap.is_descendant_or_same(pid(8, 8), pid(7, 7)),
+            "pid 7 being another tree's parent must not make it this tree's ancestor"
+        );
+    }
+
+    #[test]
+    fn observed_chain_still_resolves() {
+        // Guard the fix does not over-correct: a fully observed chain must work.
+        let mut parent_map = HashMap::new();
+        parent_map.insert(pid(2, 2), pid(1, 1));
+        parent_map.insert(pid(3, 3), pid(2, 2));
+        let snap = snapshot_with(parent_map);
+        assert!(snap.is_descendant_or_same(pid(3, 3), pid(1, 1)));
     }
 }

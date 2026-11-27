@@ -38,6 +38,7 @@ import { SessionDiagnostics } from './session-diagnostics';
 import { SessionInspector } from './session-inspector';
 import { SessionList } from './session-list';
 import { SessionOverview } from './session-overview';
+import { MemoryGraphPanel } from './memory-graph-panel';
 import { LoadingRows, WorkbenchState } from './session-primitives';
 import { SessionStatsPanel } from './session-stats';
 import { SessionsMasthead } from './sessions-masthead';
@@ -868,6 +869,7 @@ export default function SessionsPageClient({
           {(workspace.phase === 'ready' || workspace.allSessions.length > 0) && (
             <>
               <ViewTabs view={view} onChange={changeView} />
+              <MemoryGraphPanel />
 
               {!hasSessions && !filteredOut ? (
                 <div className="deck-root-state">
@@ -1055,7 +1057,7 @@ export default function SessionsPageClient({
                 <p className="deck-compose-note" data-testid="workspace-composed-note">
                   跨 run 列表由 <code>/api/runs</code> + 每 run <code>/sessions</code> 组合（
                   {workspace.runs.length} runs）：
-                  <code>GET /api/sessions</code> 索引尚未由后端提供时，这是有界、可解释的回退路径。
+                  <code>GET /api/sessions</code> 索引不可用或返回空时，这是有界、可解释的回退路径。
                 </p>
               ) : null}
 

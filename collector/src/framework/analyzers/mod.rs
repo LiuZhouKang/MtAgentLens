@@ -35,6 +35,7 @@ pub mod multi_agent_anomaly;
 pub mod output;
 pub mod payload_normalizer;
 pub mod presets;
+pub mod process_payload_assembler;
 pub mod raw_secret_redactor;
 pub mod scenario_vocabulary;
 pub mod security_signoff;
@@ -62,6 +63,7 @@ pub use http_parser::HTTPParser;
 pub use http2::Http2Parser;
 pub use multi_agent_anomaly::MultiAgentAnomalyAnalyzer;
 pub use output::OutputAnalyzer;
+pub use process_payload_assembler::ProcessPayloadAssembler;
 pub use raw_secret_redactor::RawSecretRedactor;
 pub use scenario_vocabulary::{
     OVERRIDE_ENV as SCENARIO_VOCABULARY_OVERRIDE_ENV, ScenarioVocabulary, SharedArtifactPattern,

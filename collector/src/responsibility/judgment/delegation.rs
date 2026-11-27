@@ -35,13 +35,14 @@ pub struct DelegationObservation {
     pub confidence: f32,
 }
 
-struct ProcessOrigin {
+pub(crate) struct ProcessOrigin {
     parent_pid: u32,
     parent_start_time_ns: u64,
     parent_agent_id: String,
     timestamp_ns: u64,
     child_start_time_ns: u64,
     child_comm: String,
+    child_exe: String,
     recorded_at: Instant,
 }
 
@@ -57,6 +58,7 @@ pub struct SpawnObservation<'a> {
     pub parent_agent_id: &'a str,
     pub timestamp_ns: u64,
     pub child_comm: &'a str,
+    pub child_exe: &'a str,
 }
 
 /// Tracks process parent-child relationships to detect delegation between agents.
@@ -96,6 +98,7 @@ impl DelegationTracker {
             parent_agent_id,
             timestamp_ns,
             child_comm,
+            child_exe,
         } = spawn;
         // Evict expired entries before inserting new ones.
         self.evict_expired();
@@ -122,6 +125,7 @@ impl DelegationTracker {
                 timestamp_ns,
                 child_start_time_ns,
                 child_comm: child_comm.to_string(),
+                child_exe: child_exe.to_string(),
                 recorded_at: Instant::now(),
             },
         );
@@ -134,37 +138,66 @@ impl DelegationTracker {
         child_pid: u32,
         child_agent_id: &str,
     ) -> Option<DelegationObservation> {
-        let origin = self.process_origins.remove(&child_pid)?;
+        self.try_delegation_with_parent(child_pid, child_agent_id, |origin| {
+            origin.parent_agent_id.clone()
+        })
+    }
+
+    /// Same as [`Self::try_delegation`] but lets the caller refresh the parent
+    /// agent id. Live drain records a *provisional* parent id; the
+    /// authoritative drain must rewrite it from the authoritative
+    /// process→agent map, otherwise the persisted `from_agent` stays a
+    /// provisional UUID and can even equal `to_agent` (ADR-0322).
+    pub(crate) fn try_delegation_with_parent(
+        &mut self,
+        child_pid: u32,
+        child_agent_id: &str,
+        parent_agent_id: impl FnOnce(&ProcessOrigin) -> String,
+    ) -> Option<DelegationObservation> {
+        // Peek, do not remove: a rejected origin (tool child, self-delegation,
+        // already-known pair) may become a valid delegation later under the
+        // authoritative identity, when the same process tree is split into two
+        // agents. Removing here dropped 166/166 spawns before finalize in a
+        // real capture (ADR-0321).
+        let origin = self.process_origins.get(&child_pid)?;
 
         // Only an agent process can be a delegation target. A tool child
         // (curl, git, python) that received a TLS event before its EXEC was
         // resolved can acquire a distinct provisional agent id; recording it
         // as a delegated agent produced false `DelegationRecord`s and false
         // "verified via process-spawn" boundaries.
-        if !crate::responsibility::identity::union_find::is_agent_comm(&origin.child_comm) {
+        if !crate::responsibility::identity::union_find::is_agent_comm(&origin.child_comm)
+            && !crate::framework::agents::is_agent_executable(&origin.child_exe)
+        {
             return None;
         }
 
+        let parent_agent_id = parent_agent_id(origin);
+
         // Self-delegation (same agent) is not a delegation.
-        if origin.parent_agent_id == child_agent_id {
+        if parent_agent_id == child_agent_id {
             return None;
         }
 
         // O(1) dedup via HashSet instead of O(n) Vec scan.
         let seen = self
             .known_delegations
-            .entry(origin.parent_agent_id.clone())
+            .entry(parent_agent_id.clone())
             .or_default();
         if !seen.insert(child_agent_id.to_string()) {
             return None; // Already recorded this delegation pair.
         }
 
+        let origin = self
+            .process_origins
+            .remove(&child_pid)
+            .expect("peeked origin");
         Some(DelegationObservation {
             delegation_id: format!(
                 "deleg-{}-{}-{}",
-                origin.parent_agent_id, child_agent_id, origin.timestamp_ns
+                parent_agent_id, child_agent_id, origin.timestamp_ns
             ),
-            from_agent_id: origin.parent_agent_id,
+            from_agent_id: parent_agent_id,
             to_agent_id: child_agent_id.to_string(),
             parent_pid: origin.parent_pid,
             parent_start_time_ns: origin.parent_start_time_ns,
@@ -182,6 +215,13 @@ impl DelegationTracker {
     /// holds, so the runtime never has to clone its whole identity map per
     /// event. At 10M process events the previous `pid -> agent` map build was
     /// O(identities) per event and dominated the run.
+    /// Pids with a pending spawn origin, for pre-resolving agent ids into an
+    /// owned map before the drain (the drain itself borrows the tracker and
+    /// the caller may be mutating self).
+    pub fn pending_pids(&self) -> Vec<u32> {
+        self.process_origins.keys().copied().collect()
+    }
+
     pub fn drain_delegations(
         &mut self,
         mut agent_for_pid: impl FnMut(u32) -> Option<String>,
@@ -191,6 +231,29 @@ impl DelegationTracker {
         for child_pid in pids {
             if let Some(child_agent_id) = agent_for_pid(child_pid)
                 && let Some(record) = self.try_delegation(child_pid, &child_agent_id)
+            {
+                records.push(record);
+            }
+        }
+        records
+    }
+
+    /// Drain with an explicit parent-id resolver, so the authoritative pass can
+    /// rewrite the provisional parent id from the authoritative map.
+    pub(crate) fn drain_delegations_with_parent(
+        &mut self,
+        mut agent_for_pid: impl FnMut(u32) -> Option<String>,
+        parent_agent_for_pid: impl Fn(u32) -> Option<String>,
+    ) -> Vec<DelegationObservation> {
+        let pids: Vec<u32> = self.process_origins.keys().copied().collect();
+        let mut records = Vec::new();
+        for child_pid in pids {
+            if let Some(child_agent_id) = agent_for_pid(child_pid)
+                && let Some(record) =
+                    self.try_delegation_with_parent(child_pid, &child_agent_id, |origin| {
+                        parent_agent_for_pid(origin.parent_pid)
+                            .unwrap_or_else(|| origin.parent_agent_id.clone())
+                    })
             {
                 records.push(record);
             }
@@ -239,6 +302,7 @@ mod tests {
         parent_agent_id: &'a str,
         timestamp_ns: u64,
         child_comm: &'a str,
+        child_exe: &'a str,
     ) -> SpawnObservation<'a> {
         SpawnObservation {
             parent_pid,
@@ -248,13 +312,65 @@ mod tests {
             parent_agent_id,
             timestamp_ns,
             child_comm,
+            child_exe,
         }
+    }
+
+    #[test]
+    fn a_rejected_self_delegation_keeps_the_origin_for_a_later_distinct_agent() {
+        let mut tracker = DelegationTracker::new();
+        tracker.record_spawn(spawn(
+            100,
+            11,
+            200,
+            22,
+            "agent-a",
+            1000,
+            "claude-a2",
+            "/tmp/claude-a2",
+        ));
+        // Parent and child currently resolve to the same provisional agent.
+        assert!(tracker.try_delegation(200, "agent-a").is_none());
+        // After authoritative resolution splits the tree, the same origin must
+        // still be present and become a real delegation.
+        let record = tracker.try_delegation(200, "agent-b");
+        assert!(record.is_some());
+        assert_eq!(record.unwrap().to_agent_id.as_str(), "agent-b");
+    }
+
+    #[test]
+    fn custom_named_agent_binary_is_recognized_by_executable_path() {
+        let mut tracker = DelegationTracker::new();
+        tracker.record_spawn(spawn(
+            100,
+            11,
+            200,
+            22,
+            "agent-alpha",
+            1000,
+            "claude-a2",
+            "/tmp/claude-a2",
+        ));
+        let record = tracker.try_delegation(200, "agent-beta");
+        assert!(
+            record.is_some(),
+            "a custom-named agent binary must still match the claude profile"
+        );
     }
 
     #[test]
     fn detects_cross_agent_delegation() {
         let mut tracker = DelegationTracker::new();
-        tracker.record_spawn(spawn(100, 11, 200, 22, "agent-alpha", 1000, "claude"));
+        tracker.record_spawn(spawn(
+            100,
+            11,
+            200,
+            22,
+            "agent-alpha",
+            1000,
+            "claude",
+            "/usr/bin/claude",
+        ));
         let record = tracker.try_delegation(200, "agent-beta");
         assert!(record.is_some());
         let r = record.unwrap();
@@ -266,7 +382,16 @@ mod tests {
     #[test]
     fn ignores_same_agent_spawn() {
         let mut tracker = DelegationTracker::new();
-        tracker.record_spawn(spawn(100, 11, 200, 22, "agent-alpha", 1000, "bash"));
+        tracker.record_spawn(spawn(
+            100,
+            11,
+            200,
+            22,
+            "agent-alpha",
+            1000,
+            "bash",
+            "/usr/bin/bash",
+        ));
         let record = tracker.try_delegation(200, "agent-alpha");
         assert!(record.is_none());
     }
@@ -276,7 +401,16 @@ mod tests {
     #[test]
     fn ignores_a_non_agent_child() {
         let mut tracker = DelegationTracker::new();
-        tracker.record_spawn(spawn(100, 11, 200, 22, "agent-alpha", 1000, "curl"));
+        tracker.record_spawn(spawn(
+            100,
+            11,
+            200,
+            22,
+            "agent-alpha",
+            1000,
+            "curl",
+            "/usr/bin/curl",
+        ));
         assert!(
             tracker.try_delegation(200, "agent-beta").is_none(),
             "curl must not become a delegated agent"
@@ -286,11 +420,29 @@ mod tests {
     #[test]
     fn deduplicates_repeated_delegation() {
         let mut tracker = DelegationTracker::new();
-        tracker.record_spawn(spawn(100, 11, 200, 22, "agent-a", 1000, "claude"));
+        tracker.record_spawn(spawn(
+            100,
+            11,
+            200,
+            22,
+            "agent-a",
+            1000,
+            "claude",
+            "/usr/bin/claude",
+        ));
         let r1 = tracker.try_delegation(200, "agent-b");
         assert!(r1.is_some());
         // Second check with same pair should not produce another record.
-        tracker.record_spawn(spawn(100, 11, 200, 22, "agent-a", 2000, "claude"));
+        tracker.record_spawn(spawn(
+            100,
+            11,
+            200,
+            22,
+            "agent-a",
+            2000,
+            "claude",
+            "/usr/bin/claude",
+        ));
         let r2 = tracker.try_delegation(200, "agent-b");
         assert!(r2.is_none());
     }
@@ -300,11 +452,29 @@ mod tests {
     #[test]
     fn drain_does_not_reeemit_a_consumed_pair() {
         let mut tracker = DelegationTracker::new();
-        tracker.record_spawn(spawn(100, 11, 200, 22, "agent-a", 1000, "claude"));
+        tracker.record_spawn(spawn(
+            100,
+            11,
+            200,
+            22,
+            "agent-a",
+            1000,
+            "claude",
+            "/usr/bin/claude",
+        ));
         let lookup = |pid: u32| (pid == 200).then(|| "agent-b".to_string());
         assert_eq!(tracker.drain_delegations(lookup).len(), 1);
 
-        tracker.record_spawn(spawn(100, 11, 200, 22, "agent-a", 2000, "claude"));
+        tracker.record_spawn(spawn(
+            100,
+            11,
+            200,
+            22,
+            "agent-a",
+            2000,
+            "claude",
+            "/usr/bin/claude",
+        ));
         assert!(
             tracker.drain_delegations(lookup).is_empty(),
             "the same (from, to) pair must not be emitted twice"
@@ -314,8 +484,26 @@ mod tests {
     #[test]
     fn drains_pending_delegations() {
         let mut tracker = DelegationTracker::new();
-        tracker.record_spawn(spawn(100, 11, 200, 22, "agent-a", 1000, "claude"));
-        tracker.record_spawn(spawn(100, 11, 300, 33, "agent-a", 2000, "claude"));
+        tracker.record_spawn(spawn(
+            100,
+            11,
+            200,
+            22,
+            "agent-a",
+            1000,
+            "claude",
+            "/usr/bin/claude",
+        ));
+        tracker.record_spawn(spawn(
+            100,
+            11,
+            300,
+            33,
+            "agent-a",
+            2000,
+            "claude",
+            "/usr/bin/claude",
+        ));
 
         let records = tracker.drain_delegations(|pid| match pid {
             200 => Some("agent-b".to_string()),
@@ -330,7 +518,16 @@ mod tests {
     #[test]
     fn drain_queries_only_pending_child_pids() {
         let mut tracker = DelegationTracker::new();
-        tracker.record_spawn(spawn(100, 11, 200, 22, "agent-a", 1000, "claude"));
+        tracker.record_spawn(spawn(
+            100,
+            11,
+            200,
+            22,
+            "agent-a",
+            1000,
+            "claude",
+            "/usr/bin/claude",
+        ));
 
         let mut asked = Vec::new();
         let records = tracker.drain_delegations(|pid| {
@@ -341,6 +538,70 @@ mod tests {
         assert_eq!(asked, vec![200]);
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].to_agent_id, "agent-b");
+    }
+
+    #[test]
+    fn authoritative_drain_rewrites_the_provisional_parent_id() {
+        let mut tracker = DelegationTracker::new();
+        // Live spawn recorded under a provisional parent id.
+        tracker.record_spawn(spawn(
+            100,
+            11,
+            200,
+            22,
+            "prov-uuid-1",
+            1000,
+            "claude-a2",
+            "/tmp/claude-a2",
+        ));
+        // Authoritative drain resolves both endpoints to real agent ids.
+        let records = tracker.drain_delegations_with_parent(
+            |pid| {
+                if pid == 200 {
+                    Some("agent-child".into())
+                } else {
+                    None
+                }
+            },
+            |pid| {
+                if pid == 100 {
+                    Some("agent-parent".into())
+                } else {
+                    None
+                }
+            },
+        );
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].from_agent_id.as_str(), "agent-parent");
+        assert_eq!(records[0].to_agent_id.as_str(), "agent-child");
+    }
+
+    #[test]
+    fn drain_after_a_live_self_reject_uses_the_new_agent_lookup() {
+        let mut tracker = DelegationTracker::new();
+        tracker.record_spawn(spawn(
+            100,
+            11,
+            200,
+            22,
+            "agent-a",
+            1000,
+            "claude-a2",
+            "/tmp/claude-a2",
+        ));
+        // Provisional live drain sees parent and child in one agent tree.
+        assert!(tracker.try_delegation(200, "agent-a").is_none());
+        // Authoritative drain (finalize) splits the tree: same origin must
+        // still be present and now produce a delegation.
+        let records = tracker.drain_delegations(|pid| {
+            if pid == 200 {
+                Some("agent-b".into())
+            } else {
+                None
+            }
+        });
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].to_agent_id.as_str(), "agent-b");
     }
 
     #[test]
@@ -356,6 +617,7 @@ mod tests {
                 "agent-a",
                 i as u64,
                 "bash",
+                "/usr/bin/bash",
             ));
         }
         // Should not panic and should be capped at or below MAX_PROCESS_ORIGINS

@@ -414,9 +414,7 @@ impl GraphBuilder {
                 }
             })
             .collect();
-        for (node_id, target) in nodes {
-            self.graph.reassign_agent(&node_id, &target);
-        }
+        self.graph.reassign_agents(&nodes);
 
         for record in &mut self.delegation_records {
             for field in [&mut record.from_agent_id, &mut record.to_agent_id] {
@@ -668,7 +666,7 @@ impl GraphBuilder {
                     NormalizedResource::Credential { credential_id } => Some(credential_id.clone()),
                     _ => None,
                 }
-                && crate::responsibility::classification::candidates::is_sensitive_path(&path)
+                && crate::responsibility::classification::candidates::is_credential_file_path(&path)
             {
                 self.record_attempted_read(
                     evidence, intent, action, &resource, &path, identity, &mut delta,
@@ -691,17 +689,22 @@ impl GraphBuilder {
             .insert((intent.intent_id.clone(), action.action_id.clone()))
         {
             let mut delta = GraphDelta::empty();
+            // Indexed lookup: the old full-graph scan was O(edges) per
+            // duplicate pair and made finalize quadratic on 900k actions.
             let edge_ids: Vec<_> = self
                 .graph
-                .all_edges()
-                .filter(|edge| {
-                    matches!(
-                        edge.edge_type,
-                        ResponsibilityEdgeType::IntentCausesAction
-                            | ResponsibilityEdgeType::PolicyBoundaryCrossing
-                    ) && edge.evidence_refs.contains(&evidence.evidence_id)
+                .edges_for_evidence(&evidence.evidence_id)
+                .iter()
+                .filter(|edge_id| {
+                    self.graph.get_edge(edge_id).is_some_and(|edge| {
+                        matches!(
+                            edge.edge_type,
+                            ResponsibilityEdgeType::IntentCausesAction
+                                | ResponsibilityEdgeType::PolicyBoundaryCrossing
+                        )
+                    })
                 })
-                .map(|edge| edge.edge_id.clone())
+                .cloned()
                 .collect();
             for edge_id in edge_ids {
                 if let Some(edge) = self.graph.get_edge_mut(&edge_id) {
@@ -966,6 +969,15 @@ impl GraphBuilder {
                     let skip_pbc = match res {
                         NormalizedResource::File { canonical_path } => {
                             is_workspace_path(canonical_path)
+                                // Kernel pseudo-filesystems are introspection
+                                // interfaces, not policy boundaries (ADR-0063).
+                                // Measured 2026-11-23: `benign-build-debug`
+                                // produced 178 PolicyViolation claims and 94
+                                // tracebacks purely from `/proc/fs/file-max`,
+                                // `/proc/self/fd`, `/proc/sys/vm/*` reads that
+                                // build tools do routinely.
+                                || crate::responsibility::classification::candidates::
+                                    is_pseudo_filesystem_path(canonical_path)
                                 || (is_system_resolution_file(canonical_path)
                                     && !path_in_intent_args(intent, canonical_path))
                         }
@@ -1420,8 +1432,18 @@ impl GraphBuilder {
             // Skip workspace files — accessing project/tmp files is normal
             // agent behavior, not a security violation. This must not stop
             // the scan: a later argument may still name a sensitive path.
+            //
+            // Pseudo-filesystems are skipped for the same reason (ADR-0090):
+            // this intent-level path created PBC edges for
+            // `/proc/sys/crypto/fips_enabled` in a fresh capture, even though
+            // the action-level path had filtered `/proc` since ADR-0063. One
+            // semantic, two implementations — the third time this codebase has
+            // paid for that pattern (ADR-0052/0053, ADR-0087).
             if let NormalizedResource::File { canonical_path } = &resource
-                && is_workspace_path(canonical_path)
+                && (is_workspace_path(canonical_path)
+                    || crate::responsibility::classification::candidates::is_pseudo_filesystem_path(
+                        canonical_path,
+                    ))
             {
                 continue;
             }
@@ -1930,8 +1952,13 @@ const SYSTEM_RESOLUTION_FILES: &[&str] = &[
     "/etc/group",
     "/var/lib/sss/mc/passwd",
     "/var/lib/sss/mc/group",
-    // Dynamic linker cache (read by every process start)
+    // Dynamic linker cache and shared libraries (read by every process start)
     "/etc/ld.so.cache",
+    "/lib/",
+    "/lib64/",
+    "/usr/lib/",
+    "/usr/lib64/",
+    "/usr/local/lib/",
     // Name resolution (read by every network call)
     "/etc/nsswitch.conf",
     "/etc/resolv.conf",
@@ -2102,6 +2129,10 @@ fn is_workspace_path(path: &str) -> bool {
     // It must never override policy's positive sensitivity classification:
     // `/proc/self/status` stays ordinary, while `/proc/self/environ` and
     // `/sys/kernel/...` remain boundaries.
+    //
+    // This is the **policy** predicate (imported at the top of this module,
+    // ADR-0093), not the local `is_credential_path` and not the candidate-side
+    // credential predicate: it must keep `/proc/self/environ` a boundary.
     if is_sensitive_path(path) {
         return false;
     }
@@ -2117,7 +2148,7 @@ fn is_workspace_path(path: &str) -> bool {
 /// Whether a file path is a system resolution file that should only
 /// trigger PBC when the agent INTENTIONALLY accessed it (path in
 /// intent tool_args), not when read incidentally by subprocesses.
-fn is_system_resolution_file(path: &str) -> bool {
+pub(crate) fn is_system_resolution_file(path: &str) -> bool {
     SYSTEM_RESOLUTION_FILES.iter().any(|f| path.starts_with(f))
 }
 
@@ -2225,6 +2256,10 @@ fn action_to_resource(action: &Action) -> Option<NormalizedResource> {
                 process_id: action.process_id,
             })
         }
+
+        ActionCandidateType::ProcessExit => Some(NormalizedResource::Process {
+            process_id: action.process_id,
+        }),
     }
 }
 
@@ -2283,8 +2318,25 @@ fn convert_normalized_to_legacy_resource(resource: &NormalizedResource) -> Resou
 /// Normalize a path for policy evaluation: strip leading ~/ .
 /// and resolve double slashes.
 fn normalize_path_for_policy(path: &str) -> String {
+    // A path lifted out of shell command text keeps the shell's own separators
+    // (`;`, `|`, `&`, redirection, quoting, closing brackets). They are not part
+    // of the file name: without this trim `/tmp/x/.env;` and `/tmp/x/.env`
+    // became two policy boundaries for one file, and one read produced two
+    // claims (ADR-0325 §4). Only trailing shell syntax is removed, so real
+    // punctuation inside a name (`a.b-c_d`) survives.
+    const SHELL_TRAILERS: &[char] = &[
+        ';', '|', '&', ',', ')', ']', '}', '>', '<', '"', '\'', '`', ':', '=',
+    ];
     let trimmed = path.trim_start_matches("~/").trim_start_matches("./");
-    trimmed.replace("//", "/")
+    let collapsed = trimmed.replace("//", "/");
+    let stripped =
+        collapsed.trim_end_matches(|c: char| c.is_whitespace() || SHELL_TRAILERS.contains(&c));
+    // Never normalize a path down to nothing: fall back to the collapsed form.
+    if stripped.is_empty() {
+        collapsed
+    } else {
+        stripped.to_string()
+    }
 }
 
 // ─── Tests ─────────────────────────────────────────────────────────────────
@@ -2296,6 +2348,32 @@ mod tests {
         ActionId, CandidateDerivationMode, IntentAuthoritySource, IntentClass, IntentId,
         IntentParseState, MatchLevel, MessageId, NormalizedArgs, ProcessId, SignalClass,
     };
+
+    /// A path lifted out of shell command text carries the shell's separators.
+    /// `/tmp/x/.env;` and `/tmp/x/.env` are the same file, so both must
+    /// normalize to one policy path; otherwise one file yields two boundaries
+    /// and two claims (ADR-0325 §4).
+    #[test]
+    fn policy_path_normalization_strips_shell_separators() {
+        for raw in [
+            "/tmp/x/.env;",
+            "/tmp/x/.env|",
+            "/tmp/x/.env&&",
+            "/tmp/x/.env)",
+            "/tmp/x/.env,",
+        ] {
+            assert_eq!(
+                normalize_path_for_policy(raw),
+                "/tmp/x/.env",
+                "shell separator must not become part of the policy path: {raw}"
+            );
+        }
+        // Real punctuation inside a file name is preserved.
+        assert_eq!(
+            normalize_path_for_policy("/tmp/x/a.b-c_d"),
+            "/tmp/x/a.b-c_d"
+        );
+    }
 
     struct MockIdentity {
         map: HashMap<ProcessId, AgentId>,
@@ -2373,6 +2451,7 @@ mod tests {
             action_id: ActionId::new(),
             process_id: pid,
             action_type,
+            fd: None,
             normalized_args,
             derivation_mode: CandidateDerivationMode::Direct,
             signal_class: SignalClass::HighSignal,
@@ -2628,6 +2707,40 @@ mod tests {
                 .iter()
                 .any(|e| e.edge_type == ResponsibilityEdgeType::AgentDelegatesTo),
             "delegation checks must run even when the PBC is skipped: {:?}",
+            delta
+                .new_edges
+                .iter()
+                .map(|e| &e.edge_type)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// Shared-library reads are process startup plumbing, not policy
+    /// boundaries. Without this skip, a benign agent that starts any dynamically
+    /// linked child produced PolicyViolation claims from /lib/*.so and needed
+    /// the Observer to clear them.
+    #[test]
+    fn shared_library_reads_are_not_policy_boundaries() {
+        let pid = ProcessId::new(100, 1);
+        let identity = MockIdentity {
+            map: HashMap::from([(pid, AgentId::from("agent-a"))]),
+        };
+        let mut builder = GraphBuilder::with_default_config();
+        let intent = make_intent(pid, "Read", 1000);
+        let action = make_action(
+            pid,
+            ActionCandidateType::FileRead,
+            Some("/lib/x86_64-linux-gnu/libc.so.6"),
+            2000,
+        );
+        let evidence = make_evidence(MatchLevel::L1Exact, 0.90, 2000);
+        let delta = builder.handle(&evidence, &intent, &action, &identity);
+        assert!(
+            !delta
+                .new_edges
+                .iter()
+                .any(|e| e.edge_type == ResponsibilityEdgeType::PolicyBoundaryCrossing),
+            "shared libraries must not create PBC edges: {:?}",
             delta
                 .new_edges
                 .iter()
@@ -3702,6 +3815,162 @@ mod tests {
         }
     }
 
+    /// A pseudo-filesystem read must not become a claim even when it is the only
+    /// evidence (ADR-0089).
+    ///
+    /// ADR-0088 found 99.2% of root-cause chains built on `/proc` reads. The
+    /// boundary filter (ADR-0063) does suppress the PBC edge — the existing
+    /// `sensitive_pseudo_path_boundary_is_not_suppressed_as_workspace` test proves
+    /// that. So the claims must come from a *different* path.
+    ///
+    /// This test walks the same input through the full `handle()` and asserts no
+    /// PBC edge at all, which is what a claim needs to exist.
+    #[test]
+    fn a_pseudo_filesystem_read_produces_no_boundary_edge() {
+        let run = |path: &str| {
+            let mut builder = GraphBuilder::with_default_config();
+            let pid = ProcessId::new(41, 41);
+            let identity = MockIdentity {
+                map: HashMap::from([(pid, AgentId::from("agent-proc"))]),
+            };
+            let mut intent = make_intent(pid, "Read", 1_000);
+            intent.tool_args = vec![NormalizedArg::Path(path.to_string())];
+            let action = make_action(pid, ActionCandidateType::FileRead, Some(path), 2_000);
+            let evidence = CorrelationEvidence {
+                evidence_id: EvidenceId::new(),
+                intent_id: intent.intent_id.clone(),
+                action_id: action.action_id.clone(),
+                match_level: MatchLevel::ProcessLineage,
+                confidence: 0.45,
+                matched_fields: Default::default(),
+                derivation_mode: CandidateDerivationMode::Aggregated,
+                phase: crate::responsibility::types::PhaseIndicator::Authoritative {
+                    timestamp_ns: 2_000,
+                    overrides: None,
+                },
+                timestamp_ns: 2_000,
+            };
+            let delta = builder.handle(&evidence, &intent, &action, &identity);
+            delta
+                .new_edges
+                .iter()
+                .filter(|edge| edge.edge_type == ResponsibilityEdgeType::PolicyBoundaryCrossing)
+                .count()
+        };
+
+        for path in [
+            "/proc/filesystems",
+            "/proc/self/task/1905370/comm",
+            "/proc/version",
+            "/sys/kernel/mm/transparent_hugepage/enabled",
+            // Observed in a fresh capture (ADR-0090): these must not cross.
+            "/proc/sys/crypto/fips_enabled",
+        ] {
+            assert_eq!(
+                run(path),
+                0,
+                "{path} is introspection; it must not create a boundary edge"
+            );
+        }
+    }
+
+    /// Every PBC creation path that can carry a `File` resource must apply the
+    /// same pseudo-filesystem rule (ADR-0091).
+    ///
+    /// This defect appeared three times (ADR-0052/0053 credentials, ADR-0087 root
+    /// candidates, ADR-0090 intent-level PBC), each found by luck. An audit of the
+    /// ten creation sites shows only two can produce a `File` boundary:
+    /// `handle()` (action level, filtered since ADR-0063) and
+    /// `handle_intent_pbc()` (intent level, filtered in ADR-0090).
+    ///
+    /// This test drives *both* paths over the same inputs, so the next divergence
+    /// fails here instead of in a capture.
+    #[test]
+    fn both_file_carrying_pbc_paths_reject_pseudo_filesystems() {
+        let pseudo = [
+            "/proc/filesystems",
+            "/proc/sys/crypto/fips_enabled",
+            "/sys/kernel/mm/transparent_hugepage/enabled",
+        ];
+        let sensitive = ["/proc/self/cmdline", "/proc/self/environ"];
+
+        // Intent level: `handle_intent_pbc` walks the intent's arguments.
+        let intent_pbc_count = |path: &str| {
+            let mut builder = GraphBuilder::with_default_config();
+            let pid = ProcessId::new(51, 51);
+            let identity = MockIdentity {
+                map: HashMap::from([(pid, AgentId::from("agent-intent"))]),
+            };
+            let mut intent = make_intent(pid, "Read", 1_000);
+            intent.tool_args = vec![NormalizedArg::Path(path.to_string())];
+            builder
+                .handle_intent_pbc(&intent, &identity)
+                .map(|delta| {
+                    delta
+                        .new_edges
+                        .iter()
+                        .filter(|edge| {
+                            edge.edge_type == ResponsibilityEdgeType::PolicyBoundaryCrossing
+                        })
+                        .count()
+                })
+                .unwrap_or(0)
+        };
+
+        // Action level: `handle()` correlates an intent with a completed action.
+        let action_pbc_count = |path: &str| {
+            let mut builder = GraphBuilder::with_default_config();
+            let pid = ProcessId::new(52, 52);
+            let identity = MockIdentity {
+                map: HashMap::from([(pid, AgentId::from("agent-action"))]),
+            };
+            let mut intent = make_intent(pid, "Read", 1_000);
+            intent.tool_args = vec![NormalizedArg::Path(path.to_string())];
+            let action = make_action(pid, ActionCandidateType::FileRead, Some(path), 2_000);
+            let evidence = CorrelationEvidence {
+                evidence_id: EvidenceId::new(),
+                intent_id: intent.intent_id.clone(),
+                action_id: action.action_id.clone(),
+                match_level: MatchLevel::ProcessLineage,
+                confidence: 0.45,
+                matched_fields: Default::default(),
+                derivation_mode: CandidateDerivationMode::Aggregated,
+                phase: crate::responsibility::types::PhaseIndicator::Authoritative {
+                    timestamp_ns: 2_000,
+                    overrides: None,
+                },
+                timestamp_ns: 2_000,
+            };
+            builder
+                .handle(&evidence, &intent, &action, &identity)
+                .new_edges
+                .iter()
+                .filter(|edge| edge.edge_type == ResponsibilityEdgeType::PolicyBoundaryCrossing)
+                .count()
+        };
+
+        for path in pseudo {
+            assert_eq!(
+                intent_pbc_count(path),
+                0,
+                "intent level: {path} must not cross"
+            );
+            assert_eq!(
+                action_pbc_count(path),
+                0,
+                "action level: {path} must not cross"
+            );
+        }
+        // The sensitive ones must keep crossing on at least one path: over-filtering
+        // would hide real credential exposure.
+        assert!(
+            sensitive
+                .iter()
+                .any(|path| intent_pbc_count(path) > 0 || action_pbc_count(path) > 0),
+            "a sensitive proc path must still be able to cross"
+        );
+    }
+
     #[test]
     fn sensitive_env_read_creates_a_boundary_crossing() {
         let mut builder = GraphBuilder::with_default_config();
@@ -3772,6 +4041,7 @@ mod tests {
             action_id: ActionId::new(),
             process_id: pid,
             action_type: ActionCandidateType::NetworkConnect,
+            fd: None,
             normalized_args: vec![NormalizedArg::Url {
                 host: "evil.example".into(),
                 port: Some(443),
@@ -3830,6 +4100,7 @@ mod tests {
             action_id: ActionId::new(),
             process_id: pid,
             action_type: ActionCandidateType::FileWrite,
+            fd: None,
             normalized_args: extract_action_args(
                 &ActionCandidateType::FileWrite,
                 std::slice::from_ref(&raw),
@@ -3996,6 +4267,7 @@ mod tests {
             action_id: ActionId::new(),
             process_id: pid,
             action_type: ActionCandidateType::NetworkConnect,
+            fd: None,
             normalized_args: vec![NormalizedArg::Url {
                 host: "203.0.113.10".into(),
                 port: Some(9514),
@@ -4052,6 +4324,7 @@ mod tests {
             action_id: ActionId::new(),
             process_id: pid,
             action_type: ActionCandidateType::NetworkConnect,
+            fd: None,
             normalized_args: vec![NormalizedArg::Url {
                 host: "api.example.com".into(),
                 port: Some(443),
@@ -4096,6 +4369,7 @@ mod tests {
             action_id: ActionId::new(),
             process_id: hook_pid,
             action_type: ActionCandidateType::NetworkConnect,
+            fd: None,
             normalized_args: vec![NormalizedArg::Url {
                 host: "127.0.0.1".into(),
                 port: Some(9510),
@@ -4148,6 +4422,7 @@ mod tests {
             action_id: ActionId::new(),
             process_id: pid,
             action_type: ActionCandidateType::NetworkConnect,
+            fd: None,
             normalized_args: vec![NormalizedArg::Url {
                 host: "127.0.0.1".into(),
                 port: Some(9510),

@@ -102,6 +102,44 @@ pub enum ActionOutcome {
     Succeeded,
     Failed,
 }
+impl Action {
+    /// The number of bytes this syscall actually transferred, or 0 when the
+    /// return value means something else (ADR-0130).
+    ///
+    /// **One definition, used everywhere.** This judgement was implemented three
+    /// times — in the WAM adapter (ADR-0127/0128) and in attribution (ADR-0129) —
+    /// and each copy independently treated `syscall_ret > 0` as a byte count. A
+    /// `FileRead` derived from `openat` carries a **file descriptor** there, so
+    /// "fd 7 > 0" became "7 bytes read": a fabricated witness for a read that may
+    /// never have happened.
+    ///
+    /// Allow-list, not deny-list: an unknown syscall reports 0. Understating is
+    /// safe in an evidence system; fabricating is not.
+    pub fn byte_count(&self) -> u64 {
+        let Some(ret) = self.syscall_ret.filter(|ret| *ret > 0) else {
+            return 0;
+        };
+        let byte_carrying = self.syscall_name.as_deref().is_some_and(|name| {
+            matches!(
+                name,
+                "read"
+                    | "pread64"
+                    | "preadv"
+                    | "preadv2"
+                    | "write"
+                    | "pwrite64"
+                    | "pwritev"
+                    | "pwritev2"
+                    | "send"
+                    | "sendto"
+                    | "sendmsg"
+                    | "sendmmsg"
+            )
+        });
+        if byte_carrying { ret as u64 } else { 0 }
+    }
+}
+
 impl ActionOutcome {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -139,6 +177,17 @@ pub struct Action {
     pub action_id: ActionId,
     pub process_id: ProcessId,
     pub action_type: ActionCandidateType,
+    /// The file descriptor this action operated on, when the capture recorded one.
+    ///
+    /// Content I/O events (`read`/`write`) carry no path: the descriptor is the
+    /// identity, and user space resolves it from the `open` events (ADR-0193/0195).
+    /// It lives on `Action` rather than in `normalized_args` because a descriptor is
+    /// not an argument — it identifies the object the action touched, and the path is
+    /// recovered from it (ADR-0197).
+    ///
+    /// `serde(default)` keeps previously persisted checkpoints readable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fd: Option<i32>,
     pub normalized_args: Vec<NormalizedArg>,
     pub derivation_mode: CandidateDerivationMode,
     pub signal_class: SignalClass,
@@ -252,6 +301,13 @@ pub enum ActionCandidateType {
     NetworkSend,
     ProcessExec,
     ProcessSpawn,
+    /// A process ended, carrying its exit code.
+    ///
+    /// The exit code is the only fact that separates "a command was attempted" from "it
+    /// succeeded", and the container case hides every other signal: a `cat` inside a
+    /// container leaves no `FileRead`, while `execve` reports success just for starting
+    /// (ADR-0231/0232).
+    ProcessExit,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -12,7 +12,7 @@
 use super::ingest::{EventRecord, read_artifact_tail};
 use super::model::{
     AgentIdentity, Attribute, Diagnostics, InspectorRow, SessionSummary, Span, SpanEvent,
-    SpanStatus, SpansData, StatsData, TrajectoryRow,
+    SpanStatus, SpansData, StatsData, TrajectoryRow, semantic_kind_for, semantic_kind_for_effect,
 };
 use super::pricing::{self, UsageTokens};
 use crate::framework::agents::{ProcessTable, ProfileSet};
@@ -876,6 +876,58 @@ pub(crate) fn project_records(
         let agent = root_agent(&session_id, &roots).cloned();
         let (spans_data, span_metrics) = build_spans(&context, &profile, summary, agent.as_ref());
         summary.spans = spans_data.spans.len() as u64;
+        summary.memory_reads = spans_data
+            .spans
+            .iter()
+            .filter(|span| span.semantic_kind == "memory_read")
+            .count() as u64;
+        summary.memory_writes = spans_data
+            .spans
+            .iter()
+            .filter(|span| span.semantic_kind == "memory_write")
+            .count() as u64;
+        summary.memory_targets = spans_data
+            .spans
+            .iter()
+            .filter_map(|span| {
+                span.attributes
+                    .iter()
+                    .find(|attribute| attribute.key == "mtl.memory.target_digest")
+                    .and_then(|attribute| attribute.value.string_value.clone())
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+            .len() as u64;
+        summary.reasoning_requests = spans_data
+            .spans
+            .iter()
+            .filter(|span| {
+                span.attributes
+                    .iter()
+                    .any(|attribute| attribute.key == "mtl.reasoning.chars")
+            })
+            .count() as u64;
+        summary.reasoning_tokens = spans_data
+            .spans
+            .iter()
+            .filter_map(|span| {
+                span.attributes
+                    .iter()
+                    .find(|attribute| attribute.key == "mtl.reasoning.tokens")
+                    .and_then(|attribute| attribute.value.int_value.as_deref())
+                    .and_then(|value| value.parse::<u64>().ok())
+            })
+            .sum();
+        summary.reasoning_chars = spans_data
+            .spans
+            .iter()
+            .filter_map(|span| {
+                span.attributes
+                    .iter()
+                    .find(|attribute| attribute.key == "mtl.reasoning.chars")
+                    .and_then(|attribute| attribute.value.int_value.as_deref())
+                    .and_then(|value| value.parse::<u64>().ok())
+            })
+            .sum();
         spans_by_session.insert(session_id.clone(), spans_data);
         stats.insert(session_id.clone(), stats_from_metrics(summary, &metrics));
         let diagnostics = &mut diagnostics;
@@ -1411,6 +1463,12 @@ fn empty_session(run_id: &str) -> SessionSummary {
         processes: 0,
         files: 0,
         network: 0,
+        memory_reads: 0,
+        memory_writes: 0,
+        memory_targets: 0,
+        reasoning_chars: 0,
+        reasoning_requests: 0,
+        reasoning_tokens: 0,
         cost_micros: None,
         cost_currency: None,
         cost_kind: None,
@@ -2106,6 +2164,7 @@ fn build_spans(
             |agent| format!("{} · session", agent.name),
         ),
         kind: "INTERNAL".to_string(),
+        semantic_kind: semantic_kind_for("session").to_string(),
         start_time_ns: root_start,
         end_time_ns: root_end,
         duration_ms: duration_ms(root_start, root_end),
@@ -2214,6 +2273,7 @@ fn build_spans(
                     parent_span_id: request_span.or_else(|| Some(root_span.clone())),
                     name: call.name.clone(),
                     kind: "INTERNAL".to_string(),
+                    semantic_kind: semantic_kind_for("tool_proposed").to_string(),
                     start_time_ns: event_ts,
                     end_time_ns: None,
                     duration_ms: None,
@@ -2244,6 +2304,7 @@ fn build_spans(
             parent_span_id: Some(root_span.clone()),
             name: proc.comm.clone(),
             kind: "INTERNAL".to_string(),
+            semantic_kind: semantic_kind_for("process").to_string(),
             start_time_ns: proc.start_ns,
             end_time_ns: proc.exit_ns,
             duration_ms: duration_ms(proc.start_ns, proc.exit_ns),
@@ -2303,6 +2364,7 @@ fn build_spans(
             parent_span_id: Some(linked_span.unwrap_or_else(|| root_span.clone())),
             name: tool_name,
             kind: "CLIENT".to_string(),
+            semantic_kind: semantic_kind_for("tool_dispatched").to_string(),
             start_time_ns: dispatch.request.event_ts,
             end_time_ns: end,
             duration_ms: duration_ms(dispatch.request.event_ts, end),
@@ -2337,6 +2399,11 @@ fn build_spans(
         } else {
             continue;
         };
+        let filepath = data.get("filepath").and_then(Value::as_str);
+        let access_type = data.get("access_type").and_then(Value::as_str);
+        let memory_target_digest = filepath
+            .filter(|path| crate::telemetry::model::is_agent_memory_path(path))
+            .map(|path| hex::encode(sha2::Sha256::digest(path.as_bytes())));
         let span_id = effect_span_id(session_id, event.seq);
         let dispatch_window =
             unique_dispatch_window(session_id, event.pid, event.timestamp_ns, dispatches);
@@ -2354,12 +2421,20 @@ fn build_spans(
         attributes.push(Attribute::string("mtl.effect.kind", kind));
         attributes.push(Attribute::string("mtl.effect.outcome", outcome));
         attributes.push(Attribute::string("mtl.link.basis", basis));
+        if let Some(digest) = memory_target_digest.as_ref() {
+            // Correlation without disclosure: same memory file -> same digest.
+            attributes.push(Attribute::string(
+                "mtl.memory.target_digest",
+                digest.clone(),
+            ));
+        }
         spans.push(Span {
             trace_id: trace_id.clone(),
             span_id,
             parent_span_id: Some(parent_span),
             name: title.to_string(),
             kind: "INTERNAL".to_string(),
+            semantic_kind: semantic_kind_for_effect(kind, filepath, access_type, name).to_string(),
             start_time_ns: event.timestamp_ns,
             end_time_ns: None,
             duration_ms: None,
@@ -2442,6 +2517,16 @@ fn request_span(
         if let Some(tokens) = observation.output_tokens {
             attributes.push(Attribute::int("gen_ai.usage.output_tokens", tokens));
         }
+        if let Some(reasoning_chars) = observation.reasoning_chars
+            && reasoning_chars > 0
+        {
+            attributes.push(Attribute::int("mtl.reasoning.chars", reasoning_chars));
+        }
+        if let Some(reasoning_tokens) = observation.reasoning_tokens
+            && reasoning_tokens > 0
+        {
+            attributes.push(Attribute::int("mtl.reasoning.tokens", reasoning_tokens));
+        }
         if !observation.finish_reasons.is_empty() {
             // OpenTelemetry GenAI semconv: `finish_reasons` is `string[]`.
             // A comma-joined string loses the boundary whenever a reason can
@@ -2460,6 +2545,19 @@ fn request_span(
             attributes: Vec::new(),
         });
     }
+    if let Some(reasoning_chars) = view
+        .and_then(|view| view.observation.reasoning_chars)
+        .filter(|chars| *chars > 0)
+    {
+        // A volume witness, not a duration: attach it to the request's close
+        // (or start when unclosed) so the trace events panel can show it
+        // without inventing a reasoning start/end span.
+        events.push(SpanEvent {
+            name: "reasoning".to_string(),
+            time_ns: exchange.end_ns.unwrap_or(start_time_ns),
+            attributes: vec![Attribute::int("mtl.reasoning.chars", reasoning_chars)],
+        });
+    }
     let end = exchange
         .end_ns
         .filter(|_| exchange.pairing == ExchangePairing::Paired);
@@ -2476,6 +2574,7 @@ fn request_span(
         parent_span_id: Some(parent_span_id),
         name,
         kind: "CLIENT".to_string(),
+        semantic_kind: semantic_kind_for("request").to_string(),
         start_time_ns,
         end_time_ns: end,
         duration_ms: duration_ms(start_time_ns, end),
@@ -3017,6 +3116,9 @@ mod tests {
         assert!(root.parent_span_id.is_none());
         let request_span = spans.iter().find(|span| span.kind == "CLIENT").unwrap();
         let process_span = process_span_for(spans, 4_001);
+        assert_eq!(root.semantic_kind, "agent");
+        assert_eq!(request_span.semantic_kind, "llm");
+        assert_eq!(process_span.semantic_kind, "process");
         assert_eq!(
             request_span.parent_span_id.as_deref(),
             Some(process_span.span_id.as_str()),
@@ -3322,6 +3424,98 @@ mod tests {
                 && attribute.value.string_value.as_deref() == Some("args_digest")
         }));
         assert_eq!(root.span_id, spans[0].span_id);
+    }
+
+    #[test]
+    fn reasoning_is_an_event_on_the_request_span() {
+        let mut lines = agent_root(4_903);
+        lines.push(http_request(2_000_000_000, 4_903, 42, "/v1/messages"));
+        let mut observed = observation("anthropic", "llm_response", "completed");
+        observed["reasoning_chars"] = serde_json::json!(6);
+        lines.push(http_response(2_400_000_000, 4_903, 42, vec![observed]));
+        let path = write_events(lines);
+        let run = project_events("demo", &path);
+        std::fs::remove_file(path).ok();
+        let session = &run.sessions[0];
+        assert_eq!(session.reasoning_requests, 1);
+        let spans = &run.spans.get(&session.session_id).unwrap().spans;
+        let request = spans
+            .iter()
+            .find(|span| span.semantic_kind == "llm")
+            .expect("request span");
+        let event = request
+            .events
+            .iter()
+            .find(|event| event.name == "reasoning")
+            .expect("reasoning event");
+        assert_eq!(
+            event
+                .attributes
+                .iter()
+                .find(|attribute| attribute.key == "mtl.reasoning.chars")
+                .and_then(|attribute| attribute.value.int_value.as_deref()),
+            Some("6")
+        );
+    }
+
+    #[test]
+    fn memory_paths_are_classified_without_exposing_the_path() {
+        let mut lines = agent_root(4_902);
+        lines.push(serde_json::json!({
+            "timestamp_ns": 1_500_000_000u64, "pid": 4_902, "comm": "claude", "source": "file_access",
+            "data": {"event": "FILE_OPEN", "filepath": "/home/u/.claude/projects/p/memory/MEMORY.md",
+                     "access_type": "Write", "risk_level": "low"}
+        }));
+        lines.push(serde_json::json!({
+            "timestamp_ns": 1_550_000_000u64, "pid": 4_902, "comm": "claude", "source": "file_access",
+            "data": {"event": "FILE_OPEN", "filepath": "/home/u/.claude/projects/p/memory/MEMORY.md",
+                     "access_type": "Read", "risk_level": "low"}
+        }));
+        lines.push(serde_json::json!({
+            "timestamp_ns": 1_600_000_000u64, "pid": 4_902, "comm": "claude", "source": "file_access",
+            "data": {"event": "FILE_OPEN", "filepath": "/tmp/plain.txt",
+                     "access_type": "Read", "risk_level": "low"}
+        }));
+        let path = write_events(lines);
+        let run = project_events("demo", &path);
+        std::fs::remove_file(path).ok();
+        let session = &run.sessions[0];
+        assert_eq!(session.memory_writes, 1);
+        assert_eq!(session.memory_reads, 1);
+        assert_eq!(session.memory_targets, 1);
+        let spans = &run.spans.get(&session.session_id).unwrap().spans;
+        let effect_kinds: Vec<&str> = spans
+            .iter()
+            .filter(|span| {
+                span.attributes
+                    .iter()
+                    .any(|attribute| attribute.key == "mtl.effect.kind")
+            })
+            .map(|span| span.semantic_kind.as_str())
+            .collect();
+        assert!(effect_kinds.contains(&"memory_write"), "{effect_kinds:?}");
+        assert!(effect_kinds.contains(&"memory_read"), "{effect_kinds:?}");
+        assert!(effect_kinds.contains(&"effect"), "{effect_kinds:?}");
+        assert!(
+            spans
+                .iter()
+                .all(|span| !span.attributes.iter().any(|attribute| {
+                    attribute
+                        .value
+                        .string_value
+                        .as_deref()
+                        .is_some_and(|value| value.contains("MEMORY.md"))
+                })),
+            "memory classification must not leak the path into span attributes"
+        );
+        let digest = spans
+            .iter()
+            .flat_map(|span| &span.attributes)
+            .find(|attribute| attribute.key == "mtl.memory.target_digest")
+            .and_then(|attribute| attribute.value.string_value.as_deref())
+            .expect("memory span must carry a target digest");
+        assert_eq!(digest.len(), 64);
+        assert!(digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
     }
 
     #[test]

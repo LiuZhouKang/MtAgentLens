@@ -1193,7 +1193,7 @@ const ARCHIVED_EVENTS_RUN = {
     correlation_evidence: false,
     evaluation: false,
   },
-  final_verdict: 'ok',
+  final_verdict: { decision: 'ok', severity: null, authority: null, alert_id: null },
 };
 
 const ARCHIVED_NO_EVENTS_RUN = {

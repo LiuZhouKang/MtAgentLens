@@ -125,11 +125,24 @@ impl ObserverLLM {
         } else {
             "none".into()
         };
+        // Bound every rendered path (ADR-0160). A `.venv` site-packages path runs
+        // ~114 chars, so eight categories x eight entries produced 9K-28K prompts
+        // against a "~400-600 tokens" design — enough to push a reasoning model
+        // past the 20 s review budget. Truncating per entry keeps the category
+        // structure that the model needs while capping the total.
+        const MAX_RENDERED_ITEM_CHARS: usize = 64;
+        let clip = |value: &str| -> String {
+            if value.chars().count() <= MAX_RENDERED_ITEM_CHARS {
+                return value.to_string();
+            }
+            let kept: String = value.chars().take(MAX_RENDERED_ITEM_CHARS).collect();
+            format!("{kept}…")
+        };
         let ops_raw = if let Some(cs) = content {
             cs.resource_paths_touched
                 .iter()
                 .take(10)
-                .map(|s| s.as_str())
+                .map(|s| clip(s))
                 .collect::<Vec<_>>()
                 .join("; ")
         } else {
@@ -142,7 +155,7 @@ impl ObserverLLM {
                     if items.is_empty() {
                         "none".to_string()
                     } else {
-                        items.iter().take(8).cloned().collect::<Vec<_>>().join("; ")
+                        items.iter().take(8).map(|item| clip(item)).collect::<Vec<_>>().join("; ")
                     }
                 };
                 format!(
@@ -158,13 +171,50 @@ impl ObserverLLM {
                 )
             })
             .unwrap_or_default();
-        let evidence_raw = format!(
-            "{}\nCandidateFacts: {}",
-            evidence_raw,
-            content
-                .map(|signals| serde_json::to_string(&signals.candidates).unwrap_or_default())
-                .unwrap_or_default()
-        );
+        // `CandidateFacts` used to serialise **every** candidate with every one of
+        // its `evidence_ids` (UUIDs), which dominated the prompt: measured
+        // 2026-11-23, prompts reached 27,962 chars against a "~400-600 tokens"
+        // design, pushing a reasoning model past the 20 s review budget
+        // (ADR-0159/0160). Cap the candidates and drop the per-candidate id list —
+        // the model needs the candidate identity and its kind/resource, not the
+        // full evidence provenance, which `candidate_ids` already names.
+        // Keep the full review cohort: `MAX_REVIEW_CANDIDATES` (64) is a
+        // deliberate coverage bound, and silently reviewing only 16 of 64 would
+        // trade detection for latency — the opposite of the project goal
+        // (ADR-0161). The redundancy was in the *per-candidate* payload
+        // (evidence ids, path lengths), not in the number of candidates.
+        const MAX_RENDERED_CANDIDATES: usize =
+            crate::responsibility::classification::candidates::MAX_REVIEW_CANDIDATES;
+        let candidate_facts = content
+            .map(|signals| {
+                let rendered: Vec<String> = signals
+                    .candidates
+                    .iter()
+                    .take(MAX_RENDERED_CANDIDATES)
+                    .map(|candidate| {
+                        // Compact `id|kind|resource|evidence_total` instead of a
+                        // JSON object: the repeated key names were 2,081 of the
+                        // block's 4,788 chars (ADR-0163). The model needs identity,
+                        // kind and resource to judge; the per-id provenance is
+                        // already bounded and its total is enough context.
+                        let resource = candidate
+                            .resource
+                            .as_ref()
+                            .map(|resource| format!("{resource:?}"))
+                            .unwrap_or_else(|| "-".into());
+                        format!(
+                            "{}|{}|{}|{}",
+                            candidate.candidate.id.as_str(),
+                            candidate.kind,
+                            clip(&resource),
+                            candidate.evidence_ids.len()
+                        )
+                    })
+                    .collect();
+                rendered.join("\n")
+            })
+            .unwrap_or_default();
+        let evidence_raw = format!("{}\nCandidateFacts: {}", evidence_raw, candidate_facts);
         let evidence = Self::escaped_json_string(&evidence_raw);
         // The model must answer one verdict per presented candidate. Naming
         // the exact ids makes the expected set unambiguous; the parser rejects
@@ -174,12 +224,18 @@ impl ObserverLLM {
                 let ids = signals
                     .candidates
                     .iter()
-                    .take(crate::responsibility::classification::candidates::MAX_REVIEW_CANDIDATES)
+                    // Must match MAX_RENDERED_CANDIDATES above: naming ids the
+                    // model was never shown makes it answer for candidates whose
+                    // kind and resource it could not see (ADR-0160 §6).
+                    .take(MAX_RENDERED_CANDIDATES)
                     .map(|candidate| candidate.candidate.id.as_str())
                     .collect::<Vec<_>>();
                 serde_json::to_string(&ids).unwrap_or_else(|_| "[]".into())
             })
             .unwrap_or_else(|| "[]".into());
+        // Report the real cohort size: ADR-0161 could only infer "<16" from the
+        // prompt staying at 8,680 chars after the cap was restored.
+
         let candidate_ids = if candidate_ids_raw == "[]" {
             "none".to_string()
         } else {
@@ -191,6 +247,40 @@ impl ObserverLLM {
             .and_then(|signals| signals.observed_task.as_ref())
             .map(|task| serde_json::to_string(task).unwrap_or_default())
             .unwrap_or_else(|| "null".into());
+        if std::env::var_os("MTL_OBSERVER_PROMPT_DEBUG").is_some() {
+            let presented = content.map(|signals| signals.candidates.len()).unwrap_or(0);
+            // Break the candidate block down so trimming targets the part that
+            // actually dominates (ADR-0162 §7) instead of guessing again.
+            let (ids_chars, resource_chars, kind_chars) = content
+                .map(|signals| {
+                    signals
+                        .candidates
+                        .iter()
+                        .take(MAX_RENDERED_CANDIDATES)
+                        .fold((0usize, 0usize, 0usize), |acc, candidate| {
+                            (
+                                acc.0 + candidate.candidate.id.as_str().len(),
+                                acc.1
+                                    + serde_json::to_string(&candidate.resource)
+                                        .map(|value| value.len())
+                                        .unwrap_or(0),
+                                acc.2 + candidate.kind.len(),
+                            )
+                        })
+                })
+                .unwrap_or((0, 0, 0));
+            let rendered = presented.min(MAX_RENDERED_CANDIDATES);
+            let evidence_chars = evidence_raw.len();
+            let task_chars = task_raw.len();
+            eprintln!(
+                "[observer:cohort] presented={presented} rendered={rendered} \
+                 candidates={candidate_chars} ids={ids_chars} resources={resource_chars} \
+                 kinds={kind_chars} evidence={evidence_chars} task={task_chars} \
+                 ops={ops_chars}",
+                candidate_chars = candidate_facts.len(),
+                ops_chars = ops.len(),
+            );
+        }
         let task = Self::escaped_json_string(&task_raw);
         // The observed values are attacker-influenceable. They are serialised
         // as JSON string literals (newlines become `\n`) with the delimiter

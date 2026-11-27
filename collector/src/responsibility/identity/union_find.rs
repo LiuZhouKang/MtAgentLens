@@ -661,6 +661,37 @@ pub(crate) fn run_authoritative_resolution_with_policy(
         seed_set.extend(processes.iter().copied());
     }
 
+    // Channel participants are seeds too (ADR-0046).
+    //
+    // `tls_participants` covers only TLS. An agent on a Unix-socket model
+    // gateway or a stdio MCP bridge uses a channel this map records, and it is
+    // exactly as much a transport witness as a TLS session: two processes on
+    // one channel are one conversation. Without this the transport — not the
+    // evidence — decided whether the agent was observable.
+    for processes in snapshot.channel_participants.values() {
+        seed_set.extend(processes.iter().copied());
+    }
+
+    // The agent process boundary is a transport-independent seed.
+    //
+    // Seeding only from TLS / conversation ids / delegation endpoints made the
+    // identity layer depend on the *transport*: an agent talking to a plain-HTTP
+    // model gateway (the local magpie gateway on `http://127.0.0.1:3425`)
+    // produced no TLS session, so it never became a component, the graph was
+    // never built and the whole decision layer was unreachable (measured
+    // 2026-11-23: 60/60 benign captures with `["no_observations", ...]`).
+    //
+    // `comm`/`exe` is what the operator configures to define the agent boundary
+    // (`MTAGENTLENS_AGENT_COMMS` / `_EXE`), and `is_agent_process_with_policy`
+    // already answers it without touching the transport. Using it as a seed does
+    // not weaken the discipline: it is a *positive* observation of the process
+    // the operator declared to be the agent, not an inference from proximity.
+    for process_id in snapshot.processes.keys() {
+        if is_agent_process_with_policy(*process_id, snapshot, policy) {
+            seed_set.insert(*process_id);
+        }
+    }
+
     // Observed delegation endpoints must be seeds before S2/S3: a child
     // without TLS would otherwise look like a tool child and be merged.
     // Endpoints absent from the frozen snapshot are not fabricated.
@@ -741,6 +772,47 @@ pub(crate) fn run_authoritative_resolution_with_policy(
         // each carry their own session id but happen to reuse one socket are
         // different agents; merging them on the socket alone is a false merge
         // (E5 topology T4). Union only mutually compatible members.
+        for left in 0..indices.len() {
+            for right in (left + 1)..indices.len() {
+                let left_process = seed_processes[indices[left]];
+                let right_process = seed_processes[indices[right]];
+                let left_conversations = snapshot.conversations_for_process(left_process);
+                let right_conversations = snapshot.conversations_for_process(right_process);
+                let disjoint = !left_conversations.is_empty()
+                    && !right_conversations.is_empty()
+                    && !left_conversations
+                        .iter()
+                        .any(|conversation| right_conversations.contains(conversation));
+                if disjoint {
+                    continue;
+                }
+                uf.union_with_constraints(indices[left], indices[right], &prohibited_pairs);
+            }
+        }
+    }
+
+    // ── Step 2a: S2' merge (shared channel, ADR-0046) ──────────────
+    // The same discipline as TLS sharing, applied to every modelled transport:
+    // two processes on one Unix socket / loopback connection / stdio pipe are
+    // one conversation. Conversation evidence still outranks a shared
+    // connection, so two actors that each carry their own session id and merely
+    // reuse one socket are never merged (the E5-T4 false-merge rule).
+    let mut channel_to_seeds: HashMap<crate::responsibility::types::ChannelId, Vec<usize>> =
+        HashMap::new();
+    for (i, process_id) in seed_processes.iter().enumerate() {
+        for (channel, participants) in &snapshot.channel_participants {
+            if participants.contains(process_id) {
+                channel_to_seeds.entry(channel.clone()).or_default().push(i);
+            }
+        }
+    }
+    let mut channel_groups: Vec<(&crate::responsibility::types::ChannelId, &Vec<usize>)> =
+        channel_to_seeds.iter().collect();
+    channel_groups.sort_by(|left, right| left.0.as_str().cmp(right.0.as_str()));
+    for (_, indices) in channel_groups {
+        if indices.len() < 2 {
+            continue;
+        }
         for left in 0..indices.len() {
             for right in (left + 1)..indices.len() {
                 let left_process = seed_processes[indices[left]];
@@ -1119,8 +1191,24 @@ pub(crate) fn run_authoritative_resolution_with_policy(
             }
         }
 
-        // Determine confidence: TLS-backed → Authoritative, otherwise Inferred
-        let confidence = if !tls_sessions.is_empty() {
+        // Determine confidence from the *kind of witness*, not from the transport.
+        //
+        // Authoritative means: at least one member process was identified by an
+        // operator-declared boundary (`comm`/`exe`) or by an observed delegation
+        // endpoint — a positive, transport-independent attestation of "this
+        // process is the agent". TLS presence alone is not the criterion: an
+        // agent talking to a plain-HTTP gateway has no TLS session and was
+        // wrongly downgraded to `Inferred`, which kept the decision layer
+        // unreachable for every non-TLS deployment (measured 2026-11-23).
+        let boundary_attested = comp
+            .iter()
+            .any(|pid| is_agent_process_with_policy(*pid, snapshot, policy));
+        let delegation_attested = comp.iter().any(|pid| {
+            delegated_pairs
+                .iter()
+                .any(|(parent, child)| parent == pid || child == pid)
+        });
+        let confidence = if boundary_attested || delegation_attested || !tls_sessions.is_empty() {
             AgentConfidence::Authoritative
         } else {
             AgentConfidence::Inferred
@@ -1278,6 +1366,113 @@ mod tests {
         );
         let snap2 = g2.snapshot();
         assert!(!is_agent_process(p2, &snap2));
+    }
+
+    /// An agent that never opens TLS must still be an agent.
+    ///
+    /// Measured 2026-11-23: the identity resolver seeded components only from
+    /// TLS sessions, conversation ids and delegation endpoints. An agent talking
+    /// to a plain-HTTP model gateway (the local magpie gateway on
+    /// `http://127.0.0.1:3425`) therefore produced no seed at all, so it never
+    /// reached `Authoritative` — the graph was never built and
+    /// `decision_provenance_json` read `["no_observations", ...]`. The whole
+    /// decision layer was unreachable *because the transport was not TLS*.
+    ///
+    /// The process boundary (`comm`/`exe`, already used by
+    /// `is_agent_process_with_policy`) is a transport-independent witness and
+    /// must be a seed.
+    #[test]
+    fn agent_process_without_tls_is_still_an_agent_component() {
+        let mut g = SignalGraph::new();
+        let agent = pid(500, 10);
+        g.observe_exec(
+            agent,
+            pid(1, 0),
+            ProcessExecInfo {
+                comm: "claude".into(),
+                ..Default::default()
+            },
+            None,
+            10,
+        );
+        let snap = g.snapshot();
+        assert!(
+            snap.tls_sessions_for_process(agent).is_empty(),
+            "precondition: this agent has no TLS session"
+        );
+        let resolution =
+            run_authoritative_resolution_with_delegations(&snap, &HashMap::new(), &HashSet::new());
+        assert!(
+            !resolution.agents.is_empty(),
+            "an agent identified by its process boundary must become an \
+             authoritative component even with no TLS session"
+        );
+        let owner = resolution
+            .agents
+            .iter()
+            .find(|auth| auth.process_ids.contains(&agent))
+            .expect("the TLS-less agent process must be assigned to a component");
+        // Confidence must follow the *witness kind*, not the transport: an
+        // operator-declared process boundary is a positive attestation, so the
+        // identity is Authoritative even with no TLS session anywhere.
+        assert_eq!(
+            owner.confidence,
+            AgentConfidence::Authoritative,
+            "a boundary-attested agent must be Authoritative without TLS"
+        );
+        assert!(
+            owner.tls_sessions.is_empty(),
+            "this agent genuinely has no TLS session"
+        );
+    }
+
+    /// A Unix-socket channel is a transport witness exactly like TLS.
+    ///
+    /// ADR-0046: an agent talking to a local model gateway over `AF_UNIX` has no
+    /// TLS session at all. Its channel participants must seed identity
+    /// components, otherwise the transport — not the evidence — decides whether
+    /// the agent is observable.
+    #[test]
+    fn channel_participants_seed_identity_components() {
+        use crate::responsibility::types::{ChannelId, ChannelKind};
+        let mut g = SignalGraph::new();
+        // Two processes on one Unix socket: the agent and its tool worker.
+        let agent = pid(700, 10);
+        let worker = pid(701, 20);
+        for (process, comm) in [(agent, "python"), (worker, "python")] {
+            g.observe_exec(
+                process,
+                pid(1, 0),
+                ProcessExecInfo {
+                    comm: comm.into(),
+                    ..Default::default()
+                },
+                None,
+                process.start_time_ns,
+            );
+        }
+        let channel = ChannelId::unix(ChannelKind::UnixStream, 998877, Some("/tmp/gw.sock"));
+        let mut snap = Arc::try_unwrap(g.snapshot()).unwrap_or_else(|arc| (*arc).clone());
+        snap.channel_participants
+            .insert(channel.clone(), vec![agent, worker]);
+        let snap = Arc::new(snap);
+
+        assert!(
+            snap.tls_sessions_for_process(agent).is_empty(),
+            "precondition: this agent has no TLS session"
+        );
+        let resolution =
+            run_authoritative_resolution_with_delegations(&snap, &HashMap::new(), &HashSet::new());
+        let component = resolution
+            .agents
+            .iter()
+            .find(|auth| auth.process_ids.contains(&agent))
+            .expect("a Unix-channel participant must become an identity component");
+        assert!(
+            component.process_ids.contains(&worker),
+            "both endpoints of one channel belong to the same agent: {:?}",
+            component.process_ids
+        );
     }
 
     #[test]

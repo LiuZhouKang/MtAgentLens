@@ -1,5 +1,6 @@
 'use client';
 
+import { AlertMemoryContext } from './alert-memory-context';
 import Link from 'next/link';
 import type { CSSProperties, ReactNode } from 'react';
 import { useState, Fragment, useEffect, useRef } from 'react';
@@ -162,7 +163,17 @@ function buildLensStrip(
   if (activeTool === 'incident') {
     return [
       { label: '主体', value: selectedAlert.primary_agent.agent_id },
-      { label: '置信度', value: formatPercent(selectedAlert.confidence) },
+      {
+        label: '证据强度',
+        value: formatPercent(selectedAlert.confidence),
+        // Not a probability — see confidence-label.ts and ADR-0235. The second sentence is the
+        // scope limit: a verdict is host-side, and container-internal behaviour is covered only
+        // about 11% of the time (ADR-0253). Leaving it out would let a confident number imply
+        // coverage it does not have.
+        // The scope sentence is conditional: a host-only run is covered almost completely, so
+        // claiming "container coverage ~11%" there would understate the system (ADR-0256).
+        detail: '该值是判决所依据证据的强度，不是概率。若该 Agent 使用容器，容器内工具执行的覆盖率约 11%。',
+      },
       { label: '路由', value: selectedAlert.engine.classification_route || 'engine' },
     ];
   }
@@ -316,9 +327,9 @@ function firstBoundaryLabel(selectedModel: InvestigationModel) {
 }
 
 function riskPulse(selectedAlert: ResponsibilityAlert) {
-  // 真实告警置信度（0-100%）：此前用 confidence×36 + 边界×12 + 证据×4 等
-  // 人为加权公式「编造」出 99% 之类的风险值 —— 那是假数据。现在直接使用
-  // 数据库中的真实告警置信度，不再虚构。
+  // 真实告警的证据强度（0-100%）：此前用 confidence×36 + 边界×12 + 证据×4 等
+  // 人为加权公式「编造」出 99% 之类的风险值 —— 那是假数据。现在直接使用数据库中的
+  // 真实值。注意它不是概率：Unsafe 时它来自规则证据（ADR-0215/0216/0235）。
   return Math.round(selectedAlert.confidence * 100);
 }
 
@@ -540,6 +551,7 @@ export default function IncidentRail({
   const [activeTool, setActiveTool] = useState<DockTool>('incident');
   const [eventsOpen, setEventsOpen] = useState(false);
   const dataSource = useAppStore((s) => s.dataSource);
+  const activeRunId = useAppStore((s) => s.activeRunId);
   const dbAssets = useAppStore((s) => s.dbAssets);
   const dbIntents = useAppStore((s) => s.intents);
   const dbActions = useAppStore((s) => s.actions);
@@ -571,7 +583,7 @@ export default function IncidentRail({
       id: ref,
       label: ref,
       detail: evidence
-        ? `${evidence.match_level} / ${Math.round(evidence.confidence * 100)}% 置信度`
+        ? `${evidence.match_level} / ${Math.round(evidence.confidence * 100)}% 匹配分`
         : '已被运行时时间线或责任路径引用。',
       meta: index === 0 ? '主证据' : undefined,
     };
@@ -1198,11 +1210,18 @@ export default function IncidentRail({
                             </RailCard>
 
                             <RailCard className="p-6">
+                              <AlertMemoryContext
+                                runId={activeRunId}
+                                alertId={selectedAlert.alert_id}
+                              />
+                            </RailCard>
+
+                            <RailCard className="p-6">
                               <div className="flex flex-col gap-5">
                                 <div className="flex items-center justify-between">
                                   <div className="flex flex-col gap-1">
                                     <span className="text-[10px] font-medium tracking-[0.2em] text-white/40 uppercase">
-                                      置信度评估
+                                      证据强度评估
                                     </span>
                                     <small className="text-xs font-light text-white/40">
                                       {selectedModel.boundaryCrossingCount} 次边界 ·{' '}

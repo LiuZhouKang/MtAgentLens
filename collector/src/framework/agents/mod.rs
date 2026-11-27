@@ -20,3 +20,8 @@ pub use profile::{
 pub use resolver::{
     AgentRef, MAX_ANCESTRY_DEPTH, MAX_PROCESS_RECORDS, MatchBasis, ProcessRecord, ProcessTable,
 };
+
+/// True when an executable path matches the embedded agent catalog.
+pub fn is_agent_executable(path: &str) -> bool {
+    ProfileSet::embedded().matches_executable(path)
+}

@@ -279,6 +279,11 @@ pub fn extract_action_args(
             // clone/fork don't have meaningful args for matching
             // But they indicate a spawned child — no args to extract
         }
+
+        ActionCandidateType::ProcessExit => {
+            // The exit code is carried in `syscall_ret`; it is not a resource path, so
+            // nothing is extracted here (ADR-0232).
+        }
     }
 
     if matches!(action_type, ActionCandidateType::FileOpen)

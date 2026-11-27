@@ -82,6 +82,7 @@ fn make_action(process: ProcessId, args: Vec<NormalizedArg>, ts: u64) -> Action 
         action_id: ActionId::new(),
         process_id: process,
         action_type: ActionCandidateType::FileRead,
+        fd: None,
         normalized_args: args,
         derivation_mode: CandidateDerivationMode::Direct,
         signal_class: SignalClass::HighSignal,

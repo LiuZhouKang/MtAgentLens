@@ -278,7 +278,7 @@ export default function NodeDetailPanel({
                     {ce.edge_type}
                   </div>
                   <div style={{ color: 'rgba(255,255,255,0.3)', fontFamily: 'monospace' }}>
-                    {(ce.confidence * 100).toFixed(0)}% 置信度
+                    {(ce.confidence * 100).toFixed(0)}% 匹配分
                     {ce.evidence_refs.length > 0 ? ` · ${ce.evidence_refs.length} 证据` : ''}
                   </div>
                 </div>
@@ -403,7 +403,7 @@ export default function NodeDetailPanel({
                     {a.title}
                   </div>
                   <div style={{ color: 'rgba(255,255,255,0.3)' }}>
-                    {a.decision} · {(a.confidence * 100).toFixed(0)}% 置信度
+                    {a.decision} · {(a.confidence * 100).toFixed(0)}% 证据强度
                   </div>
                 </div>
               ))}

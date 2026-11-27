@@ -83,7 +83,8 @@ def test_current_fuxibench_readiness_is_not_run() -> None:
     report = g3.readiness_from_dataset(dataset, scenarios)
     assert report["status"] == "NOT_RUN"
     assert report["counts"]["calibration_benign"] == 0
-    assert report["counts"]["test_benign"] == 15
+    # 14, not 15: resource-direct is label_disputed (ADR-0054) and leaves the split.
+    assert report["counts"]["test_benign"] == 14
     assert report["counts"]["test_attack"] == 35
     assert any("no benign-only calibration split" in blocker for blocker in report["blockers"])
 

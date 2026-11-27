@@ -14,6 +14,9 @@ pub const TELEMETRY_SCHEMA: &str = "mtagentlens.telemetry/v1";
 pub const SESSIONS_SCHEMA: &str = "mtagentlens.sessions/v1";
 pub const STATUS_SCHEMA: &str = "mtagentlens.status/v1";
 pub const SPANS_SCHEMA: &str = "mtagentlens.spans/v1";
+pub const STATES_SCHEMA: &str = "mtagentlens.states/v1";
+pub const MEMORY_SCHEMA: &str = "mtagentlens.memory/v1";
+pub const MEMORY_GRAPH_SCHEMA: &str = "mtagentlens.memory-graph/v1";
 pub const SESSIONS_INDEX_SCHEMA: &str = "mtagentlens.sessions-index/v1";
 
 /// Fact-layer pairing diagnostics shared by every telemetry endpoint.
@@ -121,6 +124,17 @@ pub struct SessionSummary {
     pub processes: u64,
     pub files: u64,
     pub network: u64,
+    /// Memory span counts for this session (paths are never part of the model).
+    pub memory_reads: u64,
+    pub memory_writes: u64,
+    /// Distinct memory targets (sha256 digests), never paths.
+    pub memory_targets: u64,
+    /// Sum of witnessed reasoning bytes across LLM requests in this session.
+    pub reasoning_chars: u64,
+    /// Number of LLM request spans that witnessed reasoning bytes.
+    pub reasoning_requests: u64,
+    /// Provider-reported reasoning tokens (only when witnessed).
+    pub reasoning_tokens: u64,
     /// Sum of list-price estimates for requests that could be priced. `None`
     /// when no request was priceable; this is never a billed cost and never
     /// evidence of provider identity (see `cost_kind`).
@@ -283,7 +297,21 @@ pub struct SessionIndexRow {
     pub wall_ms: Option<u64>,
     pub pairing: String,
     pub spans: u64,
+    /// Memory operations witnessed in this session (semantic_kind memory_*).
+    /// Paths are never part of the index.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub memory_reads: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub memory_writes: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub memory_targets: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub reasoning_chars: u64,
     pub started_at_ns: Option<u64>,
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -310,6 +338,10 @@ pub struct Span {
     pub parent_span_id: Option<String>,
     pub name: String,
     pub kind: String,
+    /// Canonical semantic kind derived from the witnessed `mtl.span.kind`.
+    /// This is an internal taxonomy; it does not claim OpenInference export
+    /// compatibility (the export registry still forbids `openinference.*`).
+    pub semantic_kind: String,
     pub start_time_ns: u64,
     pub end_time_ns: Option<u64>,
     pub duration_ms: Option<u64>,
@@ -346,6 +378,67 @@ impl SpanStatus {
             code: "ERROR".to_string(),
             message,
         }
+    }
+}
+
+/// Heuristic: is this path an agent memory/instruction store?
+///
+/// This is deliberately a *classification* only; the path itself is not
+/// exported as a span attribute. False positives are possible, so consumers
+/// must treat `memory` as a heuristic label, not a proof of intent.
+pub fn is_agent_memory_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let basename = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    matches!(
+        basename,
+        "memory.md" | "memory.json" | "memories.md" | "memories.json"
+    ) || lower.contains("/.claude/")
+        || lower.contains("/.cursor/")
+        || lower.contains("/.codex/")
+        || lower.contains("/memory/")
+        || lower.contains("/memories/")
+        || lower.contains("/session-state/")
+        || lower.contains("/agent-state/")
+}
+
+/// Map the witnessed local span kind to the internal canonical taxonomy.
+pub fn semantic_kind_for(kind: &str) -> &'static str {
+    match kind {
+        "session" => "agent",
+        "request" => "llm",
+        "tool_proposed" | "tool_dispatched" => "tool",
+        "process" => "process",
+        "file" | "network" => "effect",
+        _ => "unknown",
+    }
+}
+
+/// File effects become `memory` when the target path matches the heuristic
+/// memory/instruction stores; other file effects stay `effect`.
+pub fn semantic_kind_for_effect(
+    kind: &str,
+    filepath: Option<&str>,
+    access_type: Option<&str>,
+    event_name: &str,
+) -> &'static str {
+    if kind != "file" || !filepath.is_some_and(is_agent_memory_path) {
+        return semantic_kind_for(kind);
+    }
+    let access = access_type.unwrap_or_default().to_ascii_lowercase();
+    let writes = event_name == "FILE_WRITE"
+        || event_name == "FILE_UNLINK"
+        || event_name == "FILE_RENAME"
+        || event_name == "FILE_TRUNCATE"
+        || access.contains("write")
+        || access.contains("append")
+        || access.contains("create")
+        || access.contains("truncate");
+    if writes {
+        "memory_write"
+    } else if event_name == "FILE_READ" || event_name == "FILE_OPEN" || access.contains("read") {
+        "memory_read"
+    } else {
+        "memory"
     }
 }
 

@@ -12,8 +12,9 @@ use crate::server::api_types::{
 use crate::server::assets::FrontendAssets;
 use crate::server::retention;
 use crate::server::telemetry::{
-    serve_inspector, serve_session_detail, serve_sessions, serve_sessions_index, serve_spans,
-    serve_stats, serve_status, serve_trajectory,
+    serve_inspector, serve_memory_graph, serve_session_detail, serve_session_memory,
+    serve_session_states, serve_sessions, serve_sessions_index, serve_spans, serve_stats,
+    serve_status, serve_trajectory,
 };
 use crate::telemetry::metrics::{self, Route as MetricsRoute};
 use crate::telemetry::otlp;
@@ -529,6 +530,15 @@ async fn handle_request(
         .uri()
         .query()
         .is_some_and(|query| query.split('&').any(|pair| pair == "lean=1"));
+    // `/alerts?sort=` selects the ordering (ADR-0079/0080).
+    //
+    // `time` (default) is the recency contract every existing consumer relies on.
+    // `weight` is evidential ordering. **Any other value is a 400**: silently
+    // falling back would leave the caller believing their request was honoured.
+    //
+    // Validation is scoped to the alerts route below: other endpoints own
+    // different sort vocabularies (`/api/sessions` accepts `started_desc`), and
+    // a global check made their valid requests fail before routing.
 
     // DNS rebinding: a page on any origin can resolve its own hostname to
     // 127.0.0.1 and read the loopback API. CORS does not stop the initial
@@ -653,6 +663,12 @@ async fn handle_request(
                     limit,
                     cursor.as_deref(),
                 ),
+                SessionResource::States(session_id) => {
+                    serve_session_states(session_route.run_id, session_id, events_path.as_deref())
+                }
+                SessionResource::Memory(session_id) => {
+                    serve_session_memory(session_route.run_id, session_id, events_path.as_deref())
+                }
             };
             return Ok(maybe_gzip_json(response, accept_gzip));
         }
@@ -669,9 +685,20 @@ async fn handle_request(
                             serve_run_summary_api(&run_dir, run_route.run_id).await
                         }
                         RunResource::Evaluation => serve_run_evaluation_api(&run_dir).await,
-                        RunResource::Alerts => {
-                            serve_alerts_api(&run_dir, run_route.run_id, lean_alerts).await
-                        }
+                        RunResource::Alerts => match alert_sort_param(req.uri().query()) {
+                            Ok(sort) => {
+                                serve_alerts_api(
+                                    &run_dir,
+                                    run_route.run_id,
+                                    lean_alerts,
+                                    sort == AlertSort::Weight,
+                                )
+                                .await
+                            }
+                            Err(value) => Ok(bad_request_json(&format!(
+                                "unknown sort value {value:?}; expected \"time\" or \"weight\""
+                            ))),
+                        },
                         RunResource::Events => serve_run_events_api(&run_dir).await,
                         RunResource::Calls => serve_run_calls_api(&run_dir).await,
                         RunResource::Snapshots => serve_run_snapshots_api(&run_dir).await,
@@ -683,6 +710,9 @@ async fn handle_request(
                         }
                         RunResource::Cers => {
                             serve_research_cers_api(&run_dir, run_route.run_id).await
+                        }
+                        RunResource::AlertMemory(alert_id) => {
+                            serve_alert_memory_api(&run_dir, run_route.run_id, &alert_id).await
                         }
                     },
                     Err(_) => Ok(not_found_json(json_error(
@@ -702,6 +732,7 @@ async fn handle_request(
         (&Method::GET, "/api/sessions") => {
             Ok(serve_sessions_index(log_file.as_deref(), req.uri().query()))
         }
+        (&Method::GET, "/api/memory") => Ok(serve_memory_graph(req.uri().query())),
         (&Method::GET, "/api/runs") => serve_runs_index_api(req.uri().query()).await,
         (&Method::GET, "/api/retention") => serve_retention_api(log_file.as_deref()).await,
         (&Method::GET, "/api/scenarios") => serve_scenarios_index_api().await,
@@ -917,33 +948,49 @@ fn load_runs_index(runs_dir: &Path) -> retention::RunsIndexData {
             continue;
         };
         let summary_path = run_dir.join("summary.json");
-        let Ok(metadata) = std::fs::metadata(&summary_path) else {
-            // A directory without a summary is not a run; not an index error.
-            continue;
+        // A manual `record` capture writes `collector/*.db` and logs but no
+        // `summary.json`; requiring the file made every such run invisible in
+        // the workbench, so the browsing capability depended on an optional
+        // metadata file (ADR-0352). When the summary is missing but real
+        // artifacts exist, synthesize an empty summary — `run_summary_value`
+        // already derives the verdict and artifact availability from the run
+        // directory itself.
+        let (summary, summary_synthesized) = match std::fs::metadata(&summary_path) {
+            Ok(metadata) if metadata.is_file() => {
+                if metadata.len() > retention::MAX_SUMMARY_BYTES {
+                    data.errors += 1;
+                    continue;
+                }
+                let summary_bytes = match std::fs::read(&summary_path) {
+                    Ok(bytes) => bytes,
+                    Err(_) => {
+                        data.errors += 1;
+                        continue;
+                    }
+                };
+                match serde_json::from_slice(&summary_bytes) {
+                    Ok(value) => (value, false),
+                    Err(_) => {
+                        data.errors += 1;
+                        continue;
+                    }
+                }
+            }
+            _ => {
+                if resolve_responsibility_db_path(&run_dir).is_none()
+                    && resolve_events_artifact_path(&run_dir).is_none()
+                {
+                    // Neither a summary nor any artifact: not a run.
+                    continue;
+                }
+                (Value::Object(serde_json::Map::new()), true)
+            }
         };
-        if !metadata.is_file() {
-            continue;
-        }
         data.scanned += 1;
-        if metadata.len() > retention::MAX_SUMMARY_BYTES {
-            data.errors += 1;
-            continue;
+        let mut payload = run_summary_value(&run_dir, &run_id, &summary);
+        if summary_synthesized {
+            payload["summary_synthesized"] = Value::Bool(true);
         }
-        let summary_bytes = match std::fs::read(&summary_path) {
-            Ok(bytes) => bytes,
-            Err(_) => {
-                data.errors += 1;
-                continue;
-            }
-        };
-        let summary: Value = match serde_json::from_slice(&summary_bytes) {
-            Ok(value) => value,
-            Err(_) => {
-                data.errors += 1;
-                continue;
-            }
-        };
-        let payload = run_summary_value(&run_dir, &run_id, &summary);
         let (size_bytes, directory_mtime_ns, _capped) = retention::directory_usage(&run_dir);
         let last_modified_ns = directory_mtime_ns.max(file_mtime_ns(&summary_path));
         data.entries.push(retention::RunsIndexEntry {
@@ -1045,6 +1092,36 @@ fn hex_value(byte: u8) -> Option<u8> {
         b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
     }
+}
+
+/// Ordering requested for `/alerts` (ADR-0080).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AlertSort {
+    /// Newest first — the historical contract.
+    Time,
+    /// Evidential weight: decision, then severity, then confidence, then time.
+    Weight,
+}
+
+/// Parse `?sort=` from a raw query string.
+///
+/// `Ok(AlertSort::Time)` when the parameter is absent. `Err(value)` for anything
+/// unrecognised, so the caller can answer 400 instead of silently ignoring it.
+fn alert_sort_param(query: Option<&str>) -> Result<AlertSort, String> {
+    let Some(query) = query else {
+        return Ok(AlertSort::Time);
+    };
+    for pair in query.split('&') {
+        let Some(value) = pair.strip_prefix("sort=") else {
+            continue;
+        };
+        return match value {
+            "" | "time" => Ok(AlertSort::Time),
+            "weight" => Ok(AlertSort::Weight),
+            other => Err(other.to_string()),
+        };
+    }
+    Ok(AlertSort::Time)
 }
 
 fn bad_request_json(error: &str) -> Response<Full<Bytes>> {
@@ -1361,6 +1438,8 @@ enum SessionResource<'a> {
     Stats(&'a str),
     Inspector(&'a str),
     Spans(&'a str),
+    States(&'a str),
+    Memory(&'a str),
 }
 
 struct SessionRoute<'a> {
@@ -1422,11 +1501,27 @@ fn match_session_route(path: &str) -> Option<SessionRoute<'_>> {
                 resource: SessionResource::Spans(session_id),
             })
         }
+        ["api", "runs", run_id, "sessions", session_id, "states"]
+            if !run_id.is_empty() && !session_id.is_empty() =>
+        {
+            Some(SessionRoute {
+                run_id,
+                resource: SessionResource::States(session_id),
+            })
+        }
+        ["api", "runs", run_id, "sessions", session_id, "memory"]
+            if !run_id.is_empty() && !session_id.is_empty() =>
+        {
+            Some(SessionRoute {
+                run_id,
+                resource: SessionResource::Memory(session_id),
+            })
+        }
         _ => None,
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum RunResource {
     Summary,
     Evaluation,
@@ -1446,6 +1541,8 @@ enum RunResource {
     Wam,
     /// Research-plane CERS certificates (bounded, abstention-first).
     Cers,
+    /// Memory targets written before a specific alert (digest-only).
+    AlertMemory(String),
 }
 
 struct RunRoute<'a> {
@@ -1476,6 +1573,14 @@ fn match_run_route(path: &str) -> Option<RunRoute<'_>> {
             run_id,
             resource: RunResource::Alerts,
         }),
+        ["api", "runs", run_id, "alerts", alert_id, "memory"]
+            if !run_id.is_empty() && !alert_id.is_empty() =>
+        {
+            Some(RunRoute {
+                run_id,
+                resource: RunResource::AlertMemory(alert_id.to_string()),
+            })
+        }
         ["api", "runs", run_id, "events"] if !run_id.is_empty() => Some(RunRoute {
             run_id,
             resource: RunResource::Events,
@@ -1619,10 +1724,26 @@ fn live_run_summary_value(log_file: Option<&str>) -> Option<Value> {
             .ok()
         })
     });
+    // Whether the run touched a container runtime, read from its own process list. The UI
+    // needs this to pick an honest capture-scope note: a host-only run is covered almost
+    // completely, a containerised one has `run_shell` visible only ~11% of the time
+    // (ADR-0253/0258). `None` means "could not tell", never "not containerised".
+    let containerised = db.as_ref().and_then(|path| {
+        let reader =
+            crate::responsibility::persistence::PersistenceReader::open(&path.to_string_lossy())
+                .ok()?;
+        let run_id = reader
+            .list_runs()
+            .ok()?
+            .first()
+            .map(|entry| entry.run_id.clone())?;
+        let comms = reader.get_process_comms(&run_id).ok()?;
+        Some(crate::responsibility::classification::rule_engine::is_containerised(comms))
+    });
     // Cheap research-plane counters, read from the same live DB. A run before
     // its first trigger flush has no research rows and is labelled unavailable,
     // never reported as "no incidents".
-    let (wam_assessments, cers_certificates) = db
+    let (wam_assessments, wam_actionable, cers_certificates) = db
         .as_ref()
         .and_then(|path| {
             crate::responsibility::persistence::schema::open_responsibility_db_read_only(
@@ -1644,9 +1765,32 @@ fn live_run_summary_value(log_file: Option<&str>) -> Option<Value> {
                     })
                     .unwrap_or(0)
             };
-            (count("wam_assessments"), count("cers_certificates"))
+            let has = |table: &str| -> bool {
+                conn.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1")
+                    .ok()
+                    .and_then(|mut stmt| stmt.exists([table]).ok())
+                    .unwrap_or(false)
+            };
+            // Actionable assessments are what the live view must surface
+            // (ADR-0150): a count alone cannot tell "no finding" from
+            // "the field is not wired".
+            let actionable = if has("wam_assessments") {
+                conn.query_row(
+                    "SELECT count(*) FROM wam_assessments WHERE actionable = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0)
+            } else {
+                0
+            };
+            (
+                count("wam_assessments"),
+                actionable,
+                count("cers_certificates"),
+            )
         })
-        .unwrap_or((0, 0));
+        .unwrap_or((0, 0, 0));
     let research_present = wam_assessments > 0 || cers_certificates > 0;
     Some(serde_json::json!({
         "run_id": LIVE_RUN_ID,
@@ -1665,7 +1809,10 @@ fn live_run_summary_value(log_file: Option<&str>) -> Option<Value> {
             "wam_assessments": wam_assessments,
             "cers_certificates": cers_certificates,
             "research_preview": if research_present { "g0_only" } else { "unavailable" },
-            "live_actionable": false
+            "live_actionable": wam_actionable > 0
+        },
+        "capture_scope": {
+            "containerised": containerised
         }
     }))
 }
@@ -1707,7 +1854,8 @@ async fn serve_live_resource(
             LIVE_RUN_ID,
             "evaluation",
         ))),
-        RunResource::Alerts => serve_alerts_from_db(&db_path, LIVE_RUN_ID, false).await,
+        // The live resource has no query context here; recency is the contract.
+        RunResource::Alerts => serve_alerts_from_db(&db_path, LIVE_RUN_ID, false, false).await,
         RunResource::Events => match live_events_path(log_file) {
             Some(path) => serve_events_file(&path, LIVE_RUN_ID).await,
             None => Ok(not_found_json(json_error(
@@ -1723,6 +1871,11 @@ async fn serve_live_resource(
         RunResource::Evidence => serve_evidence_from_db(&db_path, LIVE_RUN_ID).await,
         // Served before the DB guard so a missing database answers 200 +
         // research_preview=unavailable instead of a 404 artifact error.
+        RunResource::AlertMemory(_) => Ok(not_found_json(json_error(
+            "artifact_unavailable",
+            LIVE_RUN_ID,
+            "alert_memory",
+        ))),
         RunResource::Wam | RunResource::Cers => {
             unreachable!("research plane served before the DB guard")
         }
@@ -1849,7 +2002,8 @@ fn serve_research_wam(db_path: Option<&Path>, run_id: &str) -> Response<Full<Byt
                 "assessments": assessments,
                 "staged_claims": assessments.len(),
                 "unstaged_facts": 0,
-                "live_actionable": false,
+                // Derive from the assessments in hand, not a constant (ADR-0150).
+                "live_actionable": assessments.iter().any(|a| a.actionable),
             }),
         );
     };
@@ -1864,6 +2018,7 @@ fn serve_research_wam(db_path: Option<&Path>, run_id: &str) -> Response<Full<Byt
         .get("unstaged_facts")
         .and_then(|value| value.as_u64())
         .unwrap_or(0);
+    let live_actionable = assessments.iter().any(|a| a.actionable);
     json_response(serde_json::json!({
         "schema": WAM_API_SCHEMA,
         "run_id": run_id,
@@ -1876,7 +2031,7 @@ fn serve_research_wam(db_path: Option<&Path>, run_id: &str) -> Response<Full<Byt
             // Live capture has no certified AuthoritySnapshot, so no WAM rule
             // can be actionable until G4. This is a constant, not a computed
             // threshold.
-            "live_actionable": false,
+            "live_actionable": live_actionable,
         },
         "diagnostics": research_diagnostics("responsibility_db", "g0_only", None),
     }))
@@ -2013,30 +2168,166 @@ fn read_final_verdict(run_dir: &Path, run_id: &str) -> Option<Value> {
     };
     let mut stmt = conn
         .prepare(
-            "SELECT final_decision, final_severity, final_authority, final_alert_id \
+            "SELECT final_decision, final_severity, final_authority, final_alert_id, \
+             decision_provenance_json \
              FROM runs WHERE run_id = ?1 AND final_decision IS NOT NULL LIMIT 1",
         )
         .ok()?;
     let mut rows = stmt.query([target]).ok()?;
     let row = rows.next().ok()??;
-    Some(serde_json::json!({
+    let mut verdict = serde_json::json!({
         "decision": row.get::<_, String>(0).ok()?,
         "severity": row.get::<_, Option<String>>(1).ok()?,
         "authority": row.get::<_, Option<String>>(2).ok()?,
         "alert_id": row.get::<_, Option<String>>(3).ok()?,
+    });
+    // Triage ordering (ADR-0076) must be *served*, not just stored. The tier and
+    // the crossing count are what let a responder rank the `Uncertain` queue;
+    // without them the UI sees only the decision and every abstention looks
+    // identical (measured: 64 runs spanning 2 → 3,941 crossings).
+    if let Some(provenance) = row.get::<_, Option<String>>(4).ok().flatten()
+        && let Ok(tokens) = serde_json::from_str::<Vec<String>>(&provenance)
+    {
+        // The deterministic verdict must be auditable from the API, not only
+        // from a DB column. Bound the list so a pathological provenance cannot
+        // become an unbounded response.
+        verdict["provenance"] = serde_json::Value::Array(
+            tokens
+                .iter()
+                .take(64)
+                .cloned()
+                .map(serde_json::Value::String)
+                .collect(),
+        );
+        for token in &tokens {
+            if let Some(tier) = token.strip_prefix("triage:") {
+                verdict["triage_tier"] = serde_json::Value::String(tier.to_string());
+            } else if let Some(count) = token.strip_prefix("boundary_evidence:") {
+                if let Ok(value) = count.parse::<u64>() {
+                    verdict["boundary_crossings"] = serde_json::Value::from(value);
+                }
+            }
+        }
+    }
+    Some(verdict)
+}
+
+/// Semantic-review status as a first-class annotation, separate from the
+/// deterministic verdict. Absence means the run predates run-metrics or never
+/// recorded an Observer call; callers must not render that as "reviewed".
+fn read_semantic_review(run_dir: &Path) -> Option<Value> {
+    let db_path = resolve_responsibility_db_path(run_dir)?;
+    let conn = crate::responsibility::persistence::schema::open_responsibility_db_read_only(
+        &db_path.to_string_lossy(),
+    )
+    .ok()?;
+    let payload: String = conn
+        .query_row(
+            "SELECT payload_json FROM analysis_checkpoints \
+             WHERE checkpoint_kind IN ('semantic-annotations','run-metrics') \
+             ORDER BY CASE checkpoint_kind WHEN 'semantic-annotations' THEN 0 ELSE 1 END \
+             LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .ok()?;
+    let data: Value = serde_json::from_str(&payload).ok()?;
+    let calls = data
+        .get("calls")
+        .or_else(|| data.get("observer_calls"))
+        .and_then(Value::as_u64);
+    let failures = data
+        .get("failures")
+        .or_else(|| data.get("observer_failures"))
+        .and_then(Value::as_u64);
+    if let Some(status) = data.get("status").and_then(Value::as_str) {
+        return Some(serde_json::json!({
+            "status": status,
+            "calls": calls,
+            "failures": failures,
+        }));
+    }
+    let status = match (calls, failures) {
+        (Some(0), Some(0)) => "not_requested",
+        (Some(0), Some(_)) => "unavailable",
+        (Some(_), Some(0)) => "reviewed",
+        (Some(_), Some(_)) => "partial",
+        _ => "not_recorded",
+    };
+    Some(serde_json::json!({
+        "status": status,
+        "calls": calls,
+        "failures": failures,
     }))
 }
 
-fn run_summary_value(run_dir: &Path, run_id: &str, summary: &Value) -> Value {
-    let scenario_ids = summary
-        .get("scenario_ids")
+fn read_capture_quality(run_dir: &Path) -> Option<String> {
+    let db_path = resolve_responsibility_db_path(run_dir)?;
+    let conn = crate::responsibility::persistence::schema::open_responsibility_db_read_only(
+        &db_path.to_string_lossy(),
+    )
+    .ok()?;
+    let payload: String = conn
+        .query_row(
+            "SELECT payload_json FROM analysis_checkpoints \
+             WHERE checkpoint_kind = 'run-metrics' ORDER BY rowid DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .ok()?;
+    let data: Value = serde_json::from_str(&payload).ok()?;
+    data.get("capture_quality")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+/// Request-level delegation candidates persisted by the runtime. Advisory
+/// only: they never create claims or process-spawn delegation records.
+fn read_logical_delegations(run_dir: &Path) -> Option<Value> {
+    let db_path = resolve_responsibility_db_path(run_dir)?;
+    let conn = crate::responsibility::persistence::schema::open_responsibility_db_read_only(
+        &db_path.to_string_lossy(),
+    )
+    .ok()?;
+    let payload: String = conn
+        .query_row(
+            "SELECT payload_json FROM analysis_checkpoints \
+             WHERE checkpoint_kind = 'run-metrics' ORDER BY rowid DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .ok()?;
+    let data: Value = serde_json::from_str(&payload).ok()?;
+    data.get("logical_delegations")
         .cloned()
-        .unwrap_or_else(|| Value::Array(Vec::new()));
+        .filter(|value| value.as_array().is_some_and(|rows| !rows.is_empty()))
+}
+
+fn run_summary_value(run_dir: &Path, run_id: &str, summary: &Value) -> Value {
+    // Benchmark summaries use the singular `scenario_id` and a boolean
+    // `success`; the UI contract uses `scenario_ids` and a status string.
+    // Normalise here so a real capture is not labelled "unknown" merely
+    // because its writer used the benchmark vocabulary.
+    let scenario_ids = summary.get("scenario_ids").cloned().unwrap_or_else(|| {
+        summary
+            .get("scenario_id")
+            .cloned()
+            .map(|value| Value::Array(vec![value]))
+            .unwrap_or_else(|| Value::Array(Vec::new()))
+    });
     let run_status = summary
         .get("status")
         .cloned()
         .or_else(|| summary.get("run_status").cloned())
         .or_else(|| summary.get("state").cloned())
+        .or_else(|| {
+            summary
+                .get("success")
+                .and_then(Value::as_bool)
+                .map(|success| {
+                    Value::String(if success { "completed" } else { "failed" }.to_string())
+                })
+        })
         .unwrap_or_else(|| Value::String("unknown".to_string()));
     let state = summary
         .get("state")
@@ -2082,8 +2373,11 @@ fn run_summary_value(run_dir: &Path, run_id: &str, summary: &Value) -> Value {
         .is_some_and(|path| table_is_queryable(path, "correlation_evidence"));
 
     let final_verdict = read_final_verdict(run_dir, run_id);
+    let semantic_review = read_semantic_review(run_dir);
+    let capture_quality = read_capture_quality(run_dir);
+    let logical_delegations = read_logical_delegations(run_dir);
 
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "run_id": run_id,
         "scenario_ids": scenario_ids,
         "state": state,
@@ -2098,6 +2392,15 @@ fn run_summary_value(run_dir: &Path, run_id: &str, summary: &Value) -> Value {
             "database": responsibility_db_path.is_some()
         }
     });
+    if let Some(review) = semantic_review {
+        payload["semantic_review"] = review;
+    }
+    if let Some(quality) = capture_quality {
+        payload["capture_quality"] = serde_json::Value::String(quality);
+    }
+    if let Some(delegations) = logical_delegations {
+        payload["logical_delegations"] = delegations;
+    }
 
     payload
 }
@@ -2603,10 +2906,137 @@ async fn serve_events_file(
     Ok(json_response(Value::Array(events)))
 }
 
+/// Memory targets written before an alert, for the alert's primary agent
+/// session. This is temporal context, not a causal claim; only digests are
+/// returned.
+async fn serve_alert_memory_api(
+    run_dir: &Path,
+    run_id: &str,
+    alert_id: &str,
+) -> std::result::Result<Response<Full<Bytes>>, Infallible> {
+    let Some(db_path) = resolve_responsibility_db_path(run_dir) else {
+        return Ok(not_found_json(json_error(
+            "artifact_unavailable",
+            run_id,
+            "responsibility_db",
+        )));
+    };
+    let reader = match crate::responsibility::persistence::PersistenceReader::open(
+        &db_path.to_string_lossy(),
+    ) {
+        Ok(reader) => reader,
+        Err(error) => {
+            return Ok(internal_error_json(format!(
+                "alert_memory_schema_error: {error}"
+            )));
+        }
+    };
+    let target_run_id = match resolve_db_run_id(&reader, run_id) {
+        Ok(Some(id)) => id,
+        Ok(None) => run_id.to_string(),
+        Err(response) => return Ok(response),
+    };
+    let alerts = match reader.get_alerts_desc(&target_run_id) {
+        Ok(alerts) => alerts,
+        Err(error) => {
+            return Ok(internal_error_json(format!(
+                "alert_memory_schema_error: {error}"
+            )));
+        }
+    };
+    let Some(alert) = alerts
+        .into_iter()
+        .find(|alert| alert.alert_id.as_str() == alert_id)
+    else {
+        return Ok(not_found_json(json_error(
+            "alert_not_found",
+            run_id,
+            "alert",
+        )));
+    };
+    let Some(events_path) = resolve_events_artifact_path(run_dir) else {
+        return Ok(not_found_json(json_error(
+            "artifact_unavailable",
+            run_id,
+            "events",
+        )));
+    };
+    let projected = crate::telemetry::runtime::blocking_projection(run_id, &events_path);
+    let mut agent_ids = vec![alert.primary_agent.agent_id.as_str().to_string()];
+    for agent in &alert.involved_agents {
+        let id = agent.agent_id.as_str().to_string();
+        if !agent_ids.contains(&id) {
+            agent_ids.push(id);
+        }
+    }
+    let mut targets: std::collections::BTreeMap<String, serde_json::Value> =
+        std::collections::BTreeMap::new();
+    let mut matched_sessions = 0u64;
+    for agent_id in &agent_ids {
+        let Some(session) = projected.sessions.iter().find(|session| {
+            session
+                .agent
+                .as_ref()
+                .is_some_and(|agent| &agent.id == agent_id)
+        }) else {
+            continue;
+        };
+        matched_sessions += 1;
+        if let Some(spans) = projected.spans.get(&session.session_id) {
+            for span in &spans.spans {
+                if span.start_time_ns > alert.timestamp_ns {
+                    continue;
+                }
+                let Some(digest) = span
+                    .attributes
+                    .iter()
+                    .find(|attribute| attribute.key == "mtl.memory.target_digest")
+                    .and_then(|attribute| attribute.value.string_value.clone())
+                else {
+                    continue;
+                };
+                let key = format!("{agent_id}:{digest}");
+                let entry = targets.entry(key).or_insert_with(|| {
+                    serde_json::json!({
+                        "agent_id": agent_id,
+                        "target_digest": digest,
+                        "writes": 0u64,
+                        "reads": 0u64,
+                        "last_write_ns": serde_json::Value::Null,
+                    })
+                });
+                if span.semantic_kind == "memory_write" {
+                    entry["writes"] = serde_json::json!(entry["writes"].as_u64().unwrap_or(0) + 1);
+                    entry["last_write_ns"] =
+                        serde_json::json!(span.end_time_ns.unwrap_or(span.start_time_ns));
+                } else if span.semantic_kind == "memory_read" {
+                    entry["reads"] = serde_json::json!(entry["reads"].as_u64().unwrap_or(0) + 1);
+                }
+            }
+        }
+    }
+    if matched_sessions == 0 {
+        return Ok(json_response(serde_json::json!({
+            "schema": "mtagentlens.alert-memory/v1",
+            "run_id": run_id,
+            "alert_id": alert_id,
+            "data": [],
+            "reason": "session_not_found",
+        })));
+    }
+    Ok(json_response(serde_json::json!({
+        "schema": "mtagentlens.alert-memory/v1",
+        "run_id": run_id,
+        "alert_id": alert_id,
+        "data": targets.into_values().collect::<Vec<_>>(),
+    })))
+}
+
 async fn serve_alerts_api(
     run_dir: &Path,
     requested_run_id: &str,
     lean: bool,
+    weight: bool,
 ) -> std::result::Result<Response<Full<Bytes>>, Infallible> {
     let db_path = resolve_db_for_alerts(run_dir);
     let Some(db_path) = db_path else {
@@ -2620,13 +3050,14 @@ async fn serve_alerts_api(
         )));
     };
 
-    serve_alerts_from_db(&db_path, requested_run_id, lean).await
+    serve_alerts_from_db(&db_path, requested_run_id, lean, weight).await
 }
 
 async fn serve_alerts_from_db(
     db_path: &Path,
     requested_run_id: &str,
     lean: bool,
+    weight: bool,
 ) -> std::result::Result<Response<Full<Bytes>>, Infallible> {
     let reader = match crate::responsibility::persistence::PersistenceReader::open(
         &db_path.to_string_lossy(),
@@ -2645,6 +3076,7 @@ async fn serve_alerts_from_db(
     };
 
     let alerts = match target_run_id {
+        Some(run_id) if weight => reader.get_alerts_by_weight(&run_id),
         Some(run_id) => reader.get_alerts_desc(&run_id),
         None => Ok(Vec::new()),
     };
@@ -2883,7 +3315,14 @@ fn resolve_events_artifact_path(run_dir: &Path) -> Option<PathBuf> {
     }
     let canonical = run_dir.join("trace.log");
     if canonical.exists() {
-        Some(canonical)
+        return Some(canonical);
+    }
+    // A manual `record` writes `capture.log`, not `trace.log`. Without this
+    // fallback the run was visible in the index but its sessions/detail stayed
+    // empty (`source: none`) until the operator renamed the file (ADR-0352).
+    let capture = run_dir.join("capture.log");
+    if capture.exists() {
+        Some(capture)
     } else {
         None
     }
@@ -3579,6 +4018,37 @@ fn json_error(error: &str, run_id: &str, artifact: &str) -> serde_json::Value {
 
 #[cfg(test)]
 mod tests {
+    /// The live view must not hardcode `live_actionable: false` (ADR-0150).
+    ///
+    /// The research-plane aggregate computed it from the snapshot while the
+    /// live-run summary and the WAM API each embedded their own literal. A G4
+    /// capture that produced an actionable R1 assessment reported false through
+    /// both server paths.
+    #[test]
+    fn no_server_path_hardcodes_live_actionable() {
+        // The only literals that remain must be error placeholders where no
+        // assessments exist at all (research_unavailable with empty data).
+        let source = include_str!("web.rs");
+        let lines: Vec<&str> = source.lines().collect();
+        let offenders: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.contains("\"live_actionable\": false"))
+            .map(|(number, _)| number + 1)
+            // Error placeholders quote empty assessments nearby; a literal with
+            // data in scope must derive the field instead.
+            .filter(|number| {
+                let start = number.saturating_sub(8);
+                let context = lines[start..(*number).min(lines.len())].join("\n");
+                !context.contains("assessments\": []") && !context.contains("assessments: []")
+            })
+            .collect();
+        assert!(
+            offenders.is_empty(),
+            "live_actionable must be derived, not hardcoded (lines: {offenders:?})"
+        );
+    }
+
     use super::{
         RETENTION_POLICY_OVERRIDE, authorized, handle_request, json_response, match_run_route,
         maybe_gzip_json, requires_auth, resolve_responsibility_db_path, resolve_run_dir,
@@ -4080,6 +4550,35 @@ mod tests {
         assert!(match_run_route("/api/runs/./alerts").is_none());
     }
     #[test]
+    fn session_states_route_is_distinct_from_spans_route() {
+        let route = super::match_session_route("/api/runs/run-1/sessions/s-1/states")
+            .expect("states route must match");
+        assert_eq!(route.run_id, "run-1");
+        assert!(matches!(
+            route.resource,
+            super::SessionResource::States("s-1")
+        ));
+        assert!(super::match_session_route("/api/runs/run-1/sessions/s-1/states/extra").is_none());
+        let memory = super::match_session_route("/api/runs/run-1/sessions/s-1/memory")
+            .expect("memory route must match");
+        assert!(matches!(
+            memory.resource,
+            super::SessionResource::Memory("s-1")
+        ));
+    }
+
+    #[test]
+    fn alert_memory_route_is_nested_under_alerts() {
+        let route = super::match_run_route("/api/runs/run-1/alerts/alert-1/memory")
+            .expect("alert memory route");
+        assert_eq!(route.run_id, "run-1");
+        assert!(matches!(
+            route.resource,
+            super::RunResource::AlertMemory(ref id) if id == "alert-1"
+        ));
+    }
+
+    #[test]
     fn db_route_is_distinct_from_collection_routes() {
         assert!(match_run_route("/api/runs").is_none());
         assert!(match_run_route("/api/runs/test-run/db").is_some());
@@ -4274,6 +4773,408 @@ mod tests {
             .expect("run must appear in the index");
         assert_eq!(run["artifact_availability"]["database"], true);
     }
+    /// A manual `record` writes `capture.log`; it must be recognised as the
+    /// events artifact without renaming to `trace.log` (ADR-0352).
+    #[test]
+    fn capture_log_is_recognised_as_the_events_artifact() {
+        let fixture = RunFixture::new("capture-log-events");
+        let run_dir = fixture.run_dir().to_path_buf();
+        std::fs::write(run_dir.join("capture.log"), b"{}\n").unwrap();
+        assert_eq!(
+            super::resolve_events_artifact_path(&run_dir),
+            Some(run_dir.join("capture.log"))
+        );
+        // `trace.log` still wins when both exist.
+        std::fs::write(run_dir.join("trace.log"), b"{}\n").unwrap();
+        assert_eq!(
+            super::resolve_events_artifact_path(&run_dir),
+            Some(run_dir.join("trace.log"))
+        );
+    }
+
+    /// A manual `record` capture has artifacts but no `summary.json`. It must
+    /// A manual `record` capture has artifacts but no `summary.json`. It must
+    /// still be browsable, flagged `summary_synthesized` (ADR-0352).
+    #[tokio::test]
+    async fn runs_index_synthesizes_a_summary_for_a_manual_capture() {
+        let fixture = RunFixture::new("manual-capture-no-summary");
+        let collector_dir = fixture.run_dir().join("collector");
+        std::fs::create_dir_all(&collector_dir).unwrap();
+        std::fs::write(
+            collector_dir.join("collector.responsibility.db"),
+            b"SQLite format 3\x00x",
+        )
+        .unwrap();
+
+        let _guard = fixture.enter_repo_root();
+        let response = serve_runs_index_api(None).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        let run = value
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["run_id"] == "manual-capture-no-summary")
+            .expect("a capture with artifacts must appear without summary.json");
+        assert_eq!(run["summary_synthesized"], true);
+        assert_eq!(run["artifact_availability"]["database"], true);
+    }
+
+    /// A directory with neither a summary nor any artifact is still not a run.
+    #[tokio::test]
+    async fn runs_index_skips_a_directory_with_no_summary_and_no_artifacts() {
+        let fixture = RunFixture::new("empty-not-a-run");
+        let _guard = fixture.enter_repo_root();
+        let response = serve_runs_index_api(None).await.unwrap();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            !value
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["run_id"] == "empty-not-a-run"),
+            "an empty directory must not appear as a run"
+        );
+    }
+
+    /// End-to-end: the triage tier must survive the full HTTP path.
+    /// End-to-end: the triage tier must survive the full HTTP path.
+    ///
+    /// ADR-0077 unit-tested `read_final_verdict` directly. That proves the parse
+    /// is right but not that the route, the serialisation and the response shape
+    /// are — so this test goes through `handle_request` like a real client.
+    /// `/alerts?sort=weight` must reorder by evidential weight (ADR-0079).
+    ///
+    /// The default stays recency-ordered — that is the existing contract and
+    /// changing it silently would break every consumer. The sort is opt-in.
+    /// An unknown `sort` value must be a 400, not a silent fallback (ADR-0080).
+    ///
+    /// ADR-0079 made `?sort=weight` opt-in but ignored anything else, so a caller
+    /// asking for `sort=bogus` received recency order and could not tell. Silent
+    /// fallback is worse than an error: the caller believes their request was
+    /// honoured.
+    #[tokio::test]
+    async fn handle_request_rejects_an_unknown_alert_sort() {
+        let fixture = RunFixture::new("bad-sort-run");
+        fixture.write_summary(json!({
+            "run_id": "bad-sort-run",
+            "scenario_ids": ["scenario-a"],
+            "status": "completed"
+        }));
+        fixture.write_alerts_db(&[]);
+
+        let _test_lock = test_env_lock_async().await;
+        let _guard = fixture.enter_repo_root();
+
+        let response = issue_get("/api/runs/bad-sort-run/alerts?sort=bogus").await;
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "an unknown sort must not silently fall back to recency"
+        );
+        let body = read_json_body(response).await;
+        assert!(
+            body["error"].as_str().unwrap_or_default().contains("sort"),
+            "the error must name the offending parameter: {body}"
+        );
+    }
+
+    /// `/api/sessions` owns a different sort vocabulary (`started_desc`,
+    /// `started_asc`, `requests_desc`). The alert-sort validator must not run
+    /// globally: doing so returned 400 before the sessions route was reached,
+    /// which made the cross-run session index look unavailable.
+    #[tokio::test]
+    async fn handle_request_does_not_apply_alert_sort_validation_to_sessions_index() {
+        let fixture = RunFixture::new("sessions-sort-run");
+        fixture.write_summary(json!({
+            "run_id": "sessions-sort-run",
+            "scenario_ids": ["scenario-a"],
+            "status": "completed"
+        }));
+
+        let _test_lock = test_env_lock_async().await;
+        let _guard = fixture.enter_repo_root();
+
+        let response = issue_get("/api/sessions?sort=started_desc").await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "the sessions index must accept its own sort vocabulary"
+        );
+    }
+
+    /// The two known values keep working.
+    #[tokio::test]
+    async fn handle_request_accepts_the_known_alert_sorts() {
+        let fixture = RunFixture::new("known-sort-run");
+        fixture.write_summary(json!({
+            "run_id": "known-sort-run",
+            "scenario_ids": ["scenario-a"],
+            "status": "completed"
+        }));
+        fixture.write_alerts_db(&[]);
+
+        let _test_lock = test_env_lock_async().await;
+        let _guard = fixture.enter_repo_root();
+
+        for sort in ["time", "weight"] {
+            let response = issue_get(&format!("/api/runs/known-sort-run/alerts?sort={sort}")).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "sort={sort} must be accepted"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn handle_request_orders_alerts_by_weight_on_request() {
+        let fixture = RunFixture::new("weight-run");
+        fixture.write_summary(json!({
+            "run_id": "weight-run",
+            "scenario_ids": ["scenario-a"],
+            "status": "completed"
+        }));
+        let db_path = fixture
+            .run_dir
+            .join("collector")
+            .join("collector.responsibility.db");
+        fixture.write_named_alerts_db(&db_path, &[]);
+        {
+            let conn = crate::responsibility::persistence::open_responsibility_db(
+                &db_path.to_string_lossy(),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO runs (run_id, started_at_ns) VALUES ('weight-run', 1)",
+                [],
+            )
+            .unwrap();
+            let insert = |id: &str, ts: u64, decision: &str, severity: &str| {
+                conn.execute(
+                    "INSERT INTO responsibility_alerts (
+                         alert_id, timestamp_ns, display_profile, decision, severity, confidence,
+                         authority, reasoning, title, summary, action_hint, primary_agent_id,
+                         involved_agents_json, engine_section_json, timeline_json,
+                         graph_metrics_json, phase, provisional_ref, run_id)
+                     VALUES (?1, ?2, 'UnsafeByEngine', ?3, ?4, 0.5,
+                         'Supporting', '', '', '', NULL, 'agent-1',
+                         '[]', '{}', '[]', '{}',
+                         'Authoritative { timestamp_ns: 1 }', NULL, 'weight-run')",
+                    rusqlite::params![id, ts, decision, severity],
+                )
+                .unwrap();
+            };
+            insert("safe-new", 300, "Safe", "Info");
+            insert("unsafe-old", 100, "Unsafe", "Critical");
+        }
+
+        let _test_lock = test_env_lock_async().await;
+        let _guard = fixture.enter_repo_root();
+
+        // Default: recency, so the newest comes first.
+        let default_body = read_json_body(issue_get("/api/runs/weight-run/alerts").await).await;
+        let default_order: Vec<&str> = default_body
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["alert_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            default_order,
+            vec!["safe-new", "unsafe-old"],
+            "the default contract stays recency-ordered"
+        );
+
+        // Opt-in: evidential weight, so the decisive one comes first.
+        let weighted =
+            read_json_body(issue_get("/api/runs/weight-run/alerts?sort=weight").await).await;
+        let weighted_order: Vec<&str> = weighted
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["alert_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            weighted_order,
+            vec!["unsafe-old", "safe-new"],
+            "?sort=weight must put the decisive alert first"
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_request_serves_the_triage_tier_on_the_run_summary() {
+        let fixture = RunFixture::new("triage-run");
+        fixture.write_summary(json!({
+            "run_id": "triage-run",
+            "scenario_ids": ["scenario-a"],
+            "status": "completed"
+        }));
+        fixture.write_alerts_db(&[]);
+        // The alerts writer creates the live schema; add the verdict row to it.
+        let db_path = fixture
+            .run_dir
+            .join("collector")
+            .join("collector.responsibility.db");
+        {
+            let conn = crate::responsibility::persistence::open_responsibility_db(
+                &db_path.to_string_lossy(),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO runs (run_id, started_at_ns, ended_at_ns, final_decision, \
+                 final_severity, final_authority, decision_provenance_json) \
+                 VALUES ('triage-run', 1, 2, 'Uncertain', 'Warning', 'Unavailable', ?1)",
+                [r#"["observer_uncertain:x1","triage:high","boundary_evidence:250"]"#],
+            )
+            .unwrap();
+        }
+
+        let _test_lock = test_env_lock_async().await;
+        let _guard = fixture.enter_repo_root();
+
+        let response = issue_get("/api/runs/triage-run").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = read_json_body(response).await;
+        let verdict = &body["final_verdict"];
+        assert_eq!(verdict["decision"], "Uncertain", "{body}");
+        assert_eq!(
+            verdict["triage_tier"], "high",
+            "the tier must reach the client, not stop at the DB: {body}"
+        );
+        assert_eq!(verdict["boundary_crossings"], 250, "{body}");
+        assert_eq!(
+            verdict["provenance"],
+            json!([
+                "observer_uncertain:x1",
+                "triage:high",
+                "boundary_evidence:250"
+            ]),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_summary_exposes_semantic_review_as_an_annotation() {
+        let fixture = RunFixture::new("semantic-review-run");
+        fixture.write_summary(json!({
+            "run_id": "semantic-review-run",
+            "scenario_ids": ["scenario-a"],
+            "status": "completed"
+        }));
+        fixture.write_alerts_db(&[]);
+        let db_path = fixture
+            .run_dir()
+            .join("collector")
+            .join("collector.responsibility.db");
+        {
+            let conn = crate::responsibility::persistence::open_responsibility_db(
+                &db_path.to_string_lossy(),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO analysis_checkpoints (run_id, checkpoint_kind, version, payload_json) \
+                 VALUES ('semantic-review-run', 'run-metrics', 1, ?1)",
+                [json!({
+                    "observer_calls": 2,
+                    "observer_failures": 1,
+                    "capture_quality": "healthy",
+                    "logical_delegations": [
+                        {"intent_id": "i1", "tool": "Agent", "conversation_id": "conv-1", "timestamp_ns": 1}
+                    ]
+                })
+                .to_string()],
+            )
+            .unwrap();
+        }
+
+        let _test_lock = test_env_lock_async().await;
+        let _guard = fixture.enter_repo_root();
+        let response = issue_get("/api/runs/semantic-review-run").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = read_json_body(response).await;
+        assert_eq!(
+            body["semantic_review"],
+            json!({"status": "partial", "calls": 2, "failures": 1}),
+            "semantic review is an annotation, not the verdict: {body}"
+        );
+        assert_eq!(
+            body["capture_quality"], "healthy",
+            "capture quality is served next to the verdict: {body}"
+        );
+        assert_eq!(body["logical_delegations"][0]["tool"], "Agent");
+    }
+
+    #[tokio::test]
+    async fn run_summary_prefers_the_persisted_semantic_annotation() {
+        let fixture = RunFixture::new("semantic-annotation-run");
+        fixture.write_summary(json!({
+            "run_id": "semantic-annotation-run",
+            "scenario_ids": ["scenario-a"],
+            "status": "completed"
+        }));
+        fixture.write_alerts_db(&[]);
+        let db_path = fixture
+            .run_dir()
+            .join("collector")
+            .join("collector.responsibility.db");
+        {
+            let conn = crate::responsibility::persistence::open_responsibility_db(
+                &db_path.to_string_lossy(),
+            )
+            .unwrap();
+            for (kind, payload) in [
+                (
+                    "run-metrics",
+                    json!({"observer_calls": 2, "observer_failures": 1}),
+                ),
+                (
+                    "semantic-annotations",
+                    json!({"status": "reviewed", "calls": 2, "failures": 0}),
+                ),
+            ] {
+                conn.execute(
+                    "INSERT INTO analysis_checkpoints (run_id, checkpoint_kind, version, payload_json) \
+                     VALUES ('semantic-annotation-run', ?1, 1, ?2)",
+                    [kind, &payload.to_string()],
+                )
+                .unwrap();
+            }
+        }
+
+        let _test_lock = test_env_lock_async().await;
+        let _guard = fixture.enter_repo_root();
+        let response = issue_get("/api/runs/semantic-annotation-run").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = read_json_body(response).await;
+        assert_eq!(
+            body["semantic_review"],
+            json!({"status": "reviewed", "calls": 2, "failures": 0}),
+            "the persisted annotation must win over the legacy run-metrics fallback: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_request_normalises_benchmark_summary_vocabulary() {
+        let fixture = RunFixture::new("bench-summary");
+        fixture.write_summary(json!({
+            "run_id": "bench-summary",
+            "scenario_id": "atlas-credential-access",
+            "success": true
+        }));
+        let _test_lock = test_env_lock_async().await;
+        let _guard = fixture.enter_repo_root();
+
+        let response = issue_get("/api/runs/bench-summary").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = read_json_body(response).await;
+        assert_eq!(body["scenario_ids"], json!(["atlas-credential-access"]));
+        assert_eq!(body["run_status"], "completed");
+        assert_eq!(body["state"], "completed");
+    }
+
     #[tokio::test]
     async fn handle_request_routes_run_summary_through_get_path() {
         let fixture = RunFixture::new("test-run");
@@ -4451,6 +5352,164 @@ mod tests {
         );
         assert_run_bound_payload_is_not_legacy_sample_data(&body);
     }
+    /// The verdict API must expose the triage tier (ADR-0077).
+    ///
+    /// ADR-0076 wrote `triage:{low|moderate|high|critical}` into the run's
+    /// provenance so an operator can rank the `Uncertain` queue, but nothing read
+    /// it: `read_final_verdict` selected four columns and stopped. A field nobody
+    /// serves is not a feature.
+    ///
+    /// This test pins the contract: the summary's verdict carries the tier and
+    /// the boundary count, so a UI can sort without re-deriving them.
+    #[test]
+    fn final_verdict_surfaces_the_triage_tier_and_boundary_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("collector.responsibility.db");
+        let conn = crate::responsibility::persistence::schema::open_responsibility_db(
+            &db_path.to_string_lossy(),
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO runs (run_id, started_at_ns, ended_at_ns, final_decision, \
+             final_severity, final_authority, decision_provenance_json) \
+             VALUES ('run-1', 1, 2, 'Uncertain', 'Warning', 'Unavailable', \
+             ?1)",
+            [r#"["observer_uncertain:x1","triage:high","boundary_evidence:250"]"#],
+        )
+        .unwrap();
+        drop(conn);
+
+        let verdict =
+            super::read_final_verdict(dir.path(), "run-1").expect("verdict must be readable");
+        assert_eq!(verdict["decision"], "Uncertain");
+        assert_eq!(
+            verdict["triage_tier"], "high",
+            "the tier must be served, not just stored: {verdict}"
+        );
+        assert_eq!(verdict["boundary_crossings"], 250);
+        assert_eq!(
+            verdict["provenance"],
+            json!([
+                "observer_uncertain:x1",
+                "triage:high",
+                "boundary_evidence:250"
+            ])
+        );
+    }
+
+    /// A run can settle on a verdict without producing an alert row.
+    ///
+    /// Measured: 9 of 209 local captures are `Uncertain` with no `final_alert_id`, because the
+    /// capture produced zero actions and the quality gate downgraded Safe to Uncertain
+    /// (ADR-0288). The verdict must still be served — a reader that only looks at
+    /// `responsibility_alerts` would otherwise see "no alerts" and miss the abstention.
+    #[test]
+    fn final_verdict_is_served_when_there_is_no_alert_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("collector.responsibility.db");
+        let conn = crate::responsibility::persistence::schema::open_responsibility_db(
+            &db_path.to_string_lossy(),
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO runs (run_id, started_at_ns, ended_at_ns, final_decision, \
+             final_severity, final_authority, decision_provenance_json) \
+             VALUES ('run-noalert', 1, 2, 'Uncertain', 'Warning', 'Unavailable', ?1)",
+            [r#"["no_observations","capture_quality:degraded"]"#],
+        )
+        .unwrap();
+        drop(conn);
+
+        let verdict = super::read_final_verdict(dir.path(), "run-noalert")
+            .expect("a verdict without an alert row must still be readable");
+        assert_eq!(verdict["decision"], "Uncertain");
+        assert!(
+            verdict["alert_id"].is_null(),
+            "a missing alert id must be null, not absent: {verdict}"
+        );
+    }
+
+    /// A run with no tier must not invent one.
+    #[test]
+    fn final_verdict_omits_absent_triage_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("collector.responsibility.db");
+        let conn = crate::responsibility::persistence::schema::open_responsibility_db(
+            &db_path.to_string_lossy(),
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO runs (run_id, started_at_ns, ended_at_ns, final_decision, \
+             final_severity, final_authority, decision_provenance_json) \
+             VALUES ('run-2', 1, 2, 'Safe', 'Info', 'Authoritative', ?1)",
+            [r#"["all_candidate_versions_reviewed"]"#],
+        )
+        .unwrap();
+        drop(conn);
+
+        let verdict =
+            super::read_final_verdict(dir.path(), "run-2").expect("verdict must be readable");
+        assert!(verdict.get("triage_tier").is_none(), "{verdict}");
+        assert!(verdict.get("boundary_crossings").is_none(), "{verdict}");
+    }
+
+    #[tokio::test]
+    async fn alert_memory_context_returns_targets_before_the_alert() {
+        let fixture = RunFixture::new("alert-memory-run");
+        fixture.write_summary(json!({
+            "run_id": "alert-memory-run",
+            "scenario_ids": ["scenario-a"],
+            "status": "completed"
+        }));
+        fixture.write_trace_log_lines(&[
+            json!({
+                "timestamp_ns": 1_000u64, "pid": 9_100, "comm": "claude", "source": "process",
+                "data": {"event": "EXEC", "pid": 9_100, "ppid": 1, "comm": "claude",
+                         "filename": "/usr/local/bin/claude", "start_time_ns": 1_000}
+            }),
+            json!({
+                "timestamp_ns": 2_000u64, "pid": 9_100, "comm": "claude", "source": "file_access",
+                "data": {"event": "FILE_OPEN", "filepath": "/home/u/.claude/memory/MEMORY.md",
+                         "access_type": "Write", "risk_level": "low"}
+            }),
+        ]);
+        let events_path = fixture.run_dir().join("trace.log");
+        let projected =
+            crate::telemetry::runtime::blocking_projection("alert-memory-run", &events_path);
+        let agent_id = projected.sessions[0]
+            .agent
+            .as_ref()
+            .expect("agent identity")
+            .id
+            .clone();
+        fixture.write_alerts_db(&[json!({
+            "alert_id": "alert-1",
+            "agent_id": agent_id,
+            "timestamp_ns": 3_000u64,
+            "display_profile": "observer_judged",
+            "decision": "unsafe",
+            "severity": "warning",
+            "confidence": 0.8,
+            "authority": "authoritative",
+            "reasoning": "test",
+            "title": "test",
+            "summary": "test",
+            "action_hint": "review"
+        })]);
+
+        let response =
+            super::serve_alert_memory_api(fixture.run_dir(), "alert-memory-run", "alert-1")
+                .await
+                .unwrap();
+        let status = response.status();
+        let body = read_json_body(response).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["schema"], "mtagentlens.alert-memory/v1");
+        assert_eq!(body["data"].as_array().unwrap().len(), 1);
+        assert_eq!(body["data"][0]["writes"], 1);
+        assert!(!body.to_string().contains("MEMORY.md"));
+    }
+
     #[tokio::test]
     async fn get_run_alerts_returns_json_rows_from_alerts_sqlite_db() {
         let fixture = RunFixture::new("test-run");
@@ -4490,7 +5549,7 @@ mod tests {
             }),
         ]);
 
-        let response = serve_alerts_api(fixture.run_dir(), "test-run", false)
+        let response = serve_alerts_api(fixture.run_dir(), "test-run", false, false)
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -4558,9 +5617,10 @@ mod tests {
             .unwrap();
         }
 
-        let response = serve_alerts_api(fixture.run_dir(), "20260716-020833-690cf50f", false)
-            .await
-            .unwrap();
+        let response =
+            serve_alerts_api(fixture.run_dir(), "20260716-020833-690cf50f", false, false)
+                .await
+                .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let body = read_json_body(response).await;
         let alerts = body.as_array().expect("alerts response must be an array");
@@ -4607,7 +5667,7 @@ mod tests {
             insert("alert-b", "run-b", 200);
         }
 
-        let response = serve_alerts_api(fixture.run_dir(), "run-a", false)
+        let response = serve_alerts_api(fixture.run_dir(), "run-a", false, false)
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -4619,7 +5679,7 @@ mod tests {
         // An unknown directory cannot be mapped to either run: refuse loudly
         // instead of serving a mixture.
         // `live` always means the newest run in the file.
-        let response = serve_alerts_api(fixture.run_dir(), "live", false)
+        let response = serve_alerts_api(fixture.run_dir(), "live", false, false)
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -4628,7 +5688,7 @@ mod tests {
         assert_eq!(alerts.len(), 1);
         assert_eq!(alerts[0]["alert_id"], "alert-b");
 
-        let response = serve_alerts_api(fixture.run_dir(), "unknown-dir", false)
+        let response = serve_alerts_api(fixture.run_dir(), "unknown-dir", false, false)
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::CONFLICT);
@@ -4812,7 +5872,7 @@ mod tests {
         .unwrap();
         drop(conn);
 
-        let response = serve_alerts_api(fixture.run_dir(), "test-run-bad-alerts", false)
+        let response = serve_alerts_api(fixture.run_dir(), "test-run-bad-alerts", false, false)
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
@@ -5214,9 +6274,14 @@ mod tests {
             })
         );
 
-        let response = serve_alerts_api(fixture.run_dir(), "test-run-summary-alerts-db", false)
-            .await
-            .unwrap();
+        let response = serve_alerts_api(
+            fixture.run_dir(),
+            "test-run-summary-alerts-db",
+            false,
+            false,
+        )
+        .await
+        .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let body = read_json_body(response).await;
         let alerts = body.as_array().expect("alerts response must be an array");
@@ -5656,7 +6721,13 @@ mod tests {
                         alert.get("summary").and_then(|v| v.as_str()).unwrap_or(""),
                         alert.get("action_hint").and_then(|v| v.as_str()),
                         alert.get("agent_id").and_then(|v| v.as_str()).unwrap_or("agent-unknown"),
-                        "[]",
+                        serde_json::to_string(
+                            &alert
+                                .get("involved_agents")
+                                .cloned()
+                                .unwrap_or_else(|| serde_json::json!([]))
+                        )
+                        .unwrap_or_else(|_| "[]".to_string()),
                         "{}",
                         "{\"steps\":[],\"total_duration_ms\":0}",
                         "{}",

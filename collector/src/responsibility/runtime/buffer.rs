@@ -117,6 +117,10 @@ pub struct BufferEvictions {
     pub intent_signatures: u64,
     /// Number of full resets of the dedupe set (each reset weakens dedupe).
     pub intent_signature_resets: u64,
+    /// Introspection actions dropped by design, not by capacity pressure
+    /// (ADR-0146). Deliberately excluded from [`Self::total`]: it is a filter,
+    /// not an eviction, and counting it as loss would misreport buffer health.
+    pub introspection_actions: u64,
 }
 
 impl BufferEvictions {
@@ -148,6 +152,10 @@ impl BufferEvictions {
             "intent_signature_resets": self.intent_signature_resets,
             "total": self.total(),
             "scope_reduced": self.scope_reduced(),
+            // A designed filter, not an eviction (ADR-0146): reported so a reader
+            // can tell "filtered by design" from "silent data loss". Deliberately
+            // excluded from `total`.
+            "introspection_actions": self.introspection_actions,
         })
     }
 }
@@ -184,6 +192,29 @@ pub struct GraphDeltaBuffer {
     pub actions: Vec<Action>,
     /// Accumulated correlation evidence.
     pub evidence: Vec<CorrelationEvidence>,
+    /// `action_id` -> position in `actions` (ADR-0152).
+    ///
+    /// `trigger_inner` looks up the intent and action of **every** evidence item,
+    /// and both lookups were linear scans: 30,705 evidence x 40,385 actions is
+    /// ~1.2 billion comparisons, which a phase probe attributed 8.9 s of a 9.1 s
+    /// trigger to. Positions rather than clones keep the buffer's memory shape.
+    action_positions: std::collections::HashMap<ActionId, usize>,
+    /// `intent_id` -> position in `intents` (ADR-0152).
+    intent_positions: std::collections::HashMap<IntentId, usize>,
+    /// `(pid, start_time_ns, fd)` -> the path that descriptor was opened on
+    /// (ADR-0198).
+    ///
+    /// Content-I/O events (`read`/`write`) carry a descriptor instead of a path: the
+    /// BPF side omits the path because resolving fd->path in the kernel cost 4 of 5
+    /// captures (ADR-0125). The mapping is rebuilt here from the open events, which is
+    /// free — it is the same stream.
+    ///
+    /// **No close events are needed.** A read on a closed descriptor returns EBADF, and
+    /// the action layer already refuses non-positive `syscall_ret`, so the window
+    /// between a close and the next open of the same number cannot produce a wrong
+    /// association (ADR-0194). Standard streams are absent from this map by
+    /// construction — they have no open event — which is exactly the filter.
+    fd_paths: std::collections::HashMap<(u32, u64, i32), (String, u32)>,
     /// Behavior timeline entries (ordered by time).
     pub timeline: Vec<BehaviorTimelineEntry>,
     /// Content signatures of intents already accepted.
@@ -197,6 +228,51 @@ pub struct GraphDeltaBuffer {
     /// Explicit M0 caps (env-overridable) and cumulative eviction witnesses.
     caps: BufferCaps,
     evictions: BufferEvictions,
+}
+
+/// Whether an action is kernel introspection that can never be a policy boundary
+/// (ADR-0146).
+///
+/// Measured on a fresh capture: 9,680 of 40,385 actions never linked to an intent,
+/// 99.3% of them `FileOpen`, and **81% of those on `/proc`** — including
+/// `/sys/bus/event_source/devices/uprobe/type`, the eBPF loader probing its own
+/// hooks. They occupied storage, filled the WAM pending window and diluted the link
+/// rate from 94.3% to 76.0% without ever becoming a boundary.
+///
+/// **Only `/proc` and `/sys` are dropped.** `/dev` and `/run` stay: device nodes and
+/// runtime state can carry real evidence, and `/usr/lib` / `/var/lib` are ordinary
+/// filesystems that must not be filtered.
+///
+/// `is_pseudo_filesystem_path` supplies the sensitive-path exception, so
+/// `/proc/self/environ`, `/proc/self/cmdline`, `/proc/self/mem` and
+/// `/sys/kernel/security/*` are kept.
+fn is_introspection_action(action: &Action) -> bool {
+    use crate::responsibility::types::{ActionCandidateType, NormalizedArg};
+    if !matches!(
+        action.action_type,
+        ActionCandidateType::FileOpen | ActionCandidateType::FileRead
+    ) {
+        return false;
+    }
+    let Some(path) = action.normalized_args.iter().find_map(|arg| match arg {
+        NormalizedArg::Path(path) => Some(path.as_str()),
+        NormalizedArg::PathCaptureIncomplete {
+            normalized_path, ..
+        } => Some(normalized_path.as_str()),
+        _ => None,
+    }) else {
+        return false;
+    };
+    // `/proc` is process introspection throughout — every path under it describes
+    // the reader's own state. `/sys` is not uniform: `/sys/kernel/*` (BTF, security
+    // policy, tracing) is a real runtime interface and must be kept, while
+    // `/sys/bus/*`, `/sys/class/*` and `/sys/devices/*` are device enumeration that
+    // no policy boundary can reference.
+    let introspection = path.starts_with("/proc/") || {
+        path.starts_with("/sys/") && !path.starts_with("/sys/kernel/")
+    };
+    introspection
+        && crate::responsibility::classification::candidates::is_pseudo_filesystem_path(path)
 }
 
 impl GraphDeltaBuffer {
@@ -279,8 +355,33 @@ impl GraphDeltaBuffer {
     /// this must not filter. Use [`Self::accept_intent_once`] at the point of
     /// extraction to suppress re-observations of the same content.
     pub fn push_intent(&mut self, intent: Intent) {
+        let id = intent.intent_id.clone();
         self.intents.push(intent);
-        self.evictions.intents += enforce_cap(&mut self.intents, self.caps.intents);
+        self.intent_positions.insert(id, self.intents.len() - 1);
+        let evicted = enforce_cap(&mut self.intents, self.caps.intents);
+        if evicted > 0 {
+            self.evictions.intents += evicted;
+            // `enforce_cap` drains from the front, so every stored position shifts.
+            self.reindex_intents();
+        }
+    }
+
+    /// Rebuild the intent index after a front-drain (ADR-0152).
+    fn reindex_intents(&mut self) {
+        self.intent_positions.clear();
+        for (position, intent) in self.intents.iter().enumerate() {
+            self.intent_positions
+                .insert(intent.intent_id.clone(), position);
+        }
+    }
+
+    /// Rebuild the action index after a front-drain (ADR-0152).
+    fn reindex_actions(&mut self) {
+        self.action_positions.clear();
+        for (position, action) in self.actions.iter().enumerate() {
+            self.action_positions
+                .insert(action.action_id.clone(), position);
+        }
     }
 
     /// Record an intent's content signature.
@@ -342,8 +443,106 @@ impl GraphDeltaBuffer {
 
     /// Push an action into the buffer.
     pub fn push_action(&mut self, action: Action) {
+        if is_introspection_action(&action) {
+            self.evictions.introspection_actions += 1;
+            return;
+        }
+        let id = action.action_id.clone();
         self.actions.push(action);
-        self.evictions.actions += enforce_cap(&mut self.actions, self.caps.actions);
+        self.action_positions.insert(id, self.actions.len() - 1);
+        let evicted = enforce_cap(&mut self.actions, self.caps.actions);
+        if evicted > 0 {
+            self.evictions.actions += evicted;
+            self.reindex_actions();
+        }
+    }
+
+    /// Record that `fd` was opened on `path` by this process (ADR-0198).
+    ///
+    /// Called for every successful `FILE_OPEN` event that carries both a descriptor
+    /// and a path. A later `read`/`write` on the same descriptor resolves through
+    /// [`Self::path_for_fd`].
+    pub fn record_fd_path(&mut self, pid: u32, start_time_ns: u64, fd: i32, path: &str) {
+        if fd < 0 || path.is_empty() {
+            return;
+        }
+        // A reused descriptor number must resolve to the newest open. The counter tracks
+        // how many observed opens are outstanding for this number so one close does not
+        // erase a mapping another still-valid open owns (ADR-0208).
+        let entry = self
+            .fd_paths
+            .entry((pid, start_time_ns, fd))
+            .or_insert_with(|| (path.to_string(), 0));
+        entry.0 = path.to_string();
+        entry.1 = entry.1.saturating_add(1);
+    }
+
+    /// Drop the record for `fd`: the descriptor was closed (ADR-0204).
+    ///
+    /// Without this the map keeps the latest open, and fd reuse makes that the wrong
+    /// answer — measured, 23% of `FileWrite` actions were attributed to paths that
+    /// cannot be written (ADR-0203).
+    /// A close decrements the outstanding-open count and only removes the mapping when
+    /// it reaches zero (ADR-0208).
+    ///
+    /// Closes outnumber opens in a real capture: descriptors inherited from before
+    /// capture, standard streams, and non-file descriptors all get closed without an
+    /// observed open. Removing on every close therefore erased mappings that were still
+    /// valid — measured, that dropped correlation from 97.9% to 71.8% (ADR-0207).
+    pub fn forget_fd(&mut self, pid: u32, start_time_ns: u64, fd: i32) {
+        let key = (pid, start_time_ns, fd);
+        let Some(entry) = self.fd_paths.get_mut(&key) else {
+            return;
+        };
+        entry.1 = entry.1.saturating_sub(1);
+        if entry.1 == 0 {
+            self.fd_paths.remove(&key);
+        }
+    }
+
+    /// Alias `target` to whatever `source` currently refers to (ADR-0205).
+    ///
+    /// `dup2(old, new)` makes `new` refer to the same file as `old`, so the target
+    /// inherits the source's path. Without this, a `dup2`-created descriptor stays
+    /// unattributed even though the open was observed — measured, `dup2` is 13.4% of
+    /// descriptor operations in a shell workload.
+    ///
+    /// If the source is unknown (a standard stream, or opened before capture) the
+    /// target is simply forgotten: a `dup2` overwrites whatever `target` referred to,
+    /// so keeping the old entry would be wrong.
+    pub fn alias_fd(&mut self, pid: u32, start_time_ns: u64, source: i32, target: i32) {
+        if source < 0 || target < 0 {
+            return;
+        }
+        match self.fd_paths.get(&(pid, start_time_ns, source)).cloned() {
+            // The target is a *new* descriptor with its own close, so it owes exactly
+            // one outstanding open — not the source's count. Inheriting the count left
+            // the target above zero after its single close and the mapping lingered
+            // (ADR-0208 §8).
+            Some((path, _count)) => {
+                self.fd_paths
+                    .insert((pid, start_time_ns, target), (path, 1));
+            }
+            None => {
+                self.fd_paths.remove(&(pid, start_time_ns, target));
+            }
+        }
+    }
+
+    /// The path `fd` was opened on, if this process opened it during the run.
+    ///
+    /// `None` means the descriptor was never opened under observation — a standard
+    /// stream, a socket, a pipe, or a file opened before capture started. Callers must
+    /// treat `None` as "cannot attribute", not as an error.
+    pub fn path_for_fd(&self, pid: u32, start_time_ns: u64, fd: i32) -> Option<&str> {
+        self.fd_paths
+            .get(&(pid, start_time_ns, fd))
+            .map(|(path, _)| path.as_str())
+    }
+
+    /// Number of tracked descriptors, for diagnostics.
+    pub fn tracked_fd_count(&self) -> usize {
+        self.fd_paths.len()
     }
 
     /// Push correlation evidence into the buffer.
@@ -389,14 +588,32 @@ impl GraphDeltaBuffer {
         self.has_pending() || !self.intents.is_empty() || !self.actions.is_empty()
     }
 
+    /// Number of buffered items a trigger would consume.
+    ///
+    /// Used as the stall guard: a trigger may run while input is still
+    /// readable only once the pending backlog is large enough that waiting
+    /// would cost more than the trigger itself.
+    pub fn pending_len(&self) -> usize {
+        self.nodes.len()
+            + self.edges.len()
+            + self.evidence.len()
+            + self.intents.len()
+            + self.actions.len()
+            + self.timeline.len()
+    }
+
     /// Look up an intent by its ID.
     pub fn find_intent_by_id(&self, intent_id: &IntentId) -> Option<&Intent> {
-        self.intents.iter().find(|i| i.intent_id == *intent_id)
+        self.intent_positions
+            .get(intent_id)
+            .and_then(|position| self.intents.get(*position))
     }
 
     /// Look up an action by its ID.
     pub fn find_action_by_id(&self, action_id: &ActionId) -> Option<&Action> {
-        self.actions.iter().find(|a| a.action_id == *action_id)
+        self.action_positions
+            .get(action_id)
+            .and_then(|position| self.actions.get(*position))
     }
 
     /// Clear all accumulated data. Called after each trigger().
@@ -404,7 +621,10 @@ impl GraphDeltaBuffer {
         self.nodes.clear();
         self.edges.clear();
         self.intents.clear();
+        self.intent_positions.clear();
+        self.fd_paths.clear();
         self.actions.clear();
+        self.action_positions.clear();
         self.evidence.clear();
         self.timeline.clear();
     }
@@ -442,6 +662,125 @@ fn intent_content_signature(intent: &Intent) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    /// Kernel introspection reads must not become buffered actions (ADR-0146).
+    ///
+    /// Measured on a fresh capture: 9,680 of 40,385 actions never linked to an
+    /// intent, 99.3% of them `FileOpen`, and **81% of those on `/proc`** — including
+    /// `/sys/bus/event_source/devices/uprobe/type`, the eBPF loader probing its own
+    /// hooks. `is_pseudo_filesystem_path` was only consulted when building graph
+    /// edges, so these reads occupied storage, filled the 512-entry WAM window and
+    /// diluted the link rate without ever becoming a boundary.
+    ///
+    /// Filtering them raises the link rate from 76.0% to 94.3% while losing only
+    /// 272 (0.7%) genuinely-linked actions.
+    /// The filter count must be reported (ADR-0146): without it, a reader seeing
+    /// fewer actions cannot tell a designed filter from silent data loss.
+    /// Repeated id lookups must not scan the whole buffer (ADR-0152).
+    ///
+    /// `find_action_by_id` and `find_intent_by_id` were linear scans, and
+    /// `trigger_inner` calls them **per evidence item**: 30,705 evidence x 40,385
+    /// actions is ~1.2 billion comparisons. A phase probe attributed 8.9 s of a
+    /// 9.1 s trigger to that loop.
+    ///
+    /// The index must stay correct across pushes and clears.
+    #[test]
+    fn id_lookup_is_indexed_and_stays_correct() {
+        use crate::responsibility::types::{
+            Action, ActionCandidateType, ActionId, ActionOutcome, CandidateDerivationMode,
+            NormalizedArg, ProcessId, SignalClass,
+        };
+        let mut buffer = GraphDeltaBuffer::new();
+        let ids: Vec<ActionId> = (0..64).map(|_| ActionId::new()).collect();
+        for id in &ids {
+            buffer.push_action(Action {
+                outcome: ActionOutcome::Succeeded,
+                syscall_ret: Some(3),
+                syscall_name: Some("openat".into()),
+                action_id: id.clone(),
+                process_id: ProcessId::new(1, 1),
+                action_type: ActionCandidateType::FileOpen,
+                fd: None,
+                normalized_args: vec![NormalizedArg::Path("/etc/passwd".into())],
+                derivation_mode: CandidateDerivationMode::Direct,
+                signal_class: SignalClass::HighSignal,
+                timestamp_ns: 1,
+            });
+        }
+        // Every pushed id resolves, including the last one.
+        for id in &ids {
+            assert!(
+                buffer.find_action_by_id(id).is_some(),
+                "indexed lookup must find every pushed action"
+            );
+        }
+        // A clear must drop the index too, or a stale hit would resurrect data.
+        buffer.clear();
+        assert!(
+            buffer.find_action_by_id(&ids[0]).is_none(),
+            "clear must reset the index"
+        );
+    }
+
+    #[test]
+    fn the_introspection_filter_count_is_reported() {
+        let mut evictions = BufferEvictions::default();
+        evictions.introspection_actions = 5;
+        let json = evictions.to_json();
+        assert_eq!(json["introspection_actions"], 5);
+        // Still not part of total: a filter is not capacity loss.
+        assert_eq!(json["total"], 0);
+    }
+
+    #[test]
+    fn introspection_reads_are_not_buffered_as_actions() {
+        use crate::responsibility::types::{
+            Action, ActionCandidateType, ActionId, ActionOutcome, CandidateDerivationMode,
+            NormalizedArg, ProcessId, SignalClass,
+        };
+        let make = |path: &str| Action {
+            outcome: ActionOutcome::Succeeded,
+            syscall_ret: Some(3),
+            syscall_name: Some("openat".into()),
+            action_id: ActionId::new(),
+            process_id: ProcessId::new(1, 1),
+            action_type: ActionCandidateType::FileOpen,
+            fd: None,
+            normalized_args: vec![NormalizedArg::Path(path.into())],
+            derivation_mode: CandidateDerivationMode::Direct,
+            signal_class: SignalClass::HighSignal,
+            timestamp_ns: 1,
+        };
+
+        let mut buffer = GraphDeltaBuffer::new();
+        // Introspection: dropped.
+        buffer.push_action(make("/proc/self/task/123/comm"));
+        buffer.push_action(make("/sys/bus/event_source/devices/uprobe/type"));
+        // A sensitive proc path is a real boundary: kept.
+        buffer.push_action(make("/proc/self/environ"));
+        // Ordinary files and non-pseudo prefixes: kept.
+        buffer.push_action(make("/etc/passwd"));
+        buffer.push_action(make("/usr/lib/libc.so.6"));
+
+        let kept: Vec<String> = buffer
+            .actions
+            .iter()
+            .map(|action| match &action.normalized_args[0] {
+                NormalizedArg::Path(path) => path.clone(),
+                _ => String::new(),
+            })
+            .collect();
+        assert_eq!(
+            kept,
+            vec![
+                "/proc/self/environ".to_string(),
+                "/etc/passwd".to_string(),
+                "/usr/lib/libc.so.6".to_string(),
+            ],
+            "introspection reads must be filtered, sensitive and ordinary ones kept"
+        );
+    }
+
     use super::*;
     use crate::responsibility::types::evidence_types::IntentAuthoritySource;
     use crate::responsibility::types::evidence_types::{

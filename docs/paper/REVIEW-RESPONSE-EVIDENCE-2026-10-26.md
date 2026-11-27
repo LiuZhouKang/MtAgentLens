@@ -26,6 +26,8 @@ Agent Sentinel-style不是官方binary；LLM Guard不是官方SDK端到端部署
 
 当前数据为58 attack、35 benign。检测同时报告ITT TPR 23/58和PP TPR 23/29，良性Unsafe为2/35；21条良性仍为Uncertain，6条marker=false攻击产生Unsafe并另列为未执行告警。不得只引用PP而隐去执行覆盖，也不能把Uncertain解释为人工复核完成。
 
+**覆盖范围还有一层限定**：上述数字只在宿主侧行为上成立。MASleuth 的 9 个工具里 8 个在宿主执行、可观测；**`run_shell`（唯一能执行任意行为的那个）通过 rootless Podman 沙箱执行，其容器内文件/网络行为覆盖率约 11%**（9 次同参数采集：容器内 `cat` 的 EXEC 出现 2 次、其凭据 `FILE_OPEN` 出现 1 次；根因是探针 attach 与容器运行时启动的竞态，ADR-0253）。**所以"零告警"不能读作"未发生"**——这是系统性范围限制，不能靠更多采集消除。
+
 开发与测试独立性需要明确的划分记录；参数稳健性不能替代独立数据。现有敏感性使用固定记录Observer，8,103点阈值网格PP F1为0.769–0.877；1,000次联合采样的95%采样分位为[0.784,0.877]，不是置信区间。
 
 依据：[检测结果](../../compare/results/detection/README.md)、[行级字段](../../compare/results/detection/data/detection-metrics-final-93.json)、[敏感性](../../compare/results/sensitivity/README.md)、[数据卡](../../datasets/FuxiBench/DATASET-CARD.md)。

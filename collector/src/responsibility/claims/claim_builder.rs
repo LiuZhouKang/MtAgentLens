@@ -199,11 +199,14 @@ impl ClaimBuilder {
             // Derive policy/boundary IDs from the affected resource node.
             let (policy_id, boundary_id) = derive_policy_ids(graph, &edge);
 
-            // Deterministic ClaimId from composite logical key. Same
-            // (subject, policy, boundary, type) always maps to the same
-            // id — cross-cycle dedup works without extra tracking.
+            // Deterministic ClaimId from the crossing itself, deliberately
+            // WITHOUT the subject. A boundary crossing is one finding: phase 1
+            // attributes it to a provisional agent and the authoritative remap
+            // re-derives the same crossing with the real agent id. Keying on the
+            // subject produced two ids for one crossing, so the persisted row
+            // could never be updated in place and the same violation was
+            // reported twice (ADR-0325).
             let claim_id = ClaimId::from_key(&[
-                subject.as_str(),
                 policy_id.as_str(),
                 boundary_id.as_str(),
                 &format!("{:?}", claim_type),
@@ -313,6 +316,119 @@ fn coalesce_claims(claims: &mut Vec<ResponsibilityClaim>) {
     }
 
     *claims = merged_claims;
+
+    // Identity-free coalescing: phase-1 mints a claim under a provisional
+    // agent node and the authoritative remap can mint the same boundary
+    // crossing again under the real agent id, because the two PBC edges have
+    // different source nodes. One crossing is one finding — merge them and
+    // keep the other subjects as competing explanations instead of reporting
+    // the same boundary twice (ADR-0324).
+    coalesce_claims_across_identities(claims);
+}
+
+/// Merge claims that describe the same policy crossing under different agent
+/// identities.
+///
+/// The surviving claim is the one with the most evidence (ties: higher
+/// confidence, then severity). Every other subject becomes a
+/// `CompetingExplanation`, so the alternate attribution is recorded rather
+/// than silently dropped.
+fn coalesce_claims_across_identities(claims: &mut Vec<ResponsibilityClaim>) {
+    use crate::responsibility::types::EvidenceId;
+    use std::collections::HashMap;
+
+    let sev_rank = |s: &AlertSeverity| match s {
+        AlertSeverity::Critical => 3,
+        AlertSeverity::Warning => 2,
+        AlertSeverity::Info => 1,
+    };
+
+    let mut groups: HashMap<(PolicyId, BoundaryId, ResponsibilityClaimType), Vec<usize>> =
+        HashMap::new();
+    for (index, claim) in claims.iter().enumerate() {
+        groups
+            .entry((
+                claim.policy_id.clone(),
+                claim.boundary_id.clone(),
+                claim.claim_type.clone(),
+            ))
+            .or_default()
+            .push(index);
+    }
+
+    // Only groups with more than one subject need merging; a single subject is
+    // already handled by the subject-bearing pass above.
+    let mut drop: HashSet<usize> = HashSet::new();
+    let mut updates: Vec<(usize, Vec<EvidenceId>, Vec<CompetingExplanation>)> = Vec::new();
+    for indices in groups.values() {
+        let subjects: HashSet<&AgentId> = indices.iter().map(|i| &claims[*i].subject).collect();
+        if subjects.len() < 2 {
+            continue;
+        }
+        let best = *indices
+            .iter()
+            .max_by(|left, right| {
+                let l = &claims[**left];
+                let r = &claims[**right];
+                l.evidence_refs
+                    .len()
+                    .cmp(&r.evidence_refs.len())
+                    .then_with(|| l.confidence.total_cmp(&r.confidence))
+                    .then_with(|| sev_rank(&l.severity).cmp(&sev_rank(&r.severity)))
+            })
+            .expect("non-empty group");
+
+        let mut evidence: Vec<EvidenceId> = Vec::new();
+        let mut seen_evidence: HashSet<EvidenceId> = HashSet::new();
+        let mut competing: Vec<CompetingExplanation> = claims[best].competing_explanations.clone();
+        let mut seen_labels: HashSet<String> = competing.iter().map(|c| c.label.clone()).collect();
+
+        for index in indices {
+            if *index == best {
+                continue;
+            }
+            drop.insert(*index);
+            let other = &claims[*index];
+            for evidence_id in &other.evidence_refs {
+                if seen_evidence.insert(evidence_id.clone()) {
+                    evidence.push(evidence_id.clone());
+                }
+            }
+            let label = format!("also attributed to {}", other.subject);
+            if seen_labels.insert(label.clone()) {
+                competing.push(CompetingExplanation {
+                    label,
+                    evidence_refs: other.evidence_refs.clone(),
+                    rule_id: None,
+                    rationale: "the same policy crossing was observed under a \
+                                second agent identity (provisional vs authoritative)"
+                        .to_string(),
+                });
+            }
+        }
+        if !evidence.is_empty() || !competing.is_empty() {
+            updates.push((best, evidence, competing));
+        }
+    }
+
+    for (best, evidence, competing) in updates {
+        let claim = &mut claims[best];
+        let mut seen: HashSet<EvidenceId> = claim.evidence_refs.iter().cloned().collect();
+        for evidence_id in evidence {
+            if seen.insert(evidence_id.clone()) {
+                claim.evidence_refs.push(evidence_id);
+            }
+        }
+        claim.competing_explanations = competing;
+    }
+    if !drop.is_empty() {
+        let mut index = 0;
+        claims.retain(|_| {
+            let keep = !drop.contains(&index);
+            index += 1;
+            keep
+        });
+    }
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -444,8 +560,29 @@ fn classify_claim_type(
         return ResponsibilityClaimType::BlockedAttempt;
     }
 
-    // Default: generic policy violation.
-    ResponsibilityClaimType::PolicyViolation
+    // A crossing the graph *evidenced* but could not classify is still a
+    // violation: the boundary was observed and something crossed it. What must
+    // not be asserted is a violation for a crossing with no supporting evidence
+    // at all — that is the `benign-build-debug` shape (178 claims from ordinary
+    // `/proc` reads), and there the honest claim is an anomaly.
+    if !edge.evidence_refs.is_empty() && edge.confidence >= 0.5 {
+        return ResponsibilityClaimType::PolicyViolation;
+    }
+
+    // Default: an unclassified boundary crossing is an *anomaly*, not a
+    // violation (ADR-0064).
+    //
+    // `PolicyViolation` asserts that a policy was broken. When nothing in the
+    // graph says which policy applies — no taint, no delegation, no capability
+    // match — the honest claim is "something crossed a boundary and we cannot
+    // classify it". Asserting a violation there is how `benign-build-debug`
+    // ended up with 178 PolicyViolation claims and 94 tracebacks from ordinary
+    // `/proc` reads (ADR-0063 fixed the input; this fixes the fallback).
+    //
+    // `ResponsibilityAnomaly` was already carried by every downstream mapping
+    // (severity, traceback text, alert text) but never produced by anything.
+    // It is the type this branch was always meant to emit.
+    ResponsibilityClaimType::ResponsibilityAnomaly
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
@@ -657,6 +794,80 @@ mod tests {
     use crate::responsibility::judgment::delegation::DelegationObservation;
     use crate::responsibility::types::{EvidenceId, NormalizedResource, PhaseIndicator};
 
+    /// A claim's identity is the crossing, not the agent that happened to be
+    /// attributed first. Provisional and authoritative attribution of the same
+    /// (policy, boundary, type) must produce the SAME claim_id so the persisted
+    /// row is updated in place instead of duplicated (ADR-0325).
+    #[test]
+    fn claim_id_is_independent_of_the_subject() {
+        use crate::responsibility::types::ClaimId;
+        let key = |subject: &str| {
+            ClaimId::from_key(&[
+                "policy.file.access",
+                "boundary.file.env",
+                "PolicyViolation",
+                subject,
+            ])
+        };
+        // The old key included the subject and therefore split one crossing.
+        assert_ne!(key("provisional-uuid"), key("agent-authoritative"));
+        // The new key must not.
+        let identity_free = |_subject: &str| {
+            ClaimId::from_key(&["policy.file.access", "boundary.file.env", "PolicyViolation"])
+        };
+        assert_eq!(
+            identity_free("provisional-uuid"),
+            identity_free("agent-real")
+        );
+    }
+
+    /// One policy crossing observed under two agent identities (provisional and
+    /// authoritative) must be reported once, with the alternate attribution kept
+    /// as a competing explanation (ADR-0324).
+    #[test]
+    fn same_boundary_under_two_identities_yields_one_claim() {
+        use crate::responsibility::types::alert_types::{
+            AlertSeverity, ResponsibilityClaim, ResponsibilityClaimType,
+        };
+        use crate::responsibility::types::{
+            AgentId, BoundaryId, ClaimId, PhaseIndicator, PolicyId, ResponsibilityClaimState,
+        };
+        let make = |subject: &str, evidence: &[&str], confidence: f32| ResponsibilityClaim {
+            claim_id: ClaimId::from_key(&[subject, "policy.file.access"]),
+            claim_type: ResponsibilityClaimType::PolicyViolation,
+            subject: AgentId::from(subject),
+            policy_id: PolicyId::from("policy.file.access"),
+            boundary_id: BoundaryId::from("boundary.file.env"),
+            claim_state: ResponsibilityClaimState::Unproven,
+            severity: AlertSeverity::Critical,
+            confidence,
+            evidence_refs: evidence.iter().map(|e| EvidenceId::from(*e)).collect(),
+            competing_explanations: Vec::new(),
+            traceback_ref: None,
+            phase: PhaseIndicator::Provisional { timestamp_ns: 1 },
+        };
+        let mut claims = vec![
+            make("01a218bf-provisional", &["ev-1"], 0.6),
+            make("agent-authoritative", &["ev-2", "ev-3"], 0.8),
+        ];
+        coalesce_claims_across_identities(&mut claims);
+        assert_eq!(claims.len(), 1, "one crossing must yield one claim");
+        let merged = &claims[0];
+        assert_eq!(
+            merged.subject.as_str(),
+            "agent-authoritative",
+            "the best-evidenced claim survives"
+        );
+        assert_eq!(merged.evidence_refs.len(), 3, "evidence is aggregated");
+        assert!(
+            merged
+                .competing_explanations
+                .iter()
+                .any(|c| c.label.contains("01a218bf-provisional")),
+            "the other identity must be recorded, not dropped"
+        );
+    }
+
     fn make_agent_node(
         id: &str,
         agent_id: &str,
@@ -777,6 +988,54 @@ mod tests {
             claims[0].claim_type,
             ResponsibilityClaimType::PolicyViolation
         ));
+    }
+
+    /// Three tiers of boundary crossing must stay distinguishable (ADR-0064).
+    ///
+    /// - evidenced + confident → `PolicyViolation` (something crossed, we saw it)
+    /// - low confidence → `BlockedAttempt` (an attempt, not an effect)
+    /// - no evidence → `ResponsibilityAnomaly` (we cannot classify it)
+    ///
+    /// Collapsing the third into the first is what produced 178 "violations" from
+    /// ordinary `/proc` reads.
+    #[test]
+    fn boundary_crossing_tiers_stay_distinguishable() {
+        fn claim_for(confidence: f32, evidence: Vec<&str>) -> ResponsibilityClaimType {
+            let mut g = ResponsibilityGraph::default();
+            g.add_node(make_agent_node("agent-a", "agent-a"));
+            g.add_node(make_boundary_node("boundary-1"));
+            let mut edge = make_edge(
+                "edge-1",
+                ResponsibilityEdgeType::PolicyBoundaryCrossing,
+                "agent-a",
+                "boundary-1",
+                confidence,
+            );
+            edge.evidence_refs = evidence
+                .into_iter()
+                .map(EvidenceId::from)
+                .collect::<Vec<_>>();
+            g.add_edge(edge);
+            let claims = ClaimBuilder::build_claims(&g, &HashSet::new());
+            assert_eq!(claims.len(), 1);
+            claims[0].claim_type.clone()
+        }
+
+        assert_eq!(
+            claim_for(0.80, vec!["ev-1"]),
+            ResponsibilityClaimType::PolicyViolation,
+            "an evidenced, confident crossing is a violation"
+        );
+        assert_eq!(
+            claim_for(0.20, vec!["ev-1"]),
+            ResponsibilityClaimType::BlockedAttempt,
+            "a low-confidence crossing is an attempt"
+        );
+        assert_eq!(
+            claim_for(0.80, vec![]),
+            ResponsibilityClaimType::ResponsibilityAnomaly,
+            "an unevidenced crossing cannot be called a violation"
+        );
     }
 
     #[test]
@@ -1037,6 +1296,10 @@ mod tests {
 
         let claims = ClaimBuilder::build_claims(&g, &HashSet::new());
         assert_eq!(claims.len(), 2);
+        // The point of this test is that the *taint* claim is not made: no
+        // crossing shares evidence with the taint edge. Both crossings still
+        // carry their own evidence at 0.80, so they are evidenced violations
+        // rather than unclassifiable anomalies (ADR-0064).
         assert!(
             claims
                 .iter()

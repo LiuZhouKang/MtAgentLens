@@ -37,7 +37,11 @@ enum drop_reason {
 	 * available at sys_exit (ADR-0039 mirror of DROP_SEND_META_MISSING).
 	 * Never silently report it as an event. */
 	DROP_RECV_META_MISSING = 5,
-	DROP_REASON_MAX = 6,
+	/* A send whose socket family this build does not model (ADR-0046).
+	 * Previously discarded with no counter at all, which made an unmodelled
+	 * transport indistinguishable from "no traffic". */
+	DROP_UNMODELLED_FAMILY = 6,
+	DROP_REASON_MAX = 7,
 };
 
 enum event_type {
@@ -87,6 +91,9 @@ enum net_peer_source {
  * dropped in the BPF program before the ring buffer. */
 #define MTL_AF_INET 2
 #define MTL_AF_INET6 10
+/* AF_UNIX: local IPC (MCP stdio bridge, local model gateways). Modeled as a
+ * channel kind since ADR-0046 instead of being filtered out. */
+#define MTL_AF_UNIX 1
 
 struct net_op_data {
 	unsigned short family;  /* AF_INET / AF_INET6 (host byte order) */
@@ -107,6 +114,17 @@ struct net_op_data {
 	 * stays inside the 680-byte struct event budget — union members share
 	 * MAX_FILENAME_LEN bytes, and this pointer is 4 bytes on x86-64. */
 	unsigned long long payload_ptr; /* nonzero when a loopback send is pending */
+	/* AF_UNIX socket identity (ADR-0046).
+	 *
+	 * A Unix-socket channel is identified by the *socket inode*, which is
+	 * system-wide unique and shared by both endpoints. `sun_path` differs
+	 * between client and server (and is empty for abstract sockets), so the
+	 * path is descriptive only; the inode is the identity. Zero means the
+	 * inode could not be read — userspace then records the channel as
+	 * identity-degraded instead of inventing a key. */
+	unsigned long long unix_inode;
+	/* 1 when the peer is AF_UNIX (SOCK_STREAM or SOCK_DGRAM). */
+	unsigned char unix_family;
 };
 
 /* What a FILE_OPERATION event describes.
@@ -119,6 +137,15 @@ enum file_op_kind {
 	FILE_OP_DELETE = 1,
 	FILE_OP_TRUNCATE = 2,
 	FILE_OP_RENAME = 3,
+	/* Content-level I/O (ADR-0195). The event carries the descriptor and the byte
+	 * count; the path is resolved in user space from the open events. */
+	FILE_OP_READ = 4,
+	FILE_OP_WRITE = 5,
+	FILE_OP_CLOSE = 6,
+	/* `dup2`/`dup3` copy a descriptor onto a target number. The target inherits the
+	 * source's path, so user space can alias the mapping instead of leaving the new
+	 * number unattributed (ADR-0205). */
+	FILE_OP_DUP = 7,
 };
 
 /* PID namespace mapping reported on EXEC. The BPF side reads the inode from

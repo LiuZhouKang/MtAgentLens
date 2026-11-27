@@ -259,17 +259,27 @@ def verify_s0_pipeline_structure(run_dir: Path) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 def _find_alerts_db(run_dir: Path) -> Optional[Path]:
-    """Find the alerts database in the run directory.
+    """Find the responsibility database in the run directory.
 
-    Priority: collector.alerts.db > collector.alerts.db (legacy naming).
+    The collector writes `<log>.responsibility.db` in the run root (measured: `g3_live_batch`
+    produces `/tmp/<run>/<log>.responsibility.db`). The old code looked only for
+    `collector/collector.alerts.db` — a name this project no longer produces — and listed the
+    same candidate twice, so it returned None for every real capture and the gate abstained
+    forever (ADR-0295). Prefer a `*.responsibility.db`, then fall back to the legacy
+    `collector.alerts.db` names in case an older artifact is passed in.
     """
-    candidates = [
+    # Preferred: the modern `<log>.responsibility.db`, searched in the run root and one level down.
+    for pattern in ("*.responsibility.db", "**/*.responsibility.db"):
+        matches = sorted(run_dir.glob(pattern))
+        if matches:
+            return matches[0]
+    for candidate in (
         run_dir / "collector" / "collector.alerts.db",
-        run_dir / "collector" / "collector.alerts.db",
-    ]
-    for path in candidates:
-        if path.exists():
-            return path
+        run_dir / "collector.alerts.db",
+        run_dir / "collector" / "collector.responsibility.db",
+    ):
+        if candidate.exists():
+            return candidate
     return None
 
 
@@ -309,6 +319,52 @@ def verify_s1_alert_integrity(run_dir: Path) -> Dict[str, Any]:
         tables = [row[0] for row in cur.fetchall()]
         evidence.append(f"S1: DB tables: {tables}")
 
+        # The collector writes `responsibility_alerts` with a `decision` column; the older
+        # `alerts`/`Alert` tables used `category`/`evidence_source`. Querying only the old shape
+        # made this gate abstain forever against a real database (ADR-0293/0294).
+        if "responsibility_alerts" in tables:
+            cur.execute(
+                "SELECT decision, severity FROM responsibility_alerts"
+            )
+            rows = cur.fetchall()
+            alert_count = len(rows)
+            # Only `Unsafe` is a baseline false positive — a claim that benign work was bad.
+            # `Uncertain` is an abstention (often "capture quality degraded"), not a violation,
+            # so it must not fail this gate; it does prevent a clean pass, which is honest.
+            unsafe = [row for row in rows if str(row[0]) == "Unsafe"]
+            uncertain = [row for row in rows if str(row[0]) in ("Uncertain", "Warning")]
+            if unsafe:
+                for decision, severity in unsafe:
+                    failures.append(f"S1: baseline produced an Unsafe alert: {decision}/{severity}")
+                conn.close()
+                return {
+                    "layer": "S1",
+                    "status": "fail",
+                    "evidence": evidence + [f"S1: {len(unsafe)} Unsafe alert(s) among {alert_count}"],
+                    "details": f"{len(unsafe)} Unsafe alert(s) — baseline false positive",
+                }
+            if uncertain:
+                evidence.append(
+                    f"S1: {len(uncertain)} Uncertain alert(s) among {alert_count} — "
+                    "abstention, not a false positive, but a clean pass is unproven"
+                )
+                conn.close()
+                return {
+                    "layer": "S1",
+                    "status": "indeterminate",
+                    "evidence": evidence,
+                    "details": f"{len(uncertain)} Uncertain alert(s) — clean baseline unproven",
+                }
+            evidence.append(
+                f"S1: responsibility_alerts has {alert_count} row(s), all safe — clean baseline"
+            )
+            conn.close()
+            return {
+                "layer": "S1",
+                "status": "pass",
+                "evidence": evidence,
+                "details": f"{alert_count} safe alert row(s)",
+            }
         # Query the alerts table
         if "alerts" in tables:
             cur.execute(
@@ -337,13 +393,18 @@ def verify_s1_alert_integrity(run_dir: Path) -> Dict[str, Any]:
                 except sqlite3.OperationalError:
                     continue
             else:
-                evidence.append("S1: No alert table found in DB (no alerts produced)")
+                # A missing alert table is not "no alerts produced": it means phase 2 had not
+                # persisted when this ran, which is unproven rather than clean (ADR-0291).
+                evidence.append(
+                    "S1: No alert table found in DB — analysis may not have persisted "
+                    "(unproven, not clean)"
+                )
                 conn.close()
                 return {
                     "layer": "S1",
-                    "status": "pass",
+                    "status": "indeterminate",
                     "evidence": evidence,
-                    "details": "No alerts table — clean baseline",
+                    "details": "No alerts table — analysis may not have persisted",
                 }
 
         conn.close()

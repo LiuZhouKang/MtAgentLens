@@ -41,25 +41,45 @@ def test_harness_documents_the_parent_child_topology() -> None:
     assert "MTL_CORRELATION_CANDIDATES_PER_ACTION" in text
 
 
-def test_repeat_mode_is_invokable_without_capture(tmp_path: Path) -> None:
-    """--repeat plans N runs and skips existing DBs without touching the network."""
+def test_repeat_mode_plans_without_capture(tmp_path: Path) -> None:
+    """--plan-only must produce the manifest without sudo, network or a model.
+
+    The previous version invoked the harness without `--plan-only`, so it tried
+    to start a real collector under `sudo` and a live model call. That made the
+    contract depend on sudo timing and on the gateway being free: under parallel
+    load it hit the 120 s subprocess timeout and failed a green tree. Planning is
+    what the caller actually depends on, so it is what this test now pins.
+    """
     result = subprocess.run(
         [sys.executable, str(SCRIPT), "--repeat", "--times", "2",
-         "--out-dir", str(tmp_path)],
+         "--out-dir", str(tmp_path), "--plan-only"],
         capture_output=True,
         text=True,
         timeout=120,
     )
-    # No sudo askpass interaction is expected to succeed here; the run either
-    # executes (if passwordless sudo works) or fails on record — but the
-    # manifest must never be fabricated. Assert on process behavior only.
-    assert result.returncode in (0, 1), result.stderr[-300:]
+    assert result.returncode == 0, result.stderr[-300:]
     manifest = tmp_path / "repeat-manifest.json"
-    if result.returncode == 0:
-        assert manifest.is_file()
-        entries = json.loads(manifest.read_text())
-        assert len(entries) == 2
-        assert all("run" in entry and "db" in entry for entry in entries)
+    assert manifest.is_file(), "plan-only must write the manifest"
+    entries = json.loads(manifest.read_text())
+    assert len(entries) == 2
+    assert all("run" in entry and "db" in entry for entry in entries)
+    assert [entry["status"] for entry in entries] == ["planned", "planned"]
+
+
+def test_plan_only_skips_existing_databases(tmp_path: Path) -> None:
+    """A planned run whose DB already exists is reported as skipped, not planned."""
+    existing = tmp_path / "run-01.log.responsibility.db"
+    existing.write_bytes(b"")
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "--repeat", "--times", "2",
+         "--out-dir", str(tmp_path), "--plan-only"],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr[-300:]
+    entries = json.loads((tmp_path / "repeat-manifest.json").read_text())
+    assert [entry["status"] for entry in entries] == ["skipped", "planned"]
 
 
 def test_harness_exposes_authority_parameters() -> None:

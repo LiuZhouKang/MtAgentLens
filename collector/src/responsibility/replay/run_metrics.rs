@@ -267,7 +267,9 @@ mod tests {
             disable_patterns: true,
             classification_config: Default::default(),
             authority: None,
+            wam_assessments: None,
             workspace_prefix: String::new(),
+            fixture_roots: None,
             fallback_agent_id: None,
             timeline: Default::default(),
             capture_quality: serde_json::json!({
@@ -311,6 +313,7 @@ mod tests {
             action_id: ActionId::new(),
             process_id: ProcessId::new(1, 1),
             action_type: ActionCandidateType::NetworkConnect,
+            fd: None,
             normalized_args: vec![],
             derivation_mode: CandidateDerivationMode::Direct,
             signal_class: SignalClass::HighSignal,

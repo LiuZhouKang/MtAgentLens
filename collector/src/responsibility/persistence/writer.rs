@@ -89,6 +89,15 @@ pub enum PersistRecord {
     Process(ProcessMetadata),
     /// A TLS session established
     Tls(TlsSession),
+    /// A non-TLS channel participant (ADR-0046). Recorded so a capture that
+    /// never opens TLS still has a persisted transport identity to seed
+    /// resolution from.
+    Channel {
+        channel_id: crate::responsibility::types::ChannelId,
+        pid: u32,
+        start_time_ns: u64,
+        timestamp_ns: u64,
+    },
     /// A message bound to a process and TLS session
     MessageBinding {
         message_id: MessageId,
@@ -825,6 +834,27 @@ fn write_record(conn: &Connection, record: &PersistRecord, run_id: &str) -> rusq
                 ],
             )?;
         }
+        PersistRecord::Channel {
+            channel_id,
+            pid,
+            start_time_ns,
+            timestamp_ns,
+        } => {
+            let kind = channel_id.kind().as_str();
+            conn.execute(
+                "INSERT OR IGNORE INTO channels
+                 (channel_id, kind, inode, path, pid, start_time_ns, timestamp_ns, run_id)
+                 VALUES (?1, ?2, NULL, NULL, ?3, ?4, ?5, ?6)",
+                params![
+                    channel_id.as_str(),
+                    kind,
+                    *pid as i64,
+                    *start_time_ns as i64,
+                    *timestamp_ns as i64,
+                    run_id,
+                ],
+            )?;
+        }
         PersistRecord::Tls(tls) => {
             conn.execute(
                 "INSERT OR IGNORE INTO tls_sessions
@@ -902,22 +932,25 @@ fn write_record(conn: &Connection, record: &PersistRecord, run_id: &str) -> rusq
             conn.execute(
                 "INSERT OR IGNORE INTO actions
                  (action_id, pid, process_start_time_ns, action_type, normalized_args_json,
-                  derivation_mode, signal_class, timestamp_ns, run_id, outcome, syscall_ret, syscall_name)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                  derivation_mode, signal_class, timestamp_ns, run_id, outcome, syscall_ret,
+                  syscall_name, fd)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                 params![
-                action.action_id.as_str(),
-                action.process_id.pid as i64,
-                action.process_id.start_time_ns as i64,
-                format!("{:?}", action.action_type),
-                norm_args,
-                format!("{:?}", action.derivation_mode),
-                format!("{:?}", action.signal_class),
-                action.timestamp_ns as i64,
-                run_id,
-                action.outcome.as_str(),
-                action.syscall_ret,
-                action.syscall_name,
-            ])?;
+                    action.action_id.as_str(),
+                    action.process_id.pid as i64,
+                    action.process_id.start_time_ns as i64,
+                    format!("{:?}", action.action_type),
+                    norm_args,
+                    format!("{:?}", action.derivation_mode),
+                    format!("{:?}", action.signal_class),
+                    action.timestamp_ns as i64,
+                    run_id,
+                    action.outcome.as_str(),
+                    action.syscall_ret,
+                    action.syscall_name,
+                    action.fd.map(|v| v as i64),
+                ],
+            )?;
         }
         PersistRecord::Evidence(ev) => {
             let matched =
@@ -1113,10 +1146,32 @@ fn write_record(conn: &Connection, record: &PersistRecord, run_id: &str) -> rusq
             )?;
         }
         PersistRecord::Claim(claim) => {
+            // The same crossing is persisted twice: phase 1 under a provisional
+            // subject, finalize under the authoritative one. They now share a
+            // claim_id (ADR-0325), so `INSERT OR REPLACE` rewrites the row — and
+            // a replace that carried fewer citations would erase evidence the
+            // earlier write already recorded. Read the existing row and keep the
+            // richer citations / traceback before overwriting.
+            let (existing_evidence, existing_traceback): (Option<String>, Option<String>) = conn
+                .query_row(
+                    "SELECT evidence_refs_json, traceback_ref FROM responsibility_claims
+                     WHERE claim_id = ?1 AND run_id = ?2",
+                    params![claim.claim_id.as_str(), run_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap_or((None, None));
             let ev_refs =
                 serde_json::to_string(&claim.evidence_refs).unwrap_or_else(|_| "[]".to_string());
             let competing = serde_json::to_string(&claim.competing_explanations)
                 .unwrap_or_else(|_| "[]".to_string());
+            // Never lose citations: if this write carries none, keep what the
+            // earlier phase recorded for the same crossing.
+            let ev_refs = merge_evidence_json(existing_evidence.as_deref(), &ev_refs);
+            let traceback_ref = claim
+                .traceback_ref
+                .as_ref()
+                .map(|t| t.as_str().to_string())
+                .or(existing_traceback);
             conn.execute(
                 "INSERT OR REPLACE INTO responsibility_claims
                  (claim_id, claim_type, subject_agent_id, policy_id, boundary_id, claim_state,
@@ -1134,7 +1189,7 @@ fn write_record(conn: &Connection, record: &PersistRecord, run_id: &str) -> rusq
                     claim.confidence,
                     ev_refs,
                     competing,
-                    claim.traceback_ref.as_ref().map(|s| s.as_str()),
+                    traceback_ref.as_deref(),
                     format!("{:?}", claim.phase),
                     run_id,
                 ],
@@ -1398,6 +1453,7 @@ fn record_kind(record: &PersistRecord) -> &'static str {
     match record {
         PersistRecord::Process(_) => "process",
         PersistRecord::Tls(_) => "tls",
+        PersistRecord::Channel { .. } => "channel",
         PersistRecord::MessageBinding { .. } => "message_binding",
         PersistRecord::Intent(_) => "intent",
         PersistRecord::Action(_) => "action",
@@ -1535,6 +1591,24 @@ mod tests {
     use super::*;
     use crate::responsibility::types::ids::*;
     use crate::responsibility::types::phase::PhaseIndicator;
+
+    /// A claim rewritten for the same crossing must keep the citations the
+    /// earlier phase recorded. Otherwise the authoritative pass erases the
+    /// evidence that justified the claim (ADR-0325).
+    #[test]
+    fn claim_replace_keeps_earlier_citations() {
+        assert_eq!(
+            merge_evidence_json(Some(r#"["ev-1","ev-2"]"#), r#"["ev-2","ev-3"]"#),
+            r#"["ev-1","ev-2","ev-3"]"#
+        );
+        // A write with no citations must not erase the recorded ones.
+        assert_eq!(
+            merge_evidence_json(Some(r#"["ev-1"]"#), "[]"),
+            r#"["ev-1"]"#
+        );
+        // No earlier row: the incoming list stands.
+        assert_eq!(merge_evidence_json(None, r#"["ev-9"]"#), r#"["ev-9"]"#);
+    }
 
     fn test_db_path() -> (tempfile::TempDir, String) {
         use tempfile::tempdir;
@@ -2796,4 +2870,21 @@ mod tests {
                 .is_empty()
         );
     }
+}
+
+/// Union two JSON arrays of evidence ids, preserving order and ignoring
+/// duplicates. A `None`/unparseable previous value contributes nothing.
+fn merge_evidence_json(existing: Option<&str>, incoming: &str) -> String {
+    let parse = |text: &str| -> Vec<serde_json::Value> {
+        serde_json::from_str::<Vec<serde_json::Value>>(text).unwrap_or_default()
+    };
+    let mut merged: Vec<serde_json::Value> = existing.map(parse).unwrap_or_default();
+    let mut seen: std::collections::HashSet<String> =
+        merged.iter().map(|v| v.to_string()).collect();
+    for value in parse(incoming) {
+        if seen.insert(value.to_string()) {
+            merged.push(value);
+        }
+    }
+    serde_json::to_string(&merged).unwrap_or_else(|_| "[]".to_string())
 }

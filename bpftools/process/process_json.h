@@ -26,6 +26,14 @@ static inline const char *file_op_event_name(int op)
 		return "FILE_TRUNCATE";
 	case FILE_OP_RENAME:
 		return "FILE_RENAME";
+	case FILE_OP_READ:
+		return "FILE_READ";
+	case FILE_OP_WRITE:
+		return "FILE_WRITE";
+	case FILE_OP_CLOSE:
+		return "FILE_CLOSE";
+	case FILE_OP_DUP:
+		return "FILE_DUP";
 	default:
 		return "FILE_OPEN";
 	}
@@ -105,8 +113,8 @@ static inline void print_syscall_result(const struct event *e)
         printf("null");
 }
 
-static inline void print_file_event(const struct event *e, uint64_t timestamp_ns,
-				    uint32_t count, const char *extra_fields)
+static inline void print_file_event_impl(const struct event *e, uint64_t timestamp_ns,
+					 uint32_t count, const char *extra_fields, int flush)
 {
 	printf("{");
 	printf("\"timestamp\":%llu,", (unsigned long long)timestamp_ns);
@@ -120,6 +128,11 @@ static inline void print_file_event(const struct event *e, uint64_t timestamp_ns
 	json_print_str(e->file_op.filepath);
 	printf(",");
 	printf("\"flags\":%d", e->file_op.flags);
+	/* The BPF side records the descriptor an `open` returned but never emitted
+	 * it, so a consumer could not associate a later read/write with the path it
+	 * touched. Emitting it is what makes user-space (pid, fd) correlation
+	 * possible without a kernel-side fd->path map (ADR-0193). */
+	printf(",\"fd\":%d", e->file_op.fd);
 	if (e->file_op.op == FILE_OP_RENAME) {
 		printf(",\"filepath2\":");
 		json_print_str(e->file_op.filepath2);
@@ -134,8 +147,19 @@ static inline void print_file_event(const struct event *e, uint64_t timestamp_ns
 	}
 
 	printf("}\n");
-	fflush(stdout);
+	if (flush)
+		fflush(stdout);
 }
+
+/* Batching this flush was tried and measured worse (ADR-0123): one larger
+ * write(2) blocks longer against the bounded pipe than N small ones. Keep it
+ * per-event. */
+static inline void print_file_event(const struct event *e, uint64_t timestamp_ns,
+				    uint32_t count, const char *extra_fields)
+{
+	print_file_event_impl(e, timestamp_ns, count, extra_fields, 1);
+}
+
 
 /* ── Network events ─────────────────────────────────────────────────────── */
 
@@ -174,6 +198,8 @@ static inline const char *net_family_name(unsigned short family)
 		return "AF_INET";
 	case MTL_AF_INET6:
 		return "AF_INET6";
+	case MTL_AF_UNIX:
+		return "AF_UNIX";
 	default:
 		return "unknown";
 	}
@@ -245,6 +271,14 @@ static inline void print_network_event(const struct event *e, uint64_t timestamp
 			net_format_ipv4(e->net_op.addr, host, sizeof(host));
 		printf(",\"host\":\"%s\",\"port\":%u", host,
 		       (unsigned)e->net_op.port);
+	} else if (e->net_op.unix_family) {
+		/* AF_UNIX channel identity (ADR-0046): the socket inode is the
+		 * key. `unix_inode_available` is false when the CO-RE read failed,
+		 * so the consumer records a degraded channel instead of inventing
+		 * a key from a path that differs per endpoint. */
+		printf(",\"unix_inode\":%llu,\"unix_inode_available\":%s",
+		       (unsigned long long)e->net_op.unix_inode,
+		       e->net_op.unix_inode != 0 ? "true" : "false");
 	} else {
 		/* The address could not be decoded (short addrlen or an
 		 * unreadable buffer). Saying so is the honest option;

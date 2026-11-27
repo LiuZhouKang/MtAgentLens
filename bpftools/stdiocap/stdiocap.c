@@ -141,6 +141,23 @@ static void sig_int(int signo)
 }
 
 
+/* Name of the syscall family that produced a stdio event. */
+static const char *io_kind_name(__u8 kind)
+{
+	switch (kind) {
+	case STDIO_IO_WRITE:
+		return "write";
+	case STDIO_IO_READ:
+		return "read";
+	case STDIO_IO_WRITEV:
+		return "writev";
+	case STDIO_IO_READV:
+		return "readv";
+	default:
+		return "unknown";
+	}
+}
+
 static const char *fd_role(int fd)
 {
 	switch (fd) {
@@ -200,6 +217,11 @@ static void print_event(const struct stdiocap_event_t *event)
 	printf("\"uid\":%u,", event->uid);
 	printf("\"fd\":%d,", event->fd);
 	printf("\"fd_role\":\"%s\",", fd_role(event->fd));
+	/* Which syscall family produced these bytes (ADR-0046). A buffered runtime
+	 * flushes through writev, and a consumer that cannot tell a vector write
+	 * from a plain one cannot reason about framing. */
+	printf("\"io_kind\":\"%s\",", io_kind_name(event->io_kind));
+	printf("\"iov_count\":%u,", (unsigned)event->iov_count);
 	if (have_fd_target) {
 		printf("\"fd_target\":");
 		json_print_escaped(fd_target, strlen(fd_target));

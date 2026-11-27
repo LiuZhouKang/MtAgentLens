@@ -96,14 +96,79 @@ impl ProcessRunner {
     }
 }
 
+/// Early-drop policy for content reads.
+///
+/// A `read(2)` carries no path; user space resolves the path from the fd an
+/// earlier `open` reported. When no open for that (pid, fd) was ever observed,
+/// the read has no resource and cannot support a claim, so it is dropped
+/// before it enters the analyzer chain (ADR-0331).
+///
+/// The guard only applies once at least one open has been seen for that pid:
+/// if every open of a process was lost, its reads must still be forwarded.
+#[derive(Default)]
+struct FdOpenIndex {
+    open_fds: std::collections::HashSet<(u32, i32)>,
+    pids_with_opens: std::collections::HashSet<u32>,
+    dropped: u64,
+}
+
+impl FdOpenIndex {
+    /// Track an open/close, then answer whether this event must be dropped.
+    fn observe(&mut self, event: &serde_json::Value) -> bool {
+        let name = event.get("event").and_then(|v| v.as_str());
+        let pid = event.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let fd = event.get("fd").and_then(|v| v.as_i64()).map(|v| v as i32);
+        match (name, fd) {
+            (Some("FILE_OPEN"), Some(fd)) => {
+                self.pids_with_opens.insert(pid);
+                if self.open_fds.len() < 65_536 {
+                    self.open_fds.insert((pid, fd));
+                }
+                false
+            }
+            (Some("FILE_CLOSE"), Some(fd)) => {
+                self.open_fds.remove(&(pid, fd));
+                false
+            }
+            (Some("FILE_READ"), Some(fd))
+                if self.pids_with_opens.contains(&pid) && !self.open_fds.contains(&(pid, fd)) =>
+            {
+                self.dropped += 1;
+                if self.dropped % 100_000 == 0 {
+                    eprintln!(
+                        "[process] dropped {} reads on descriptors never opened by this runner",
+                        self.dropped
+                    );
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
 #[async_trait]
 impl Runner for ProcessRunner {
     async fn run(&mut self) -> Result<EventStream, RunnerError> {
         // Get raw JSON stream from the binary executor
         let json_stream = self.executor.get_json_stream().await?;
 
-        // Convert JSON values directly to framework Events
-        let event_stream = json_stream.map(Self::json_to_event);
+        // Optionally tee the producer JSON before conversion. `MTAGENTLENS_RAW_EVENT_LOG`
+        // names a directory; each source writes `raw-<source>.jsonl` there. This exists
+        // because the persisted database cannot answer "did the probe emit this?", which is
+        // the question that blocks locating the container-internal loss (ADR-0248/0249).
+        let tee = RawEventTee::from_env("process");
+        let mut fd_index = FdOpenIndex::default();
+        let event_stream = json_stream.filter_map(move |value| {
+            use futures::future::ready;
+            if tee.is_enabled() {
+                tee.write_line(&value.to_string());
+            }
+            if fd_index.observe(&value) {
+                return ready(None);
+            }
+            ready(Some(Self::json_to_event(value)))
+        });
 
         AnalyzerProcessor::process_through_analyzers(Box::pin(event_stream), &mut self.analyzers)
             .await
@@ -127,6 +192,30 @@ impl Runner for ProcessRunner {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A read on a descriptor this process never opened has no resolvable
+    /// path, so it is dropped before the analyzer chain (ADR-0331). The guard
+    /// must stay conservative: while a pid has no observed opens, its reads
+    /// are forwarded.
+    #[test]
+    fn fd_index_drops_reads_on_unopened_descriptors_only() {
+        let mut index = FdOpenIndex::default();
+        // No open seen yet: never drop (opens may all have been lost).
+        assert!(!index.observe(&json!({"event": "FILE_READ", "pid": 7, "fd": 9})));
+        // An observed open makes tracking live for this pid.
+        assert!(!index.observe(&json!({"event": "FILE_OPEN", "pid": 7, "fd": 3})));
+        // A read of the opened descriptor is kept.
+        assert!(!index.observe(&json!({"event": "FILE_READ", "pid": 7, "fd": 3})));
+        // A read of a descriptor never opened is dropped.
+        assert!(index.observe(&json!({"event": "FILE_READ", "pid": 7, "fd": 9})));
+        // A different pid without opens is unaffected.
+        assert!(!index.observe(&json!({"event": "FILE_READ", "pid": 8, "fd": 9})));
+        // Closing the descriptor makes it unknown again.
+        assert!(!index.observe(&json!({"event": "FILE_CLOSE", "pid": 7, "fd": 3})));
+        assert!(index.observe(&json!({"event": "FILE_READ", "pid": 7, "fd": 3})));
+        // Writes are never dropped by this guard.
+        assert!(!index.observe(&json!({"event": "FILE_WRITE", "pid": 7, "fd": 9})));
+    }
 
     #[test]
     fn test_process_runner_creation() {
@@ -310,5 +399,102 @@ mod tests {
                 return;
             }
         }
+    }
+}
+
+/// Optional tee of the raw producer JSON, enabled by `MTAGENTLENS_RAW_EVENT_LOG`.
+///
+/// The collector converts producer JSON into `Event` and drops what no analyzer keeps, so
+/// the persisted database cannot answer "did the probe emit this?" — a question that came
+/// up while locating where container-internal `cat` events are lost (ADR-0248). Without a
+/// tee, that layer boundary is unobservable from any retained artifact.
+///
+/// One file per source, append-only, opened lazily so the default path costs nothing.
+pub struct RawEventTee {
+    writer: std::sync::Mutex<Option<std::fs::File>>,
+    enabled: bool,
+}
+
+impl RawEventTee {
+    /// Build a tee for `source`, honouring the environment. `None` means "disabled".
+    pub fn from_env(source: &str) -> Self {
+        let enabled = std::env::var_os("MTAGENTLENS_RAW_EVENT_LOG").is_some();
+        if !enabled {
+            return Self {
+                writer: std::sync::Mutex::new(None),
+                enabled: false,
+            };
+        }
+        let dir = std::env::var("MTAGENTLENS_RAW_EVENT_LOG").unwrap_or_else(|_| ".".to_string());
+        let path = std::path::Path::new(&dir).join(format!("raw-{source}.jsonl"));
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .ok();
+        Self {
+            writer: std::sync::Mutex::new(file),
+            enabled: true,
+        }
+    }
+
+    /// Whether a tee is active.
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Write one producer line, verbatim.
+    pub fn write_line(&self, line: &str) {
+        let Ok(mut guard) = self.writer.lock() else {
+            return;
+        };
+        let Some(file) = guard.as_mut() else {
+            return;
+        };
+        use std::io::Write;
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+#[cfg(test)]
+mod raw_tee_tests {
+    use super::RawEventTee;
+
+    /// The tee exists so a diagnostic question can be answered from a retained artifact:
+    /// "did the probe emit this event?" Without it, that layer boundary is invisible
+    /// (ADR-0249).
+    #[test]
+    fn disabled_without_the_environment_variable() {
+        // SAFETY: env mutation is serialized by the mutex below.
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        unsafe { std::env::remove_var("MTAGENTLENS_RAW_EVENT_LOG") };
+        let tee = RawEventTee::from_env("process");
+        assert!(!tee.is_enabled());
+        // Writing is a no-op, never a panic.
+        tee.write_line("{}");
+    }
+
+    #[test]
+    fn writes_verbatim_lines_when_enabled() {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let dir = tempfile::tempdir().expect("temp dir");
+        unsafe {
+            std::env::set_var("MTAGENTLENS_RAW_EVENT_LOG", dir.path());
+        }
+        let tee = RawEventTee::from_env("process");
+        assert!(tee.is_enabled());
+        tee.write_line("{\"event\":\"EXEC\",\"pid\":7}");
+        tee.write_line("{\"event\":\"FILE_OPEN\",\"pid\":7}");
+        unsafe { std::env::remove_var("MTAGENTLENS_RAW_EVENT_LOG") };
+
+        let path = dir.path().join("raw-process.jsonl");
+        let written = std::fs::read_to_string(&path).expect("tee file exists");
+        assert_eq!(written.lines().count(), 2);
+        assert!(written.contains("FILE_OPEN"));
     }
 }

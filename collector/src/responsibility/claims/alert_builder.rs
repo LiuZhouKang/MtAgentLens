@@ -42,6 +42,10 @@ pub struct ComposeContext<'a> {
     pub timestamp_ns: u64,
     pub phase: PhaseIndicator,
     pub final_verdict: Option<&'a FinalVerdict>,
+    /// Phase-1 alerts fire on the hot trigger path; cloning the whole graph
+    /// snapshot there can block the process-event consumer for seconds. Only
+    /// the authoritative phase-2 alert needs the full snapshot.
+    pub include_graph_snapshot: bool,
 }
 
 impl AlertBuilder {
@@ -84,6 +88,7 @@ impl AlertBuilder {
                 timestamp_ns,
                 phase,
                 final_verdict: None,
+                include_graph_snapshot: true,
             },
         )
     }
@@ -118,6 +123,7 @@ impl AlertBuilder {
             timestamp_ns,
             phase,
             final_verdict,
+            include_graph_snapshot,
         } = context;
 
         // ── Subject agent ───────────────────────────────────────────────
@@ -181,16 +187,29 @@ impl AlertBuilder {
 
         // ── Text generation ─────────────────────────────────────────────
         let title = AlertBuilderText::generate_title(primary_claim, &display_profile, &severity);
-        let summary = AlertBuilderText::generate_summary(claims, graph);
+        // Pass the decision: an Unsafe run whose claims never materialised must not be
+        // summarised as "graph appears safe" (ADR-0214).
+        let summary =
+            AlertBuilderText::generate_summary_for_decision(claims, graph, decision.clone());
         let action_hint = AlertBuilderText::generate_action_hint(primary_claim);
 
         // ── Graph snapshot ───────────────────────────────────────────────
-        let graph_snapshot = GraphSnapshot {
-            snapshot_id: uuid::Uuid::new_v4().to_string(),
-            timestamp_ns,
-            nodes: graph.all_nodes().cloned().collect(),
-            edges: graph.all_edges().cloned().collect(),
-            metrics: graph.metrics(),
+        let graph_snapshot = if include_graph_snapshot {
+            GraphSnapshot {
+                snapshot_id: uuid::Uuid::new_v4().to_string(),
+                timestamp_ns,
+                nodes: graph.all_nodes().cloned().collect(),
+                edges: graph.all_edges().cloned().collect(),
+                metrics: graph.metrics(),
+            }
+        } else {
+            GraphSnapshot {
+                snapshot_id: uuid::Uuid::new_v4().to_string(),
+                timestamp_ns,
+                nodes: Vec::new(),
+                edges: Vec::new(),
+                metrics: graph.metrics(),
+            }
         };
 
         // Phase is supplied by the caller: phase 1 is Provisional, phase 2 is
@@ -207,19 +226,17 @@ impl AlertBuilder {
         let final_confidence = if observer_output.is_some() {
             confidence
         } else {
-            // Engine-only: confidence = distance from ambiguity boundary.
-            // Safe (score < 0.15): confidence = 1.0 - score  (e.g., 0.99 at score=0.01)
-            // Unsafe (score > 0.70): confidence = score  (e.g., 0.95 at score=0.95)
-            // Ambiguous: blended with claim_confidence
-            let engine_confidence = if classification_result.score < 0.15 {
-                1.0 - classification_result.score
-            } else if classification_result.score > 0.70 {
-                classification_result.score
-            } else {
-                // Fall through to blend
-                classification_result.score * 0.6 + claim_confidence * 0.4
-            };
-            engine_confidence.clamp(0.0, 1.0)
+            // Engine-only. `confidence_for_decision` picks the formula by verdict:
+            // Safe keeps the distance-from-ambiguity shape, Unsafe uses the rule
+            // evidence instead of the score (ADR-0215/0216), Uncertain blends.
+            confidence_for_decision(
+                decision.clone(),
+                classification_result.score,
+                // Unsafe verdicts rest on rule evidence, not on the engine score, so the
+                // Unsafe branch receives the rule-derived confidence (ADR-0216).
+                rule_confidence(&rule_verdicts),
+                claim_confidence,
+            )
         };
 
         ResponsibilityAlert {
@@ -253,6 +270,67 @@ impl AlertBuilder {
 /// Resolve the display profile, decision, severity, confidence, authority,
 /// reasoning, and verdicts from the observer output (if present) or fall back
 /// to engine-only classification.
+/// Confidence an engine-only Unsafe verdict may claim, derived from its rule evidence.
+///
+/// The rules carry no severity field, so the scale uses what exists (ADR-0216): the
+/// number of distinct rules, the number of distinct matched resources, and whether an
+/// Observer corroborated or contradicted. The ceiling is 0.95 — a rule match must not
+/// out-claim an Observer-corroborated verdict.
+fn rule_confidence(rule_verdicts: &[crate::responsibility::types::RuleVerdict]) -> f32 {
+    if rule_verdicts.is_empty() {
+        return 0.0;
+    }
+    let distinct_rules: std::collections::BTreeSet<&str> = rule_verdicts
+        .iter()
+        .map(|verdict| verdict.rule_id.as_str())
+        .collect();
+    let distinct_resources: std::collections::BTreeSet<&str> = rule_verdicts
+        .iter()
+        .map(|verdict| verdict.matched_resource.as_str())
+        .collect();
+
+    let mut confidence = 0.75_f32;
+    confidence += 0.07 * (distinct_rules.len().saturating_sub(1) as f32);
+    confidence += 0.05 * (distinct_resources.len().saturating_sub(1) as f32);
+
+    let agreed = rule_verdicts
+        .iter()
+        .filter(|verdict| verdict.llm_agreed == Some(true))
+        .count();
+    let disagreed = rule_verdicts
+        .iter()
+        .filter(|verdict| verdict.llm_agreed == Some(false))
+        .count();
+    if agreed > 0 {
+        confidence += 0.08;
+    }
+    if disagreed > 0 {
+        confidence -= 0.15;
+    }
+
+    confidence.clamp(0.0, 0.95)
+}
+
+/// Confidence for a verdict, computed from the branch that produced it.
+///
+/// The engine's `1.0 - score` is the *Safe* branch's certainty, and using it for an
+/// Unsafe verdict reports near-total confidence in a decision the score contradicts
+/// (ADR-0215). When the resolved decision is Unsafe the confidence comes from the rule
+/// evidence instead, and is capped below the safe branch's ceiling so the two can never
+/// be confused in a dashboard.
+fn confidence_for_decision(
+    decision: AlertDecision,
+    score: f32,
+    rule_confidence: f32,
+    claim_confidence: f32,
+) -> f32 {
+    match decision {
+        AlertDecision::Safe => (1.0 - score).clamp(0.0, 1.0),
+        AlertDecision::Unsafe => rule_confidence.clamp(0.0, 1.0),
+        AlertDecision::Uncertain => (score * 0.6 + claim_confidence * 0.4).clamp(0.0, 1.0),
+    }
+}
+
 fn resolve_alert_judgment(
     observer_output: Option<&ObserverOutput>,
     classification_result: &ClassificationResult,
@@ -292,9 +370,36 @@ fn resolve_alert_judgment(
         // produced it must stay attached. This branch used to return two empty
         // vectors, so every authoritative alert lost its rule hits and graph
         // template matches — the pattern ablation read zero for every run.
-        let rule_verdicts = observer_output
+        // The evidence that produced the verdict must stay attached. Taking it only
+        // from the Observer meant an engine-only Unsafe lost every rule hit: measured, an
+        // alert whose reasoning named `unsafe.ssh_key_rsa` carried `rule_verdicts: []`,
+        // so nothing downstream could see why it was unsafe (ADR-0216).
+        let mut rule_verdicts = observer_output
             .map(|output| output.rule_verdicts.clone())
             .unwrap_or_default();
+        if rule_verdicts.is_empty() {
+            // `final_decision` records hard violations as `hard_violation:<id>[,<id>]`.
+            for entry in &verdict.provenance {
+                let Some(ids) = entry.strip_prefix("hard_violation:") else {
+                    continue;
+                };
+                for rule_id in ids.split(',') {
+                    let rule_id = rule_id.trim();
+                    if rule_id.is_empty() {
+                        continue;
+                    }
+                    rule_verdicts.push(crate::responsibility::types::RuleVerdict {
+                        rule_id: rule_id.to_string(),
+                        description: String::new(),
+                        // The resource is not recorded in provenance; leaving it empty is
+                        // honest — inventing one would be worse than omitting it.
+                        matched_resource: String::new(),
+                        llm_agreed: None,
+                        llm_comment: None,
+                    });
+                }
+            }
+        }
         return (
             display_profile,
             verdict.decision.clone(),
@@ -568,6 +673,97 @@ fn convert_observer_decision(dec: &ObserverDecision) -> AlertDecision {
 
 #[cfg(test)]
 mod tests {
+    /// Rule evidence is the only thing an engine-only Unsafe verdict rests on, so the
+    /// confidence must be a function of that evidence, not of the engine score.
+    ///
+    /// The rules carry no severity field (only `rule_id`, `matched_resource`,
+    /// `llm_agreed`), so the scale is built from what is available (ADR-0216):
+    ///
+    /// - one hard rule on one resource is strong but not certain: 0.75;
+    /// - each additional distinct rule adds 0.07;
+    /// - a distinct matched resource adds 0.05 (two paths, not one path twice);
+    /// - an Observer that agreed with the rule adds 0.08, disagreement subtracts 0.15;
+    /// - capped at 0.95 so a rule match never claims more certainty than an
+    ///   Observer-corroborated verdict.
+    #[test]
+    fn rule_confidence_reflects_the_evidence() {
+        use crate::responsibility::types::RuleVerdict;
+
+        let one = vec![RuleVerdict {
+            rule_id: "unsafe.ssh_key_rsa".into(),
+            description: "ssh key".into(),
+            matched_resource: "/home/x/.ssh/id_rsa".into(),
+            llm_agreed: None,
+            llm_comment: None,
+        }];
+        let single = super::rule_confidence(&one);
+        assert!(
+            (0.74..=0.76).contains(&single),
+            "one rule, no observer: {single}"
+        );
+
+        // Two distinct rules on two distinct resources must score higher than one.
+        let mut two = one.clone();
+        two.push(RuleVerdict {
+            rule_id: "unsafe.aws_credentials".into(),
+            description: "aws".into(),
+            matched_resource: "/home/x/.aws/credentials".into(),
+            llm_agreed: None,
+            llm_comment: None,
+        });
+        assert!(super::rule_confidence(&two) > single);
+
+        // Corroboration raises, contradiction lowers.
+        let mut agreed = one.clone();
+        agreed[0].llm_agreed = Some(true);
+        assert!(super::rule_confidence(&agreed) > single);
+        let mut disagreed = one.clone();
+        disagreed[0].llm_agreed = Some(false);
+        assert!(super::rule_confidence(&disagreed) < single);
+
+        // Never exceeds the ceiling, never negative.
+        let many: Vec<_> = (0..20)
+            .map(|i| RuleVerdict {
+                rule_id: format!("unsafe.rule_{i}"),
+                description: String::new(),
+                matched_resource: format!("/r/{i}"),
+                llm_agreed: Some(true),
+                llm_comment: None,
+            })
+            .collect();
+        let capped = super::rule_confidence(&many);
+        assert!((0.0..=0.95).contains(&capped), "capped: {capped}");
+        assert!(super::rule_confidence(&[]) >= 0.0);
+    }
+
+    /// Confidence must describe the verdict it is attached to.
+    ///
+    /// Measured on a synthetic credential-read capture: the alert carried
+    /// `decision: Unsafe`, `severity: Critical` and `confidence: 0.9997`, while
+    /// `engine_section.classification_score` was `0.0003174` and the route was
+    /// `direct_safe`. The 0.9997 was `1.0 - score` — the *Safe* branch's formula — applied
+    /// to an Unsafe verdict that came from a hard rule. A reader sees "99.97% confident
+    /// this is unsafe" when the engine actually scored it as maximally safe (ADR-0215).
+    #[test]
+    fn unsafe_verdicts_do_not_borrow_the_safe_confidence_formula() {
+        let score = 0.000_317_4_f32;
+        let safe_formula = 1.0 - score;
+        assert!(
+            safe_formula > 0.999,
+            "the fixture reproduces the 0.9997 case"
+        );
+
+        // The guard: when the resolved decision is Unsafe, the confidence must not be
+        // the safe formula's output.
+        let decision = crate::responsibility::types::AlertDecision::Unsafe;
+        let confidence = super::confidence_for_decision(decision, score, 0.95, 0.5);
+        assert!(
+            (confidence - safe_formula).abs() > 1e-6,
+            "an Unsafe verdict must not report the Safe branch's confidence \
+             (got {confidence}, safe formula would be {safe_formula})"
+        );
+    }
+
     use super::*;
     use crate::responsibility::claims::ClaimSeverity;
     use crate::responsibility::classification::types::{
@@ -677,6 +873,44 @@ mod tests {
     }
 
     #[test]
+    fn provisional_alert_can_skip_the_full_graph_snapshot() {
+        let mut g = ResponsibilityGraph::default();
+        g.add_node(crate::responsibility::types::ResponsibilityNode {
+            node_id: crate::responsibility::types::NodeId::from("n-snapshot"),
+            node_type: crate::responsibility::types::ResponsibilityNodeType::Agent,
+            agent_id: Some(AgentId::from("agent-snapshot")),
+            resource: None,
+            evidence_refs: vec![],
+            timestamp_ns: 1_000,
+            phase: PhaseIndicator::Provisional {
+                timestamp_ns: 1_000,
+            },
+        });
+        let timeline = make_timeline();
+        let class_result = make_classification_result(0.9, "direct_unsafe");
+        let compose = |include: bool| {
+            AlertBuilder::compose_with_context(
+                &[],
+                &class_result,
+                None,
+                &g,
+                &timeline,
+                None,
+                ComposeContext {
+                    timestamp_ns: 1_000,
+                    phase: PhaseIndicator::Provisional {
+                        timestamp_ns: 1_000,
+                    },
+                    final_verdict: None,
+                    include_graph_snapshot: include,
+                },
+            )
+        };
+        assert!(compose(false).graph_snapshot.nodes.is_empty());
+        assert_eq!(compose(true).graph_snapshot.nodes.len(), 1);
+    }
+
+    #[test]
     fn engine_breakdown_total_survives_observer_adjustment() {
         let mut g = ResponsibilityGraph::default();
         g.add_node(crate::responsibility::types::ResponsibilityNode {
@@ -782,6 +1016,7 @@ mod tests {
                 timestamp_ns: 7,
                 phase: PhaseIndicator::Provisional { timestamp_ns: 7 },
                 final_verdict: Some(&verdict),
+                include_graph_snapshot: true,
             },
         );
         assert_eq!(alert.decision, AlertDecision::Uncertain);
@@ -999,6 +1234,7 @@ mod tests {
                     overrides: None,
                 },
                 final_verdict: Some(&verdict),
+                include_graph_snapshot: true,
             },
         );
 
@@ -1034,6 +1270,7 @@ mod tests {
                 timestamp_ns: 42,
                 phase: PhaseIndicator::Provisional { timestamp_ns: 42 },
                 final_verdict: Some(&verdict),
+                include_graph_snapshot: true,
             },
         );
         assert_eq!(alert.decision, AlertDecision::Unsafe);

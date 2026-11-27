@@ -33,6 +33,12 @@ pub const PROCESS_TTL_NS: u64 = 600_000_000_000;
 /// `PROCESS_TTL_NS`: a session idle for longer than a dead process is retained
 /// cannot still be producing evidence.
 const MAX_LIVE_TLS_SESSIONS: usize = 8_192;
+/// Bound on live non-TLS channels (ADR-0046). Same order as the TLS bound: a
+/// Unix-socket-heavy workload can open many, but memory must stay bounded.
+const MAX_LIVE_CHANNELS: usize = 8_192;
+/// Bound on participants recorded per channel. A shared socket legitimately
+/// has many, but a corrupted inode must not let one channel grow unbounded.
+const MAX_CHANNEL_PARTICIPANTS: usize = 64;
 /// 30 seconds in nanoseconds
 pub const ORPHAN_TTL_NS: u64 = 30_000_000_000;
 
@@ -178,6 +184,9 @@ pub struct SignalGraph {
     orphan_tls: Vec<OrphanTls>,
     /// TLS sessions that were claimed by more than one process.
     tls_collisions: Vec<TlsCollision>,
+    /// Last observation per non-TLS channel, for the TTL/FIFO bound (ADR-0046).
+    channel_last_seen: HashMap<crate::responsibility::types::ChannelId, u64>,
+    channel_newest_seen: u64,
     /// Messages recorded through either path (sum of both maps, matching the
     /// pre-M2b `SignalMetrics::message_count` definition).
     message_count: usize,
@@ -206,6 +215,8 @@ impl SignalGraph {
                 message_conversation_bindings: Vec::new(),
                 native_tool_call_observations: Vec::new(),
                 thread_to_process: HashMap::new(),
+                channel_participants: HashMap::new(),
+                process_to_agents: HashMap::new(),
                 metrics: SignalMetrics {
                     process_count: 0,
                     tls_session_count: 0,
@@ -227,6 +238,8 @@ impl SignalGraph {
             orphan_messages: Vec::new(),
             orphan_tls: Vec::new(),
             tls_collisions: Vec::new(),
+            channel_last_seen: HashMap::new(),
+            channel_newest_seen: 0,
             message_count: 0,
             lost_event_count: 0,
             live_process_evictions: 0,
@@ -639,6 +652,68 @@ impl SignalGraph {
             .or_default();
         if !participants.contains(&process_id) {
             participants.push(process_id);
+        }
+    }
+
+    /// Record a process observed on a non-TLS channel (ADR-0046).
+    ///
+    /// Mirrors [`Self::observe_tls`] but keeps the participant list
+    /// append-only: a Unix socket has no "owner" concept the way an OpenSSL
+    /// session does, and both endpoints legitimately appear on it. The bound is
+    /// enforced so a long run cannot grow the map without limit.
+    pub fn observe_channel(
+        &mut self,
+        process_id: ProcessId,
+        channel_id: crate::responsibility::types::ChannelId,
+        ts: u64,
+    ) {
+        {
+            let state = self.state_mut();
+            let participants = state
+                .channel_participants
+                .entry(channel_id.clone())
+                .or_default();
+            if !participants.contains(&process_id) {
+                participants.push(process_id);
+            }
+            if participants.len() > MAX_CHANNEL_PARTICIPANTS {
+                participants.truncate(MAX_CHANNEL_PARTICIPANTS);
+            }
+        }
+        self.channel_last_seen.insert(channel_id, ts);
+        if ts > self.channel_newest_seen {
+            self.channel_newest_seen = ts;
+        }
+        self.enforce_channel_bound();
+        self.refresh_metrics();
+    }
+
+    /// Keep the channel participant map bounded (TTL + FIFO), mirroring the
+    /// TLS bound so an unmodelled transport cannot grow memory without limit.
+    fn enforce_channel_bound(&mut self) {
+        let now_ns = self.channel_newest_seen;
+        let expired: Vec<crate::responsibility::types::ChannelId> = self
+            .channel_last_seen
+            .iter()
+            .filter(|(_, seen)| now_ns.saturating_sub(**seen) > PROCESS_TTL_NS)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in expired {
+            self.channel_last_seen.remove(&id);
+            let state = self.state_mut();
+            state.channel_participants.remove(&id);
+        }
+        while self.state.channel_participants.len() > MAX_LIVE_CHANNELS {
+            let Some(oldest) = self
+                .channel_last_seen
+                .iter()
+                .min_by_key(|(_, seen)| **seen)
+                .map(|(id, _)| id.clone())
+            else {
+                break;
+            };
+            self.channel_last_seen.remove(&oldest);
+            self.state_mut().channel_participants.remove(&oldest);
         }
     }
 
@@ -1980,5 +2055,53 @@ mod tests {
         assert_eq!(observations.len(), 2);
         assert_eq!(observations[0].process_id, low);
         assert_eq!(observations[1].process_id, high);
+    }
+
+    /// ADR-0046: a non-TLS channel is recorded and bounded like TLS.
+    #[test]
+    fn observe_channel_records_participants_append_only() {
+        use crate::responsibility::types::{ChannelId, ChannelKind};
+        let mut graph = SignalGraph::new();
+        let a = pid(900, 10);
+        let b = pid(901, 20);
+        let channel = ChannelId::unix(ChannelKind::UnixStream, 555111, None);
+        graph.observe_channel(a, channel.clone(), 100);
+        graph.observe_channel(b, channel.clone(), 200);
+        // Re-observing must not duplicate a participant.
+        graph.observe_channel(a, channel.clone(), 300);
+
+        let snap = graph.snapshot();
+        let participants = snap
+            .channel_participants
+            .get(&channel)
+            .expect("the channel must be recorded");
+        assert_eq!(
+            participants.len(),
+            2,
+            "append-only, no duplicates: {participants:?}"
+        );
+        assert!(participants.contains(&a) && participants.contains(&b));
+        // And it is NOT smuggled into the TLS maps: the two notions stay apart.
+        assert!(snap.tls_sessions_for_process(a).is_empty());
+    }
+
+    #[test]
+    fn observe_channel_keeps_the_map_bounded() {
+        use crate::responsibility::types::{ChannelId, ChannelKind};
+        let mut graph = SignalGraph::new();
+        let process = pid(902, 10);
+        for inode in 0..(MAX_LIVE_CHANNELS + 32) {
+            graph.observe_channel(
+                process,
+                ChannelId::unix(ChannelKind::UnixStream, inode as u64, None),
+                inode as u64,
+            );
+        }
+        let snap = graph.snapshot();
+        assert!(
+            snap.channel_participants.len() <= MAX_LIVE_CHANNELS,
+            "the channel map must stay bounded, got {}",
+            snap.channel_participants.len()
+        );
     }
 }

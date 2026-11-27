@@ -70,6 +70,9 @@ impl LlmStreamIdentity {
 pub(crate) struct SSEAccumulator {
     pub(crate) message_id: Option<String>,
     pub(crate) accumulated_text: String,
+    /// Reasoning bytes witnessed in thinking/reasoning deltas. Never merged
+    /// into `accumulated_text`; reasoning is not assistant content.
+    pub(crate) reasoning_chars: usize,
     /// Per-block-index accumulated JSON (fix: was single String concatenating all blocks)
     pub(crate) accumulated_json: HashMap<usize, String>,
     /// Current content block index (from content_block_start)
@@ -94,6 +97,7 @@ impl SSEAccumulator {
         Self {
             message_id: None,
             accumulated_text: String::new(),
+            reasoning_chars: 0,
             accumulated_json: HashMap::new(),
             current_block_index: None,
             events: Vec::new(),
@@ -297,7 +301,7 @@ impl SseProcessState {
     }
 
     fn handle_event(&mut self, event: Event) {
-        if event.source != "ssl" {
+        if event.source != "ssl" && event.source != "http_parser" {
             self.pending.push_back(event);
             return;
         }
@@ -313,7 +317,30 @@ impl SseProcessState {
 
         self.expire(event.timestamp);
 
-        let Some(data) = event.data.get("data").and_then(Value::as_str) else {
+        // `ssl` carries `data`; a plaintext `http_parser` response carries the
+        // body decoded by HTTPParser. Only response bodies with an SSE content
+        // type belong to this processor.
+        let data = if event.source == "ssl" {
+            event.data.get("data").and_then(Value::as_str)
+        } else {
+            if event.data.get("message_type").and_then(Value::as_str) != Some("response") {
+                self.pending.push_back(event);
+                return;
+            }
+            let is_sse = event
+                .data
+                .get("headers")
+                .and_then(Value::as_object)
+                .and_then(|headers| headers.get("content-type"))
+                .and_then(Value::as_str)
+                .is_some_and(|value| value.to_ascii_lowercase().contains("text/event-stream"));
+            if !is_sse {
+                self.pending.push_back(event);
+                return;
+            }
+            event.data.get("body").and_then(Value::as_str)
+        };
+        let Some(data) = data else {
             self.pending.push_back(event);
             return;
         };
@@ -1195,7 +1222,10 @@ impl SSEProcessor {
         // 3. We have content_block_delta events (indicates content stream)
         // 4. We have a substantial number of events (suggests real content stream)
 
-        if !accumulator.accumulated_text.is_empty() || !accumulator.accumulated_json.is_empty() {
+        if !accumulator.accumulated_text.is_empty()
+            || !accumulator.accumulated_json.is_empty()
+            || accumulator.reasoning_chars > 0
+        {
             // Still need to check per-index JSON, is_empty() on HashMap works
             return true;
         }
@@ -1533,11 +1563,11 @@ impl SSEProcessor {
                                     && let Some(thinking_value) =
                                         delta.get("thinking").and_then(|v| v.as_str())
                                 {
-                                    text = thinking_value.to_string();
+                                    accumulator.reasoning_chars += thinking_value.len();
                                     if debug {
                                         eprintln!(
-                                            "[DEBUG]     Extracted thinking_delta: '{}'",
-                                            text
+                                            "[DEBUG]     Extracted thinking_delta: {} bytes",
+                                            thinking_value.len()
                                         );
                                     }
                                 }
@@ -1627,7 +1657,12 @@ impl SSEProcessor {
                 continue;
             };
 
-            for key in ["content", "reasoning_content"] {
+            if let Some(reasoning) = delta.get("reasoning_content").and_then(|v| v.as_str())
+                && !reasoning.is_empty()
+            {
+                accumulator.reasoning_chars += reasoning.len();
+            }
+            for key in ["content"] {
                 if let Some(text) = delta.get(key).and_then(|v| v.as_str())
                     && !text.is_empty()
                 {
@@ -1718,7 +1753,7 @@ impl SSEProcessor {
             .collect();
 
         // Calculate total size from both content types
-        let total_size = json_content.len() + text_content.len();
+        let total_size = json_content.len() + text_content.len() + accumulator.reasoning_chars;
 
         // Create SSE processor event with timing information
         let sse_processor_event = SSEProcessorEvent::new(
@@ -1726,7 +1761,12 @@ impl SSEProcessor {
             accumulator.message_id.clone(),
             accumulator.start_time,
             accumulator.end_time,
-            "ssl".to_string(),
+            original_event
+                .data
+                .get("original_source")
+                .and_then(Value::as_str)
+                .unwrap_or(original_event.source.as_str())
+                .to_string(),
             original_event
                 .data
                 .get("function")
@@ -1750,7 +1790,9 @@ impl SSEProcessor {
         .with_first_content_time(accumulator.first_content_time);
 
         // Convert to framework Event
-        sse_processor_event.to_event(original_event)
+        sse_processor_event
+            .with_reasoning_chars(accumulator.reasoning_chars)
+            .to_event(original_event)
     }
 }
 
@@ -1855,6 +1897,24 @@ mod tests {
         )
     }
 
+    fn http_parser_event(body: &str) -> Event {
+        Event::new_with_timestamp(
+            1,
+            "http_parser".to_string(),
+            43,
+            "python".to_string(),
+            json!({
+                "pid": 4243,
+                "tid": 4243,
+                "message_type": "response",
+                "status_code": 200,
+                "headers": {"content-type": "text/event-stream; charset=utf-8"},
+                "body": body,
+                "original_source": "process",
+            }),
+        )
+    }
+
     fn first_content_time(event: &Event) -> Option<u64> {
         event
             .data
@@ -1890,6 +1950,23 @@ mod tests {
     /// `data: [DONE]` sentinel. A finalize rule that only inspects the `event`
     /// field can therefore never fire, and the stream used to sit in the
     /// buffer until the idle timeout discarded it.
+    #[tokio::test]
+    async fn plaintext_http_parser_response_feeds_sse_processor() {
+        let body = concat!(
+            "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",",
+            "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hello\"}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let out = run(vec![http_parser_event(body)]).await;
+        let merged = merged(&out);
+        assert!(
+            !merged.is_empty(),
+            "plaintext HTTP/SSE response must be parsed: {out:?}"
+        );
+        assert_eq!(merged[0].data["original_source"], "process");
+        assert!(text_of(merged[0]).contains("hello"));
+    }
+
     #[tokio::test]
     async fn openai_stream_finalizes_on_done_sentinel() {
         let chunks = vec![
@@ -2023,6 +2100,48 @@ mod tests {
         assert!(
             merged(&out).is_empty(),
             "an unterminated Anthropic stream must not emit a merged event"
+        );
+    }
+
+    #[tokio::test]
+    async fn thinking_is_counted_but_never_becomes_assistant_content() {
+        let chunks = vec![
+            ssl_event_at(
+                10,
+                72,
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_reason\"}}\n\n",
+            ),
+            ssl_event_at(
+                20,
+                72,
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hidden\"}}\n\n",
+            ),
+            ssl_event_at(
+                30,
+                72,
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello\"}}\n\n",
+            ),
+            ssl_event_at(
+                40,
+                72,
+                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+            ),
+        ];
+        let out = run(chunks).await;
+        let events = merged(&out);
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            text_of(events[0]),
+            "Hello",
+            "reasoning must not be merged into assistant content"
+        );
+        assert_eq!(
+            events[0]
+                .data
+                .get("reasoning_chars")
+                .and_then(|v| v.as_u64()),
+            Some(6),
+            "witnessed reasoning bytes are counted separately"
         );
     }
 

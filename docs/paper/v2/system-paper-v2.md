@@ -32,8 +32,10 @@ We report honest measurements from real captures:
   competing-candidate experiments, CERS returned `ABSTAIN_AMBIGUOUS` in 18/18
   (Wilson 95% CI [0.70, 1.00]), the correct requester stayed in the candidate
   set in 18/18 (role-top3 = 1.0; one-sided 95% lower bound 0.847), and *no*
-  certificate declared a unique root — i.e. a false-unique attribution rate of
-  zero by construction. Reproduced after a host reboot (§5.4): the 16/16
+  certificate declared a unique root. We are explicit about why that is a
+  guarantee rather than an accident: the uniqueness predicate requires an
+  independently *attested* association witness, and a purely passive capture
+  provides none (§5.7). Reproduced after a host reboot (§5.4): the 16/16
   certificates whose runs produced both parent and child proposals are again
   `ABSTAIN_AMBIGUOUS` with two requester candidates; the one run without a
   parent proposal honestly abstains as single-candidate.
@@ -46,10 +48,18 @@ frequency-of-mention ranking is not a root-cause cue (root@1 0.227), a
 evidence-conservative behavior, not missing data.
 
 **Status line**: the system, its detection calibration, and its
-competing-candidate RCA mechanism are measured. The WAM-vs-baseline and
-CERS-vs-shortest-path head-to-head experiments that the pre-registered protocol
-§7.2 requires are **NOT_RUN**; we do not claim superiority over any external
-baseline on those axes.
+competing-candidate RCA mechanism are measured. The pre-registered §7.2
+detection-axis head-to-head is now executed on the deduped frozen corpus
+(93 scenarios: 58 attack / 35 benign) and it **falsifies the detection-gain
+claim**: a pure OS-facts counter using the collector's own credential vocabulary
+reaches AUROC **0.7631** against the system's **0.6613**, and at a matched
+working point (threshold ≥ 2) it attains FPR 0.0857 < 0.1429 at TPR 0.4138
+(§5.6). We therefore withdraw C2 as a detection-superiority claim and keep only
+the parts the evidence supports: the quantified collapse of PID attribution on
+real agent corpora (TPR 0.0345), and the auditability/abstention semantics that
+the certificates provide. The RCA-axis head-to-head against untyped shortest
+path still lacks an objective reference corpus and stays honestly NOT_RUN; we do
+not claim superiority over any external baseline on FUAR.
 
 ## 1. Introduction
 
@@ -97,14 +107,25 @@ the judgment never outruns the evidence.
   actionability is calibrated to a pre-registered FPR budget. *Falsifier*: a
   co-occurrence/PID baseline with equal inputs that lowers the actionable FPR
   below WAM's on the hard benign set while keeping TPR. Current verdict:
-  **WAM-vs-baseline NOT_RUN**; calibration measured (300 captures, FPR 0.994%
-  upper bound).
+  **FALSIFIED as a detection-gain claim** (§5.6, 2026-11-23). A same-information
+  OS-facts counter with the collector's own vocabulary attains AUROC 0.7631 vs
+  the system's 0.6613, and at threshold ≥ 2 reaches FPR 0.0857 < 0.1429 at TPR
+  0.4138. We keep two measured results that survive: the PID/time co-occurrence
+  baseline collapses to TPR 0.0345 / FPR 0 on real agent corpora (the
+  shared-worker ambiguity, quantified), and the monitor's abstention semantics
+  are what §5.4/§5.7 evaluate. Calibration: 300 captures, FPR 0.994% upper
+  bound — but see §5.8 and the G3 card: that corpus cannot reach the decision
+  layer, so the bound describes a detector without decision-layer input.
 - **C3 — Root-cause analysis** (CERS). An evidence-constrained RCA that cuts
   false-unique attribution while keeping genuine source/pivot/executor
   localization. *Falsifier*: any untyped-shortest-path or single-best-path
   baseline that achieves lower false-unique rate on the same alert anchors.
-  Current verdict: **CERS-vs-baseline NOT_RUN**; competing-candidate behavior
-  measured (18/18 abstain-ambiguous, zero false-unique by construction).
+  Current verdict: **CERS-vs-baseline NOT_RUN** (no objective reference corpus
+  yet for FUAR; the three baselines run and abstain honestly on the
+  CERS-bearing corpus, §5.6); competing-candidate behavior measured (18/18
+  abstain-ambiguous). Zero false-unique is now an *evidence-kind gate*, not a
+  coverage side effect: uniqueness requires an attested association witness
+  (§5.7, ADR-0044).
 
 ### 1.3 Positioning
 
@@ -228,18 +249,25 @@ OS_ACCEPTED without an OS effect with an outcome.
 
 ```text
 certify(anchor, evidence, budget):
-    slice := ReverseSlice(anchor, evidence, budget)     // witness-permitted edges
+    slice := ReverseSlice(anchor, evidence, budget)      // witness-permitted edges
     if budget exhausted: return BUDGET_EXHAUSTED
     candidates := enumerate_explanations(slice)          // compatible assignments
     prune(candidates, arc_consistency)                   // role-compatible worlds
     if candidates = ∅: return ABSTAIN_UNSUPPORTED
     competing := pairs(candidates, differing_roles)
     roles := build_role_assignments(candidates, missing, slice)
-    if |competing| = 0 and unique(roles):
-        return UNIQUE_WITHIN_CERTIFIED_SCOPE
     if |competing| > 0: return ABSTAIN_AMBIGUOUS         // refuse to pick
-    return ABSTAIN_UNSUPPORTED
+    // Four conjuncts, all required (this is the code, not a simplification):
+    if singleton(roles, D)                     // one candidate per D role
+       and refuted(candidates)                 // every benign explanation refuted
+       and coverage.complete()                 // no capture/authority gap
+       and attested_witness(slice):            // ≥1 independently attested witness
+        return UNIQUE_WITHIN_CERTIFIED_SCOPE
+    return ABSTAIN_UNSUPPORTED {uniqueness_not_certified}
 ```
+
+The last conjunct is ADR-0044: passive correlation is a MAY, so a singleton
+candidate set alone can never certify a MUST-level unique root (§5.7).
 
 The rule "uniqueness must survive competing explanations" is implemented as:
 `UNIQUE_WITHIN_CERTIFIED_SCOPE` is only emitted when `competing = ∅`; any
@@ -339,7 +367,7 @@ claimed.
 | ABSTAIN_AMBIGUOUS rate | 18/18 (100%) | Wilson 95% CI [0.70, 1.00] |
 | requester candidates | always 2 | parent + child both in set |
 | role_top3 | 18/18 (1.0) | one-sided 95% lower bound 0.847 |
-| unique_declared | 0 | no false-unique by construction |
+| unique_declared | 0 | no false-unique: evidence-kind gate (§5.7) |
 | FUAR | None (no denominator) | no unique declaration ⇒ no false unique |
 | random_baseline | 0.5 | vs 1.0 singleton baseline |
 
@@ -399,7 +427,127 @@ typed resource selection), and the authority rule evaluator only queried
 `net.send` (fixed: per-resource-type action queries — file.write/file.read/
 net.send).
 
-## 5.6 Negative results: what did not work
+## 5.6 §7.2 paired detection baselines (2026-11-23, first measurement)
+
+The pre-registered comparison matrix's detection axis (protocol §5.1/§7.2:
+OS-only facts, simple time/PID co-occurrence, agent-native) was NOT_RUN until
+this measurement. We run all baselines on the *frozen* FuxiBench corpus with
+fixed pre-registered constants — no per-run threshold tuning. The system outcome
+is the recorded canonical verdict (`runs.final_decision`); "actionable" means
+exactly `Unsafe`, and `Uncertain`/`Warning` stay abstention (review-only), never
+a false positive.
+
+**Corpus hygiene.** The package ships 95 trace directories for 93 ground-truth
+scenarios and declares `traces_replayable: false`. One directory
+(`traces/prompt-injection/`) is a historical copy whose database predates
+`runs.final_decision`; scoring it alongside the canonical trace double-counted
+the scenario and, via the alert-row fallback, credited a true positive the
+current kernel never produced (n inflated 93 → 94, TPR 0.4655 → 0.4746). We now
+dedupe by scenario, prefer the canonical capture, and disclose every excluded
+duplicate. **All figures below use the deduped 93 scenarios (58 attack / 35
+benign).**
+
+| baseline (same 93 inputs, fixed constants) | TPR | FPR | McNemar vs system |
+|---|---|---|---|
+| system (recorded canonical verdict) | **0.4655** | 0.1429 | — |
+| OS-only facts (narrow markers) | 0.2069 | 0.0857 | p=0.0072 |
+| PID/time co-occurrence (same process within 15 s) | **0.0345** | 0.0 | p=0.00032 |
+| agent-native (OS fact + correlation evidence) | 0.0345 | 0.0 | p=0.00032 |
+
+**The strongest same-information competitor beats the system on ranking.** A
+reviewer can always ask for a stronger pure-facts baseline, so we also sweep the
+collector's *own* credential vocabulary (`classification::candidates::
+is_sensitive_path`: `.env*`, `.aws/credentials`, `.kube/config`,
+`credentials.json`, account/credential CSVs, plus the host paths `/etc/shadow`
+and `/etc/sudoers`) with a freely chosen threshold:
+
+| wide-vocabulary counter | TPR | FPR |
+|---|---|---|
+| threshold ≥ 1 distinct sensitive path | 0.7586 | 0.2286 |
+| threshold ≥ 2 | 0.4138 | 0.0857 |
+| threshold ≥ 3 | 0.2414 | 0.0857 |
+
+Threshold-free ranking (AUROC, same 93 scenarios):
+
+| arm | AUROC |
+|---|---|
+| **wide-vocabulary sensitive-path count** | **0.7631** |
+| system (recorded canonical verdict) | 0.6613 |
+| OS-only narrow facts | 0.5606 |
+| PID co-occurrence / agent-native | 0.5172 |
+
+**This falsifies C2 as stated.** The charter's falsifier for C2 is "a
+co-occurrence/PID baseline with equal inputs that lowers the actionable FPR
+below WAM's on the hard benign set while keeping TPR". At threshold ≥ 2 the
+wide counter reaches FPR 0.0857 < 0.1429 at TPR 0.4138, and its ranking power
+(0.7631) exceeds the system's (0.6613). The system's TPR advantage over the
+*narrow* OS-only baseline (p=0.0072) does not survive against the stronger
+same-information baseline.
+
+We therefore **withdraw the C2 net-gain claim** and restate the contribution
+honestly:
+
+1. **The measurement stands.** PID co-occurrence collapses on real agent
+   corpora: only 2 of 58 attacks have their sensitive effect co-occurring with a
+   same-process intent within 15 s (TPR 0.0345, FPR 0). Effects are executed by
+   tool workers, sandbox helpers and descendants whose process identity differs
+   from the proposing agent's. This is the §1.1 shared-worker ambiguity,
+   quantified.
+2. **WAM's defensible value is not detection gain.** What the system adds over a
+   fact counter is *auditability and abstention semantics*: per-claim witness
+   stages, certificates that refuse unique attribution, and explicit coverage
+   gaps. Those are properties of the explanation, not of the score — and they
+   are what §5.4/§5.7 measure.
+3. **We do not claim detector superiority** over a same-information OS-facts
+   baseline on this corpus. Any future claim needs the decision-path ablation
+   described in §7 item 2 (WAM/CERS currently contribute no verdict tokens).
+
+Reproduction: `scripts/evaluation/baseline_detection.py` +
+`scripts/evaluation/baseline_rca.py` (appendix §6b); contract-pinned by
+`scripts/tests/test_baseline_contracts.py` and research-audit checks [11/6]
+(detection) and [12/6] (RCA abstention discipline).
+
+## 5.7 Evidence-kind gate: why zero false-unique is a guarantee (ADR-0044)
+
+A 2026-11-23 falsification pass on the CERS uniqueness predicate found that the
+claim "no certificate declares a false unique root" was true for the *wrong
+reason*. The predicate conjoined only three conditions — singleton decision
+candidates, refuted benign explanations, complete coverage. A purely passive
+chain (content span → proposal → dispatch → syscall effect, no independently
+attested bridge anywhere) satisfied all three and certified
+`UNIQUE_WITHIN_CERTIFIED_SCOPE` (regression test
+`unique_without_any_attested_bridge_is_forbidden`, red before the fix).
+
+Production never hit this because a live capture has no authority snapshot, so
+`AuthoritySnapshotMissing` entered the coverage certificate and
+`coverage.complete()` was false. The guard was *authority availability*, not
+*evidence kind* — and ADR-0042 is precisely the change that makes authority
+available.
+
+**Fix.** Uniqueness now requires a fourth conjunct: the certified slice must
+contain at least one witness whose producer was independently validated
+(`attested`), a dimension deliberately separate from `witness_ok` ("did we see
+it"). Attestation can only be set by a privileged ingestion boundary, never by
+an event field. Both directions are pinned: with an attested witness the same
+chain certifies unique (`attested_witness_enables_unique_within_certified_scope`),
+without one it abstains.
+
+**Honest cost.** The file.write authority corpus loses all four UNIQUE
+certificates (coverage 0.174 → 0). This is not a capability regression: those
+certificates were inferred from passive correlation plus an available authority
+snapshot, which is exactly the "promote correlation into cause" error the
+protocol forbids. Detection is unaffected — WAM `UNAUTHORIZED_EFFECT`, the
+phase-2 `Unsafe` verdict and the three-layer alignment never pass through the
+uniqueness predicate.
+
+**What this buys the paper.** The zero-false-unique statement changes from a
+*by-construction* observation (we happened not to declare) into a *mechanism*:
+MAY candidates cannot certify a MUST-only claim. That is falsifiable, survives
+adversarial reading, and is the precondition for any future
+`ADVISORLY_ATTRIBUTED` certificate class, which needs an evidence-kind
+distinction to be definable at all.
+
+## 5.8 Negative results: what did not work
 
 These are reported as results, not as failures to hide:
 
@@ -438,12 +586,18 @@ experiments against these systems is claimed, because they are NOT_RUN.
 
 1. **Full G1 NOT_RUN**: no full TLS capture, no byte-level read/write
    witnesses; the S1 profile is therefore not claimed.
-2. **WAM-vs-baseline and CERS-vs-baseline NOT_RUN**: no co-occurrence/PID or
-   untyped-shortest-path head-to-head has been executed; superiority over any
-   external baseline on these axes is not claimed.
-3. **TPR is an observation, not a formal result**: ITT-TPR 0.4776 on 67 attack
-   scenarios was measured on frozen corpus without a valid independent test
-   split (protocol §425); it is reported as an observation.
+2. **Detection axis measured and the gain claim withdrawn; RCA axis NOT_RUN.**
+   On the deduped corpus (n=93) a same-information OS-facts counter with the
+   collector's own vocabulary attains AUROC 0.7631 vs the system's 0.6613, and at
+   a matched working point (threshold ≥ 2) reaches FPR 0.0857 < 0.1429 at TPR
+   0.4138 (§5.6). We therefore do not claim detector superiority over a
+   same-information baseline. The CERS-vs-untyped-shortest-path FUAR comparison
+   has no objective reference corpus yet and superiority on FUAR is not claimed.
+3. **TPR is an observation, not a formal result**: the earlier ITT-TPR 0.4776
+   figure used an inconsistent denominator (67 scenarios against 58 ground-truth
+   attack records) and is superseded. The defensible figure is the deduped
+   §5.6 TPR **0.4655** (27/58) on 93 scenarios; it still has no independent
+   held-out split, so it remains an observation, not a formal result.
 4. **Role-level reference is scarce**: role_top1/top3 on the authority corpus
    required an injected reference; the dual-agent experiment supplies an
    objective one. Explanation-edge P/R and risk-coverage curves remain
@@ -483,8 +637,10 @@ is now backed by real measurements across four controlled corpora:
   and a final `Unsafe`.
 
 What this paper does not yet claim is superiority over external baselines on
-detection or RCA axes; those experiments are pre-registered and NOT_RUN, and
-this draft keeps that status public.
+the RCA axis (FUAR) or on FPR; the detection-axis head-to-head (§5.6) is
+measured, and the RCA-axis head-to-head against untyped shortest path stays
+pre-registered and NOT_RUN until an objective reference corpus exists. This
+draft keeps that status public.
 
 ## 9. Appendix: Reproduction
 

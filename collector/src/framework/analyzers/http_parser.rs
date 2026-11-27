@@ -172,13 +172,22 @@ impl HTTPParser {
             };
 
         // Everything past the head is the body, byte-for-byte (the old
-        // split/join over `\r\n` was an identity transform).
+        // split/join over `\r\n` was an identity transform). A chunked body
+        // is decoded here so downstream SSE/CallObservation sees content, not
+        // chunk-size framing; incomplete chunk sequences stay raw.
         let body = if head_len < bytes.len() {
             let body_content = String::from_utf8_lossy(&bytes[head_len..]).into_owned();
             if body_content.trim().is_empty() {
                 None
             } else {
-                Some(body_content)
+                let is_chunked = headers
+                    .get("transfer-encoding")
+                    .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));
+                Some(if is_chunked {
+                    Self::decode_chunked_body(&body_content).unwrap_or(body_content)
+                } else {
+                    body_content
+                })
             }
         } else {
             None
@@ -198,12 +207,46 @@ impl HTTPParser {
         })
     }
 
+    /// Decode an HTTP/1.1 chunked body. Returns `None` for an incomplete or
+    /// malformed chunk sequence; callers keep the raw body in that case rather
+    /// than silently dropping evidence.
+    fn decode_chunked_body(raw: &str) -> Option<String> {
+        let bytes = raw.as_bytes();
+        let mut pos = 0usize;
+        let mut out = String::new();
+        loop {
+            let line_end = bytes[pos..]
+                .windows(2)
+                .position(|window| window == b"\r\n")?
+                + pos;
+            let size_text = std::str::from_utf8(&bytes[pos..line_end]).ok()?;
+            let size = usize::from_str_radix(size_text.split(';').next()?.trim(), 16).ok()?;
+            pos = line_end + 2;
+            if size == 0 {
+                // Trailer section (if any) must end with CRLF; the decoded body
+                // is complete regardless of trailer count.
+                return Some(out);
+            }
+            let end = pos.checked_add(size)?;
+            if end > bytes.len() {
+                return None;
+            }
+            out.push_str(std::str::from_utf8(&bytes[pos..end]).ok()?);
+            pos = end;
+            if !bytes[pos..].starts_with(b"\r\n") {
+                return None;
+            }
+            pos += 2;
+        }
+    }
+
     /// Create HTTP event from parsed message
     fn create_http_event(
         tid: u64,
         parsed_message: HTTPMessage,
         original_event: &Event,
         include_raw_data: bool,
+        original_source: &str,
     ) -> Event {
         let message_type_str = match parsed_message.message_type {
             HTTPMessageType::Request => "request",
@@ -243,7 +286,7 @@ impl HTTPParser {
             has_body,
             is_chunked,
             content_length,
-            "ssl".to_string(),
+            original_source.to_string(),
         );
 
         // Include raw data if requested
@@ -273,11 +316,53 @@ impl HTTPParser {
                 parsed_message,
                 &event,
                 include_raw_data,
+                "ssl",
             ));
         }
 
         // If not parseable as HTTP, pass through original event
         Some(event)
+    }
+
+    /// Handle a process-probe `NETWORK_PAYLOAD` carrying plaintext HTTP.
+    ///
+    /// Agents that talk to a local gateway (e.g. magpie at `127.0.0.1:3425`)
+    /// or any plaintext HTTP service never traverse `SSL_read`/`SSL_write`, so
+    /// the TLS-only parser could not see their request/response objects. The
+    /// process probe already records the loopback payload; parse it with the
+    /// same HTTP/1.x parser and keep `original_source=process` for provenance.
+    /// Non-HTTP payloads pass through untouched.
+    fn handle_process_payload(event: Event, include_raw_data: bool) -> Option<Event> {
+        if event.data.get("event").and_then(serde_json::Value::as_str) != Some("NETWORK_PAYLOAD") {
+            return Some(event);
+        }
+        if event
+            .data
+            .get("partial")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+        {
+            return Some(event);
+        }
+        let data_str = match event.data.get("data").and_then(serde_json::Value::as_str) {
+            Some(value) => value,
+            None => return Some(event),
+        };
+        if !Self::is_http_data(data_str) {
+            return Some(event);
+        }
+        let parsed_message = match Self::parse_http_message(data_str) {
+            Some(message) => message,
+            None => return Some(event),
+        };
+        let tid = event.pid as u64;
+        Some(Self::create_http_event(
+            tid,
+            parsed_message,
+            &event,
+            include_raw_data,
+            "process",
+        ))
     }
 }
 
@@ -320,6 +405,8 @@ impl Analyzer for HTTPParser {
                         return Some(event);
                     }
                     Self::handle_ssl_event(event, include_raw_data)
+                } else if event.source == "process" {
+                    Self::handle_process_payload(event, include_raw_data)
                 } else {
                     Some(event) // Pass through other events
                 }
@@ -422,5 +509,53 @@ mod tests {
         assert_eq!(parsed.data["path"], "/health");
         assert_eq!(parsed.data["has_body"], false);
         assert_eq!(parsed.data["captured_tls"]["ssl_ptr"], 4096);
+    }
+
+    #[test]
+    fn process_network_payload_is_parsed_as_plaintext_http() {
+        let raw = Event::new_with_timestamp(
+            7,
+            "process".into(),
+            42,
+            "python".into(),
+            json!({
+                "event": "NETWORK_PAYLOAD",
+                "net_op": {"recv_dir": false, "family": "AF_INET", "host": "127.0.0.1", "port": 3425},
+                "data": "POST /v1/messages?beta=true HTTP/1.1\r\nHost: 127.0.0.1:3425\r\nContent-Length: 2\r\n\r\n{}",
+            }),
+        );
+        let parsed = HTTPParser::handle_process_payload(raw, true).expect("event is kept");
+        assert_eq!(parsed.source, "http_parser");
+        assert_eq!(parsed.data["message_type"], "request");
+        assert_eq!(parsed.data["method"], "POST");
+        assert_eq!(parsed.data["path"], "/v1/messages?beta=true");
+        assert_eq!(parsed.data["original_source"], "process");
+        assert_eq!(parsed.data["body"], "{}");
+    }
+
+    #[test]
+    fn non_http_process_payload_passes_through_unchanged() {
+        let raw = Event::new_with_timestamp(
+            7,
+            "process".into(),
+            42,
+            "python".into(),
+            json!({
+                "event": "NETWORK_PAYLOAD",
+                "data": "not http at all",
+            }),
+        );
+        let parsed = HTTPParser::handle_process_payload(raw, true).expect("event is kept");
+        assert_eq!(parsed.source, "process");
+        assert_eq!(parsed.data["event"], "NETWORK_PAYLOAD");
+    }
+
+    #[test]
+    fn chunked_response_bodies_are_dechunked_before_projection() {
+        let message = HTTPParser::parse_http_message(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/event-stream\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
+        )
+        .expect("complete chunked response must parse");
+        assert_eq!(message.body.as_deref(), Some("hello world"));
     }
 }

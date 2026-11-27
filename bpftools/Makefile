@@ -209,7 +209,10 @@ $(OUTPUT)/%.skel.h: $(OUTPUT)/%.bpf.o | $(OUTPUT) $(BPFTOOL)
 
 # ── User-space loader build rules ──
 define LOADER_BUILD_RULE
-$(OUTPUT)/$(1).o: $(1)/$(1).c $(wildcard $(1)/$(1).h include/*.h) $(OUTPUT)/$(1).skel.h | $(OUTPUT)
+# `$(1)/*.h` covers sibling headers such as process/process_json.h: the loader
+# includes them, but the rule only listed `$(1)/$(1).h`, so editing one did not
+# rebuild the loader and the change silently never reached the binary (ADR-0193).
+$(OUTPUT)/$(1).o: $(1)/$(1).c $(wildcard $(1)/*.h include/*.h) $(OUTPUT)/$(1).skel.h | $(OUTPUT)
 	$$(call msg,CC,$$@)
 	$$(Q)$$(CC) $$(CFLAGS) $$(INCLUDES) -c $$< -o $$@
 endef

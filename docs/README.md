@@ -12,7 +12,8 @@ MtAgentLens 在 Linux 上采集 Agent 的 TLS 明文、进程、文件和网络�
 | 理解系统模块与数据流 | [系统架构](architecture.md) |
 | 查看统一观测重构设计 | [Agent Observability 重构 spec](superpowers/specs/2026-11-11-agent-observability-redesign-design.md)、[ADR-0022](adr/0022-unified-telemetry-and-investigation.md)、[生产级 v2 计划](superpowers/plans/2026-11-15-production-observability-v2.md) |
 | 查看 2026-11 生产化/协议/研究平面决策 | [ADR-0023 运行时](adr/0023-production-telemetry-runtime.md)、[ADR-0024 HTTP/2](adr/0024-http2-grpc-shadow-parsing.md)、[ADR-0025 WAM/CERS](adr/0025-wam-cers-research-plane.md)、[ADR-0026 OTLP](adr/0026-otlp-interop-export-posture.md)、[ADR-0027 实时归因内核](adr/0027-attribution-kernel-online-provisional-closure.md)、[ADR-0028 legacy 退役](adr/0028-retire-legacy-observability.md) |
-| 新会话交接 | [2026-11-16 session handoff](verification/2026-11-16-session-handoff.md) |
+| **新会话交接（最新）** | **[2026-11-23 session handoff](verification/2026-11-23-session-handoff.md)** |
+| 历史交接 | [2026-11-16 session handoff](verification/2026-11-16-session-handoff.md) |
 | 交接边界与 40 轮证据审计 | [2026-11-16 最终边界审计](verification/2026-11-16-final-boundary-audit.md) |
 | 查看实时归因深度设计与真实 G1 证据 | [实时归因设计](research/2026-11-15-realtime-attribution-deep-design.md)、[G1 捕获 smoke](research/2026-11-15-g1-capture-smoke.md)、[G1 17 场景 pilot](research/2026-11-15-g1-pilot.md)、[真实 HTTP/2](research/2026-11-15-g1-http2-real.md)、[M2b 证据](verification/2026-11-16-realtime-m2b.md) |
 | 查看 2026-11 一手调研 | [OSS 架构](research/2026-11-15-oss-observability-architecture.md)、[采集/规模化](research/2026-11-15-rust-capture-scale.md)、[WAM/CERS SOTA](research/2026-11-15-wam-cers-sota.md)、[语义互操作](research/2026-11-15-agent-semantics-interop.md) |

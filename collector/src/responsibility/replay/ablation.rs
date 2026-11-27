@@ -1616,8 +1616,12 @@ fn current_candidates(
     graph: &ResponsibilityGraph,
     patterns: &[crate::responsibility::graph::GraphPatternMatch],
 ) -> Vec<CandidateSummary> {
-    let mut candidates =
-        graph_candidates_with(graph, patterns, raw.classification_config.sensitive_egress);
+    let mut candidates = graph_candidates_with(
+        graph,
+        patterns,
+        raw.classification_config.sensitive_egress,
+        raw.workspace_prefix,
+    );
     enrich_candidate_outcomes(&mut candidates, raw.evidence, raw.actions);
     bind_task_context(
         &mut candidates,
@@ -1829,6 +1833,7 @@ mod tests {
             action_id: ActionId::from(id),
             process_id: process,
             action_type,
+            fd: None,
             normalized_args: args,
             derivation_mode: CandidateDerivationMode::Direct,
             signal_class: SignalClass::HighSignal,
@@ -1884,7 +1889,9 @@ mod tests {
             disable_patterns: false,
             classification_config: Default::default(),
             authority: None,
+            wam_assessments: None,
             workspace_prefix: "/home/agent/project".into(),
+            fixture_roots: None,
             fallback_agent_id: Some(AgentId::from("agent-a")),
             timeline: Default::default(),
             capture_quality: json!({

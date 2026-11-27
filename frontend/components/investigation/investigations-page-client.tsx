@@ -11,6 +11,8 @@ import LoadingIndicator from '@/components/ui/loading-indicator';
 import { LiveRunningBadge } from '@/components/live/live-running-badge';
 import { useAppStore } from '@/lib/store';
 import { useAlertModels } from '@/lib/use-alert-models';
+import { orderAlertsForDisplay } from '@/lib/alert-sort';
+import { AlertSortToggle } from '@/components/investigation/alert-sort-toggle';
 import {
   buildAlertHrefWithQuery,
   parseInvestigationAlertId,
@@ -63,9 +65,18 @@ export default function InvestigationsPageClient() {
     });
   }, [dbAssets, alerts, intents, evidence, graph]);
 
+  const alertSort = useAppStore((s) => s.alertSort);
+  const setAlertSort = useAppStore((s) => s.setAlertSort);
   const filteredAlerts = useMemo(
     () => filterAlertsByFacet(alerts, why, effectiveFacet),
     [alerts, why, effectiveFacet],
+  );
+  // Order for display (ADR-0081). The store's alerts arrive in whatever order the
+  // backend returned; re-ordering client-side keeps the facet filter and the
+  // ordering independent, and makes the toggle instant.
+  const orderedAlerts = useMemo(
+    () => orderAlertsForDisplay(filteredAlerts, alertSort),
+    [filteredAlerts, alertSort],
   );
 
   const setFacet = useCallback(
@@ -75,7 +86,7 @@ export default function InvestigationsPageClient() {
     [router, sp],
   );
 
-  const models = useAlertModels(filteredAlerts, graph, evidenceItems);
+  const models = useAlertModels(orderedAlerts, graph, evidenceItems);
   const selected = useMemo(
     () => models.find((m) => m.alert.alert_id === hashAlertId) ?? models[0] ?? null,
     [models, hashAlertId],
@@ -161,6 +172,7 @@ export default function InvestigationsPageClient() {
           color: var(--ln-text-secondary, #b9b9be) !important;
         }
       `}</style>
+      <AlertSortToggle sort={alertSort} onChange={(next) => void setAlertSort(next)} />
       <div style={{ marginBottom: 12 }}>
         <WhyAttribution
           why={why}

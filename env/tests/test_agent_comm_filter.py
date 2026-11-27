@@ -24,3 +24,17 @@ def test_environment_override_wins(monkeypatch) -> None:
 
 def test_missing_binary_keeps_the_generic_default() -> None:
     assert manager()._effective_comm(None) == "claude"
+
+
+def test_identity_boundary_follows_the_capture_surface(monkeypatch) -> None:
+    monkeypatch.delenv("MTAGENTLENS_AGENT_COMMS", raising=False)
+    manager_ = manager("mtl-1234")
+    env = manager_._agent_boundary_env("/opt/bin/claude.exe")
+    assert env["MTAGENTLENS_AGENT_COMMS"] == "mtl-1234"
+    assert env["MTAGENTLENS_AGENT_EXE"] == "/opt/bin/claude.exe"
+
+
+def test_identity_boundary_unions_existing_comm_declarations(monkeypatch) -> None:
+    monkeypatch.setenv("MTAGENTLENS_AGENT_COMMS", "claude,claude-code")
+    env = manager("claude-capture")._agent_boundary_env("/opt/bin/claude.exe")
+    assert env["MTAGENTLENS_AGENT_COMMS"] == "claude,claude-code,claude-capture"

@@ -166,6 +166,7 @@ fn make_action(index: u64, session: u64, ts: u64) -> Action {
         action_id: ActionId::new(),
         process_id: session_pid(session),
         action_type: ActionCandidateType::FileRead,
+        fd: None,
         normalized_args: vec![NormalizedArg::Path(fixture_path(session, slot))],
         derivation_mode: CandidateDerivationMode::Direct,
         signal_class: SignalClass::HighSignal,

@@ -393,6 +393,475 @@ pub(super) fn serve_session_detail(
     )
 }
 
+/// Project the span tree into explicit state intervals. This is a derived view:
+/// every interval points back to its span, and an open span keeps `end_ns=null`
+/// instead of inventing a completion time.
+pub(super) fn serve_session_states(
+    run_id: &str,
+    session_id: &str,
+    events_path: Option<&Path>,
+) -> Response<Full<Bytes>> {
+    let projected = match load_projection(run_id, events_path, TELEMETRY_SCHEMA, Some(session_id)) {
+        Loaded::Ready(projected) => projected,
+        Loaded::Warming(response) => return response,
+    };
+    let mut states: Vec<Value> = projected
+        .spans
+        .get(session_id)
+        .map(|spans| {
+            spans
+                .spans
+                .iter()
+                .map(|span| {
+                    json!({
+                        "state": state_for_span(span),
+                        "span_id": span.span_id,
+                        "parent_span_id": span.parent_span_id,
+                        "name": span.name,
+                        "start_ns": span.start_time_ns,
+                        "end_ns": span.end_time_ns,
+                        "open": span.open,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    states.sort_by_key(|state| state["start_ns"].as_u64().unwrap_or(0));
+    let mut totals: std::collections::BTreeMap<&str, (u64, u64, u64)> =
+        std::collections::BTreeMap::new();
+    let mut intervals: Vec<(String, u64, u64)> = Vec::new();
+    for state in &states {
+        let Some(name) = state["state"].as_str() else {
+            continue;
+        };
+        let entry = totals.entry(name).or_default();
+        entry.0 += 1;
+        if state["open"].as_bool() == Some(true) {
+            entry.2 += 1;
+        } else if let (Some(start), Some(end)) =
+            (state["start_ns"].as_u64(), state["end_ns"].as_u64())
+        {
+            intervals.push((name.to_string(), start, end));
+        }
+    }
+    // Nested spans overlap. Summing each span's duration double-counts the
+    // whole session (the agent root contains every child), so attribute each
+    // time slice to the deepest active interval instead.
+    for (state, duration) in exclusive_state_durations(&intervals) {
+        if let Some(entry) = totals.get_mut(state.as_str()) {
+            entry.1 = duration;
+        }
+    }
+    let summary: Vec<Value> = totals
+        .into_iter()
+        .map(|(state, (intervals, duration_ns, open))| {
+            json!({
+                "state": state,
+                "intervals": intervals,
+                "duration_ns": duration_ns,
+                "open": open,
+            })
+        })
+        .collect();
+    let dominant = summary
+        .iter()
+        .max_by_key(|row| row["duration_ns"].as_u64().unwrap_or(0));
+    let dominant_state = dominant
+        .and_then(|row| row["state"].as_str())
+        .unwrap_or("unknown");
+    let dominant_duration_ns = dominant
+        .and_then(|row| row["duration_ns"].as_u64())
+        .unwrap_or(0);
+    capped_telemetry_response(
+        json!({
+            "schema": crate::telemetry::model::STATES_SCHEMA,
+            "run_id": run_id,
+            "session_id": session_id,
+            "data": states,
+            "summary": summary,
+            "dominant_state": dominant_state,
+            "dominant_duration_ns": dominant_duration_ns,
+            "diagnostics": projected.diagnostics,
+        }),
+        "session_states",
+    )
+}
+
+/// Exclusive duration per state: sweep all closed intervals and charge each
+/// slice to the deepest (latest-starting) active interval. The returned sum is
+/// bounded by the union window, unlike a naive sum of nested span durations.
+fn exclusive_state_durations(
+    intervals: &[(String, u64, u64)],
+) -> std::collections::BTreeMap<String, u64> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut events: Vec<(u64, bool, usize)> = Vec::with_capacity(intervals.len() * 2);
+    for (index, (_, start, end)) in intervals.iter().enumerate() {
+        if end > start {
+            events.push((*start, false, index));
+            events.push((*end, true, index));
+        }
+    }
+    // End before start at the same timestamp: touching intervals must not
+    // create a zero-length active slice or steal time from each other.
+    events.sort_by_key(|(time, is_end, index)| (*time, !*is_end, *index));
+    let mut active: BTreeSet<(u64, usize)> = BTreeSet::new();
+    let mut durations: BTreeMap<String, u64> = BTreeMap::new();
+    let mut last: Option<u64> = None;
+    for (time, is_end, index) in events {
+        if let Some(previous) = last
+            && time > previous
+            && let Some(&(_, deepest)) = active.iter().next_back()
+        {
+            *durations.entry(intervals[deepest].0.clone()).or_default() += time - previous;
+        }
+        let start = intervals[index].1;
+        if is_end {
+            active.remove(&(start, index));
+        } else {
+            active.insert((start, index));
+        }
+        last = Some(time);
+    }
+    durations
+}
+
+/// Per-target memory aggregation for one session. Targets are identified by the
+/// sha256 digest only; the path is never part of this response.
+pub(super) fn serve_session_memory(
+    run_id: &str,
+    session_id: &str,
+    events_path: Option<&Path>,
+) -> Response<Full<Bytes>> {
+    let projected = match load_projection(run_id, events_path, TELEMETRY_SCHEMA, Some(session_id)) {
+        Loaded::Ready(projected) => projected,
+        Loaded::Warming(response) => return response,
+    };
+    let mut targets: std::collections::BTreeMap<String, Value> = std::collections::BTreeMap::new();
+    if let Some(spans) = projected.spans.get(session_id) {
+        for span in &spans.spans {
+            let Some(digest) = span
+                .attributes
+                .iter()
+                .find(|attribute| attribute.key == "mtl.memory.target_digest")
+                .and_then(|attribute| attribute.value.string_value.clone())
+            else {
+                continue;
+            };
+            let entry = targets.entry(digest.clone()).or_insert_with(|| {
+                json!({
+                    "target_digest": digest,
+                    "reads": 0u64,
+                    "writes": 0u64,
+                    "first_ns": span.start_time_ns,
+                    "last_ns": span.end_time_ns.unwrap_or(span.start_time_ns),
+                    "span_ids": Vec::<String>::new(),
+                })
+            });
+            match span.semantic_kind.as_str() {
+                "memory_read" => {
+                    entry["reads"] = json!(entry["reads"].as_u64().unwrap_or(0) + 1);
+                }
+                "memory_write" => {
+                    entry["writes"] = json!(entry["writes"].as_u64().unwrap_or(0) + 1);
+                }
+                _ => {}
+            }
+            entry["first_ns"] = json!(
+                entry["first_ns"]
+                    .as_u64()
+                    .unwrap_or(span.start_time_ns)
+                    .min(span.start_time_ns)
+            );
+            let end = span.end_time_ns.unwrap_or(span.start_time_ns);
+            entry["last_ns"] = json!(entry["last_ns"].as_u64().unwrap_or(end).max(end));
+            if let Some(ids) = entry["span_ids"].as_array_mut() {
+                ids.push(json!(span.span_id));
+            }
+        }
+    }
+    capped_telemetry_response(
+        json!({
+            "schema": crate::telemetry::model::MEMORY_SCHEMA,
+            "run_id": run_id,
+            "session_id": session_id,
+            "data": targets.into_values().collect::<Vec<_>>(),
+            "diagnostics": projected.diagnostics,
+        }),
+        "session_memory",
+    )
+}
+
+/// Cross-session memory graph: aggregate target digests over every ready run
+/// projection. Targets are digests only; paths never enter this response.
+pub(super) fn serve_memory_graph(query: Option<&str>) -> Response<Full<Bytes>> {
+    let runs_dir = match std::env::current_dir() {
+        Ok(dir) => dir.join("env").join("runs"),
+        Err(_) => PathBuf::from("env/runs"),
+    };
+    memory_graph(&runs_dir, query)
+}
+
+fn memory_graph(runs_dir: &Path, query: Option<&str>) -> Response<Full<Bytes>> {
+    let mut targets: std::collections::BTreeMap<String, Value> = std::collections::BTreeMap::new();
+    let mut scanned = 0u64;
+    let mut warming = 0u64;
+    let mut push = |run_id: &str, path: &Path| match projection_status(run_id, path) {
+        ProjectionStatus::Ready(projected) => {
+            scanned += 1;
+            for (session_id, spans) in &projected.spans {
+                for span in &spans.spans {
+                    let Some(digest) = span
+                        .attributes
+                        .iter()
+                        .find(|attribute| attribute.key == "mtl.memory.target_digest")
+                        .and_then(|attribute| attribute.value.string_value.clone())
+                    else {
+                        continue;
+                    };
+                    let entry = targets.entry(digest.clone()).or_insert_with(|| {
+                        json!({
+                            "target_digest": digest,
+                            "reads": 0u64,
+                            "writes": 0u64,
+                            "sessions": 0u64,
+                            "first_ns": span.start_time_ns,
+                            "last_ns": span.end_time_ns.unwrap_or(span.start_time_ns),
+                            "session_keys": Vec::<String>::new(),
+                            "session_timeline": Vec::<Value>::new(),
+                        })
+                    });
+                    match span.semantic_kind.as_str() {
+                        "memory_read" => {
+                            entry["reads"] = json!(entry["reads"].as_u64().unwrap_or(0) + 1)
+                        }
+                        "memory_write" => {
+                            entry["writes"] = json!(entry["writes"].as_u64().unwrap_or(0) + 1)
+                        }
+                        _ => {}
+                    }
+                    let key = format!("{run_id}:{session_id}");
+                    if let Some(keys) = entry["session_keys"].as_array_mut()
+                        && !keys
+                            .iter()
+                            .any(|value| value.as_str() == Some(key.as_str()))
+                    {
+                        keys.push(json!(key));
+                        entry["sessions"] = json!(keys.len());
+                    }
+                    entry["first_ns"] = json!(
+                        entry["first_ns"]
+                            .as_u64()
+                            .unwrap_or(span.start_time_ns)
+                            .min(span.start_time_ns)
+                    );
+                    let end = span.end_time_ns.unwrap_or(span.start_time_ns);
+                    entry["last_ns"] = json!(entry["last_ns"].as_u64().unwrap_or(end).max(end));
+                    let key = format!("{run_id}:{session_id}");
+                    if let Some(timeline) = entry["session_timeline"].as_array_mut() {
+                        if let Some(existing) = timeline
+                            .iter_mut()
+                            .find(|row| row["session_key"].as_str() == Some(key.as_str()))
+                        {
+                            existing["first_ns"] = json!(
+                                existing["first_ns"]
+                                    .as_u64()
+                                    .unwrap_or(span.start_time_ns)
+                                    .min(span.start_time_ns)
+                            );
+                            existing["last_ns"] =
+                                json!(existing["last_ns"].as_u64().unwrap_or(end).max(end));
+                            if span.semantic_kind == "memory_read" {
+                                existing["reads"] =
+                                    json!(existing["reads"].as_u64().unwrap_or(0) + 1);
+                            } else if span.semantic_kind == "memory_write" {
+                                existing["writes"] =
+                                    json!(existing["writes"].as_u64().unwrap_or(0) + 1);
+                            }
+                        } else {
+                            timeline.push(json!({
+                                "session_key": key,
+                                "reads": if span.semantic_kind == "memory_read" { 1 } else { 0 },
+                                "writes": if span.semantic_kind == "memory_write" { 1 } else { 0 },
+                                "first_ns": span.start_time_ns,
+                                "last_ns": end,
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+        ProjectionStatus::Warming(_) => warming += 1,
+    };
+    for (run_id, events_path) in discover_archived_run_artifacts(runs_dir) {
+        push(&run_id, &events_path);
+    }
+    for (run_id, projected) in crate::telemetry::runtime::imported_snapshots() {
+        scanned += 1;
+        for (session_id, spans) in &projected.spans {
+            for span in &spans.spans {
+                let Some(digest) = span
+                    .attributes
+                    .iter()
+                    .find(|attribute| attribute.key == "mtl.memory.target_digest")
+                    .and_then(|attribute| attribute.value.string_value.clone())
+                else {
+                    continue;
+                };
+                let entry = targets.entry(digest.clone()).or_insert_with(|| {
+                    json!({
+                        "target_digest": digest,
+                        "reads": 0u64,
+                        "writes": 0u64,
+                        "sessions": 0u64,
+                        "first_ns": span.start_time_ns,
+                        "last_ns": span.end_time_ns.unwrap_or(span.start_time_ns),
+                        "session_keys": Vec::<String>::new(),
+                        "session_timeline": Vec::<Value>::new(),
+                    })
+                });
+                match span.semantic_kind.as_str() {
+                    "memory_read" => {
+                        entry["reads"] = json!(entry["reads"].as_u64().unwrap_or(0) + 1)
+                    }
+                    "memory_write" => {
+                        entry["writes"] = json!(entry["writes"].as_u64().unwrap_or(0) + 1)
+                    }
+                    _ => {}
+                }
+                let key = format!("{run_id}:{session_id}");
+                if let Some(keys) = entry["session_keys"].as_array_mut()
+                    && !keys
+                        .iter()
+                        .any(|value| value.as_str() == Some(key.as_str()))
+                {
+                    keys.push(json!(key));
+                    entry["sessions"] = json!(keys.len());
+                }
+                let end_ns = span.end_time_ns.unwrap_or(span.start_time_ns);
+                if let Some(timeline) = entry["session_timeline"].as_array_mut() {
+                    if let Some(existing) = timeline
+                        .iter_mut()
+                        .find(|row| row["session_key"].as_str() == Some(key.as_str()))
+                    {
+                        existing["first_ns"] = json!(
+                            existing["first_ns"]
+                                .as_u64()
+                                .unwrap_or(span.start_time_ns)
+                                .min(span.start_time_ns)
+                        );
+                        existing["last_ns"] =
+                            json!(existing["last_ns"].as_u64().unwrap_or(end_ns).max(end_ns));
+                        if span.semantic_kind == "memory_read" {
+                            existing["reads"] = json!(existing["reads"].as_u64().unwrap_or(0) + 1);
+                        } else if span.semantic_kind == "memory_write" {
+                            existing["writes"] =
+                                json!(existing["writes"].as_u64().unwrap_or(0) + 1);
+                        }
+                    } else {
+                        timeline.push(json!({
+                            "session_key": key,
+                            "reads": if span.semantic_kind == "memory_read" { 1 } else { 0 },
+                            "writes": if span.semantic_kind == "memory_write" { 1 } else { 0 },
+                            "first_ns": span.start_time_ns,
+                            "last_ns": end_ns,
+                        }));
+                    }
+                }
+            }
+        }
+    }
+    let min_writes = parse_query(query, "min_writes")
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    let min_sessions = parse_query(query, "min_sessions")
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    let sort = parse_query(query, "sort").unwrap_or_else(|| "writes".to_string());
+    let limit = parse_limit(query).unwrap_or(500).clamp(1, 500);
+    let mut data: Vec<Value> = targets
+        .into_values()
+        .filter(|row| {
+            row["writes"].as_u64().unwrap_or(0) >= min_writes
+                && row["sessions"].as_u64().unwrap_or(0) >= min_sessions
+        })
+        .collect();
+    let filtered_count = data.len();
+    data.sort_by(|left, right| {
+        let key = |row: &Value| match sort.as_str() {
+            "sessions" => row["sessions"].as_u64().unwrap_or(0),
+            "recent" => row["last_ns"].as_u64().unwrap_or(0),
+            _ => row["writes"].as_u64().unwrap_or(0),
+        };
+        key(right).cmp(&key(left)).then_with(|| {
+            left["target_digest"]
+                .as_str()
+                .cmp(&right["target_digest"].as_str())
+        })
+    });
+    for row in &mut data {
+        if let Some(timeline) = row["session_timeline"].as_array_mut() {
+            timeline.sort_by_key(|entry| entry["first_ns"].as_u64().unwrap_or(0));
+        }
+        let timeline = row["session_timeline"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let first_write = timeline
+            .iter()
+            .find(|entry| entry["writes"].as_u64().unwrap_or(0) > 0);
+        let first_read = timeline
+            .iter()
+            .find(|entry| entry["reads"].as_u64().unwrap_or(0) > 0);
+        let write_then_read = match (first_write, first_read) {
+            (Some(write), Some(read)) => {
+                write["first_ns"].as_u64().unwrap_or(0) < read["first_ns"].as_u64().unwrap_or(0)
+                    && write["session_key"].as_str() != read["session_key"].as_str()
+            }
+            _ => false,
+        };
+        row["write_then_read"] = json!(write_then_read);
+        row["first_write_session"] = first_write
+            .and_then(|entry| entry["session_key"].as_str())
+            .map_or(Value::Null, |value| json!(value));
+        row["first_read_session"] = first_read
+            .and_then(|entry| entry["session_key"].as_str())
+            .map_or(Value::Null, |value| json!(value));
+    }
+    data.truncate(limit);
+    capped_telemetry_response(
+        json!({
+            "schema": crate::telemetry::model::MEMORY_GRAPH_SCHEMA,
+            "data": data,
+            "diagnostics": {
+                "scanned": scanned,
+                "warming": warming,
+                "truncated": filtered_count > limit,
+                "filters": {
+                    "min_writes": min_writes,
+                    "min_sessions": min_sessions,
+                    "sort": sort,
+                    "limit": limit,
+                },
+            },
+        }),
+        "memory_graph",
+    )
+}
+
+fn state_for_span(span: &crate::telemetry::model::Span) -> &'static str {
+    match span.semantic_kind.as_str() {
+        "agent" => "agent",
+        "llm" => "llm",
+        "tool" => "tool",
+        "process" => "process",
+        "memory_read" => "memory_read",
+        "memory_write" => "memory_write",
+        "memory" => "memory",
+        "effect" => "effect",
+        _ => "unknown",
+    }
+}
+
 pub(super) fn serve_stats(
     run_id: &str,
     session_id: &str,
@@ -685,6 +1154,44 @@ pub(super) fn serve_sessions_index(
     sessions_index(&runs_dir, live_log, query)
 }
 
+fn session_memory_counts(projected: &ProjectedRun, session_id: &str) -> (u64, u64, u64, u64) {
+    projected
+        .spans
+        .get(session_id)
+        .map(|data| {
+            let mut reads = 0u64;
+            let mut writes = 0u64;
+            let mut targets = std::collections::BTreeSet::new();
+            let mut reasoning_chars = 0u64;
+            for span in &data.spans {
+                match span.semantic_kind.as_str() {
+                    "memory_read" => reads += 1,
+                    "memory_write" => writes += 1,
+                    _ => {}
+                }
+                if let Some(digest) = span
+                    .attributes
+                    .iter()
+                    .find(|attribute| attribute.key == "mtl.memory.target_digest")
+                    .and_then(|attribute| attribute.value.string_value.as_ref())
+                {
+                    targets.insert(digest.clone());
+                }
+                if let Some(chars) = span
+                    .attributes
+                    .iter()
+                    .find(|attribute| attribute.key == "mtl.reasoning.chars")
+                    .and_then(|attribute| attribute.value.int_value.as_deref())
+                    .and_then(|value| value.parse::<u64>().ok())
+                {
+                    reasoning_chars = reasoning_chars.saturating_add(chars);
+                }
+            }
+            (reads, writes, targets.len() as u64, reasoning_chars)
+        })
+        .unwrap_or((0, 0, 0, 0))
+}
+
 fn sessions_index(
     runs_dir: &Path,
     live_log: Option<&str>,
@@ -705,6 +1212,8 @@ fn sessions_index(
             match projection_status(run_id, path) {
                 ProjectionStatus::Ready(projected) => {
                     for session in &projected.sessions {
+                        let (memory_reads, memory_writes, memory_targets, reasoning_chars) =
+                            session_memory_counts(&projected, &session.session_id);
                         rows.push(SessionIndexRow {
                             run_id: run_id.to_string(),
                             session_id: session.session_id.clone(),
@@ -717,6 +1226,10 @@ fn sessions_index(
                             wall_ms: session.wall_ms,
                             pairing: session.pairing.clone(),
                             spans: session.spans,
+                            memory_reads,
+                            memory_writes,
+                            memory_targets,
+                            reasoning_chars,
                             started_at_ns: session.started_at_ns,
                         });
                     }
@@ -735,6 +1248,8 @@ fn sessions_index(
     }
     for (run_id, projected) in crate::telemetry::runtime::imported_snapshots() {
         for session in &projected.sessions {
+            let (memory_reads, memory_writes, memory_targets, reasoning_chars) =
+                session_memory_counts(&projected, &session.session_id);
             rows.push(SessionIndexRow {
                 run_id: run_id.clone(),
                 session_id: session.session_id.clone(),
@@ -747,6 +1262,10 @@ fn sessions_index(
                 wall_ms: session.wall_ms,
                 pairing: session.pairing.clone(),
                 spans: session.spans,
+                memory_reads,
+                memory_writes,
+                memory_targets,
+                reasoning_chars,
                 started_at_ns: session.started_at_ns,
             });
         }
@@ -992,6 +1511,98 @@ mod tests {
         );
         assert_eq!(cursor::decode("i", &encoded), None);
         assert_eq!(cursor::decode("t", "not-base64!!"), None);
+    }
+
+    #[test]
+    fn memory_endpoint_aggregates_by_target_digest_without_paths() {
+        let base = std::env::temp_dir().join(format!(
+            "mtl-memory-api-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let path = base.join("trace.log");
+        let lines = [
+            json!({
+                "timestamp_ns": 1_000u64, "pid": 9_001, "comm": "claude", "source": "process",
+                "data": {"event": "EXEC", "pid": 9_001, "ppid": 1, "comm": "claude",
+                         "filename": "/usr/local/bin/claude", "start_time_ns": 1_000}
+            }),
+            json!({
+                "timestamp_ns": 2_000u64, "pid": 9_001, "comm": "claude", "source": "file_access",
+                "data": {"event": "FILE_OPEN", "filepath": "/home/u/.claude/memory/MEMORY.md",
+                         "access_type": "Write", "risk_level": "low"}
+            }),
+        ];
+        std::fs::write(
+            &path,
+            lines
+                .iter()
+                .map(|line| line.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        let projected = warm("memory-run", &path);
+        let session_id = projected.sessions[0].session_id.clone();
+        let value = body_json(serve_session_memory("memory-run", &session_id, Some(&path)));
+        let data = value["data"].as_array().expect("memory targets");
+        assert_eq!(data.len(), 1);
+        assert_eq!(data[0]["writes"], 1);
+        let digest = data[0]["target_digest"].as_str().expect("digest");
+        assert_eq!(digest.len(), 64);
+        assert!(
+            !value.to_string().contains("MEMORY.md"),
+            "path must not leak"
+        );
+        std::fs::remove_dir_all(base).ok();
+    }
+
+    #[test]
+    fn states_endpoint_projects_spans_into_state_intervals() {
+        let path = fixture_artifact("states");
+        let projected = warm("states-run", &path);
+        let session_id = projected.sessions[0].session_id.clone();
+        let value = body_json(serve_session_states("states-run", &session_id, Some(&path)));
+        assert_eq!(value["schema"], crate::telemetry::model::STATES_SCHEMA);
+        let states = value["data"].as_array().expect("state array");
+        assert!(!states.is_empty(), "fixture must project at least one span");
+        assert!(
+            states
+                .iter()
+                .all(|state| state.get("span_id").is_some() && state.get("state").is_some()),
+            "every interval points back to its span"
+        );
+        assert!(value["dominant_state"].is_string());
+        assert!(value["dominant_duration_ns"].is_number());
+        let summary = value["summary"].as_array().expect("state summary");
+        assert!(
+            !summary.is_empty(),
+            "state summary must aggregate intervals"
+        );
+        assert!(
+            summary
+                .iter()
+                .all(|row| row.get("state").is_some() && row.get("intervals").is_some()),
+            "summary rows carry state and interval counts"
+        );
+        let exclusive_total: u64 = summary
+            .iter()
+            .filter_map(|row| row["duration_ns"].as_u64())
+            .sum();
+        let window_start = states.iter().filter_map(|s| s["start_ns"].as_u64()).min();
+        let window_end = states.iter().filter_map(|s| s["end_ns"].as_u64()).max();
+        if let (Some(start), Some(end)) = (window_start, window_end) {
+            assert!(
+                exclusive_total <= end.saturating_sub(start),
+                "exclusive state durations must not exceed the session window"
+            );
+        }
+        std::fs::remove_file(path).ok();
     }
 
     #[test]
@@ -1250,6 +1861,52 @@ mod tests {
     }
 
     #[test]
+    fn memory_graph_aggregates_targets_across_sessions() {
+        let base = std::env::temp_dir().join(format!(
+            "mtl-memory-graph-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        write_run_artifact(&base, "run-mem", 9_100, 1_000);
+        let trace = base.join("run-mem").join("trace.log");
+        let event = json!({
+            "timestamp_ns": 2_000u64, "pid": 9_100, "comm": "claude", "source": "file_access",
+            "data": {"event": "FILE_OPEN", "filepath": "/home/u/.claude/memory/MEMORY.md",
+                     "access_type": "Write", "risk_level": "low"}
+        });
+        let mut text = std::fs::read_to_string(&trace).unwrap();
+        text.push_str(&format!("{event}\n"));
+        std::fs::write(&trace, text).unwrap();
+        blocking_projection("run-mem", &trace);
+        let value = body_json(memory_graph(&base, None));
+        let data = value["data"].as_array().expect("graph data");
+        assert_eq!(data.len(), 1);
+        assert_eq!(data[0]["writes"], 1);
+        assert_eq!(data[0]["sessions"], 1);
+        let timeline = data[0]["session_timeline"].as_array().expect("timeline");
+        assert_eq!(timeline.len(), 1);
+        assert_eq!(timeline[0]["session_key"], "run-mem:s-9100-1000");
+        assert_eq!(timeline[0]["writes"], 1);
+        assert_eq!(data[0]["write_then_read"], false);
+        assert_eq!(data[0]["target_digest"].as_str().unwrap().len(), 64);
+        assert!(
+            !value.to_string().contains("MEMORY.md"),
+            "path must not leak"
+        );
+        let filtered = body_json(memory_graph(&base, Some("min_writes=2")));
+        assert!(filtered["data"].as_array().unwrap().is_empty());
+        assert_eq!(filtered["diagnostics"]["truncated"], false);
+        let sorted = body_json(memory_graph(&base, Some("sort=sessions&limit=1")));
+        assert_eq!(sorted["diagnostics"]["filters"]["sort"], "sessions");
+        assert_eq!(sorted["data"].as_array().unwrap().len(), 1);
+        std::fs::remove_dir_all(base).ok();
+    }
+
+    #[test]
     fn sessions_index_orders_filters_and_paginates_across_runs() {
         let base = std::env::temp_dir().join(format!(
             "mtl-sessions-index-multi-{}-{}",
@@ -1262,6 +1919,20 @@ mod tests {
         std::fs::create_dir_all(&base).unwrap();
         write_run_artifact(&base, "run-old", 7_001, 1_000);
         write_run_artifact(&base, "run-new", 7_002, 2_000);
+        // run-new wrote agent memory: the index must expose the count without
+        // exposing the path.
+        let memory_event = json!({
+            "timestamp_ns": 2_500u64,
+            "pid": 7_002,
+            "comm": "claude",
+            "source": "file_access",
+            "data": {"event": "FILE_OPEN", "filepath": "/home/u/.claude/memory/MEMORY.md",
+                     "access_type": "Write", "risk_level": "low"}
+        });
+        let trace = base.join("run-new").join("trace.log");
+        let mut text = std::fs::read_to_string(&trace).unwrap();
+        text.push_str(&format!("{memory_event}\n"));
+        std::fs::write(&trace, text).unwrap();
         // Warm both runtimes so the index sees ready projections.
         for run in ["run-old", "run-new"] {
             let path = base.join(run).join("trace.log");
@@ -1272,6 +1943,9 @@ mod tests {
         let data = value["data"].as_array().unwrap();
         assert_eq!(data.len(), 2);
         assert_eq!(data[0]["run_id"], "run-new", "newest run first");
+        assert_eq!(data[0]["memory_writes"], 1);
+        assert_eq!(data[0]["memory_targets"], 1);
+        assert!(data[0].get("memory_paths").is_none(), "paths must not leak");
         assert_eq!(data[1]["run_id"], "run-old");
 
         let filtered = body_json(sessions_index(&base, None, Some("query=run-old")));

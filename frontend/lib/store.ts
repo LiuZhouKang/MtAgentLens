@@ -57,6 +57,9 @@ interface AppStore {
   selectedNodeId: string | null;
   expandedNodeIds: Set<string>;
   alerts: ResponsibilityAlert[];
+  /** Ordering requested for the alerts list (ADR-0079). `time` is the default
+   * recency contract; `weight` asks the server for evidential ordering. */
+  alertSort: 'time' | 'weight';
   graph: GraphData;
   graphMetrics: GraphMetrics | null;
   /** Correlation evidence from the active db (import or backend download). */
@@ -89,6 +92,8 @@ interface AppStore {
   setZoomLevel: (l: ZoomLevel) => void;
   setGraph: (nodes: GraphData['nodes'], edges: GraphData['edges']) => void;
   setAlerts: (alerts: ResponsibilityAlert[]) => void;
+  /** Switch alert ordering; reloads the active run's alerts. */
+  setAlertSort: (sort: 'time' | 'weight') => Promise<void>;
   selectNode: (id: string | null) => void;
   deselectNode: () => void;
   expandNode: (id: string) => void;
@@ -249,6 +254,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   selectedNodeId: null,
   expandedNodeIds: new Set(),
   alerts: [],
+  alertSort: 'time',
   graph: { nodes: [], edges: [] },
   graphMetrics: null,
   evidence: [],
@@ -286,6 +292,22 @@ export const useAppStore = create<AppStore>((set, get) => ({
   setAlerts: (alerts) => {
     const snapshotMetrics = alerts[0]?.graph_snapshot?.metrics ?? null;
     set({ alerts, graphMetrics: snapshotMetrics ?? get().graphMetrics });
+  },
+  setAlertSort: async (sort) => {
+    // Record the choice even with no active run, so it survives a later load.
+    set({ alertSort: sort });
+    const runId = get().activeRunId;
+    if (!runId) return;
+    try {
+      const alerts = await api.getAlerts(runId, sort);
+      // The graph is unaffected by ordering; only the list changes.
+      const lean = alerts.map(({ graph_snapshot: _graph_snapshot, ...rest }: any) => rest);
+      set({ alerts: lean });
+    } catch (error) {
+      // A failed reload must not silently leave the old order in place while the
+      // toggle says otherwise: report it and keep the previous selection.
+      set({ errorMessage: error instanceof Error ? error.message : String(error) });
+    }
   },
   selectNode: (id) => set({ selectedNodeId: id }),
   deselectNode: () => set({ selectedNodeId: null }),
@@ -369,7 +391,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
     if (!isCurrent()) return;
     try {
-      const [graph, alerts] = await Promise.all([api.getGraph(runId), api.getAlerts(runId)]);
+      const [graph, alerts] = await Promise.all([
+        api.getGraph(runId),
+        api.getAlerts(runId, get().alertSort),
+      ]);
       if (!isCurrent()) return;
 
       // Strip graph_snapshot from alerts

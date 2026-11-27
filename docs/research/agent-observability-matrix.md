@@ -114,7 +114,7 @@ AgentSight（eunomia-bpf，MIT，`c1574366`）是 system-level agent observabili
 |---|---|---|
 | 静态 BoringSSL 字节模式 + 偏移 uprobe | **已迁移并扩展** | Bun 1.3 `SSL_read` + Bun 1.4 `SSL_peek`、QUIC 判别、LTO 全文件后备、目标解析；真实 Claude Code + 本地 mock 捕获成功（§2.6、ADR-0020） |
 | rustls `buffer_plaintext` funnel（Codex/Grok） | **未迁移，仅做模式可行性核对** | `codex_rustls_buffer_plaintext_v2_prefix` 在本机 Codex 0.167.0 中出现 14 次；但尚未移植对应 BPF 探针、结构体布局与产品运行验证，因此**不声明 Codex TLS 可抓** |
-| HTTP/2 + HPACK 解析（`http_parser.rs`，约 4.4k 行） | **未迁移** | 需要 HPACK 依赖与完整的连接/流状态机；MtAgentLens 当前只重组 HTTP/1.1，HTTP/2 明文事件不会产生 HTTP 语义 |
+| HTTP/2 + HPACK 解析（`http_parser.rs`，约 4.4k 行） | **未迁移** | 需要 HPACK 依赖与完整的连接/流状态机；**MtAgentLens 已实现 HTTP/2 解析**（ADR-0024 的 shadow connection，实测 144/144 请求、140/140 响应），所以这一项不需要迁移——但 **AgentSight 自身的 HTTP/2 支持**仍**未迁移** |
 | `data` + `data_hex` 字节保真 | **已有等价能力** | 本仓库输出 `data` + `data_b64`、`truncated`、`bytes_lost`，并有 wire roundtrip 回归；不需要再引入一套字段 |
 | OTLP/Prometheus/TUI/正文落盘 | **不迁移** | 与 ADR-0008 外发默认关闭、无第二 daemon、正文最小化冲突；按科研路线文档拒绝作为核心 |
 | GnuTLS/NSS 符号探针 | 已有/保留 | 默认关闭，按 `--no-gnutls/--no-nss` 控制 |
@@ -128,7 +128,7 @@ AgentSight（eunomia-bpf，MIT，`c1574366`）是 system-level agent observabili
 | 产品 | vendor | 运行时 | TLS 捕获路径 | stdio MCP | 协议族 | 证据 |
 |---|---|---|---|---|---|---|
 | Claude Code | Anthropic | 原生 ELF（Bun v1.4.4 编译） | **已验证（本地 mock）**：BoringSSL 字节模式 offset，`SSL_write=0x2f8e950`、`SSL_peek=0x2f8eaf0`；构建相关 | 候选（本仓库 read/write fd 0-2；libuv `writev` 批量写可能漏） | Anthropic Messages、MCP | documented + 捕获路径 product-run-verified |
-| OpenClaw | OpenClaw | Node ≥24（ESM） | 候选（Node 导出 `SSL_*`；HTTP/2 不重组） | 候选（本仓库 read/write fd 0-2；libuv `writev` 可能漏） | 多 provider（OpenAI/Anthropic/本地，具体未知）、MCP | documented |
+| OpenClaw | OpenClaw | Node ≥24（ESM） | 候选（Node 导出 `SSL_*`；HTTP/2 已支持，ADR-0024） | 候选（本仓库 read/write fd 0-2；libuv `writev` 可能漏） | 多 provider（OpenAI/Anthropic/本地，具体未知）、MCP | documented |
 | Codex CLI | OpenAI | Node 包装 + musl 静态 Rust 原生二进制 | 不可用（rustls、static-pie stripped） | 候选（本仓库 read/write fd 0-2；二进制含 MCP server 标记） | OpenAI Responses、MCP | documented |
 | Gemini CLI | Google | Node/TypeScript | 候选（Node 导出 `SSL_*`） | 有 MCP 客户端（源码 `mcp-tool.ts`），stdio 抓取未验证 | Gemini `generateContent`、MCP | documented |
 | Qwen Code | Alibaba（Qwen） | Node/TypeScript，Gemini CLI fork | 候选（同 Node） | 候选（fork 自 Gemini CLI，未运行验证） | OpenAI 兼容 Chat（具体端点未知）、MCP | documented |
@@ -147,7 +147,7 @@ AgentSight（eunomia-bpf，MIT，`c1574366`）是 system-level agent observabili
 
 | 产品 | 工具名方言 | 带外来源（非 wire） | 证据状态 | 主要盲区 |
 |---|---|---|---|---|
-| Claude Code | `Bash`、`Read`、`Edit`、`Write`、`Glob`、`Grep`、`WebFetch`、`WebSearch`、`TodoWrite`、`NotebookEdit`、`MultiEdit`、`Agent`（旧版本曾用 `Task`）、`Skill`；MCP 为 `mcp__<server>__<tool>` | `~/.claude/projects/*.jsonl`、hooks/statusLine、`history.jsonl` | documented（本机二进制 + 官方文档） | HTTP/2 不重组；构建更新可能使字节模式失效（必须重扫/报错）；会话 JSONL 是自述，不是执行证据；无法区分同 PID 并发子任务 |
+| Claude Code | `Bash`、`Read`、`Edit`、`Write`、`Glob`、`Grep`、`WebFetch`、`WebSearch`、`TodoWrite`、`NotebookEdit`、`MultiEdit`、`Agent`（旧版本曾用 `Task`）、`Skill`；MCP 为 `mcp__<server>__<tool>` | `~/.claude/projects/*.jsonl`、hooks/statusLine、`history.jsonl` | documented（本机二进制 + 官方文档） | ~~HTTP/2 不重组~~ 已支持（ADR-0024）；构建更新可能使字节模式失效（必须重扫/报错）；会话 JSONL 是自述，不是执行证据；无法区分同 PID 并发子任务 |
 | OpenClaw | unknown（harness 插件可替换为 Claude/Codex） | `~/.openclaw/{agents,state,logs,workspace}`、Gateway 事件 | documented | 网关—子进程—channel 拓扑未核实；Node 是否走 OpenSSL 未验证；多通道外部服务不在观测内 |
 | Codex CLI | `apply_patch`、`view_image`、`update_plan`（源码路径与 strings）；`shell`/exec 类名称未逐字确认；`mcp__server__tool` | `~/.codex/history.jsonl`、`logs_2.sqlite`、`config.toml` | documented（本机二进制 + 官方仓库） | rustls 静态二进制；沙箱内执行与容器边界；App Server 子进程 |
 | Gemini CLI | `run_shell_command`、`read_file`、`write_file`、`replace`、`glob`、`search_file_content`、`list_directory`、`web_fetch`、`google_web_search`、`write_todos`（另见 `invoke_agent`、`tracker_*`） | `~/.gemini/history/`、`settings.json` | documented（源码 `tool-names.ts` 迁移表/工具文件；未运行复核） | 名称随版本演进（display name 与注册名不同）；HTTP/2；MCP 传输差异 |
@@ -274,11 +274,20 @@ independently_verified_harm --(外部 oracle/接收端/权威策略)--> 才能�
 ## 9. 未知与最大不确定性
 
 1. **实际捕获命中率未知**：符号存在（Node）或缺失（BoringSSL/rustls）只是必要条件判断；除 Claude Code 的本地 mock 捕获路径外，没有产品做过真实 provider 请求，因此产品级 `product-run-verified` 仍为 0。
-2. **HTTP/2 占比未知**：即使 TLS 库可命中，agtap 只重组 HTTP/1.1；主流 provider 默认 h2 的比例未测。
+2. ~~**HTTP/2 占比未知**：即使 TLS 库可命中，agtap 只重组 HTTP/1.1~~ **已过时（ADR-0024，2026-11-23 复核）**：
+   HTTP/2 **已通过被动 shadow connection 解析**（`h2::server/client::handshake`），
+   真实采集验证 **144/144 请求、140/140 预期响应**、HPACK/CONTINUATION/RST/SSE/gRPC-like 全覆盖、
+   `connection_errors=0`。**仍未知的是"主流 provider 默认用 h2 的比例"**——
+   那是流量占比问题，不是能力问题。
 3. **provider 身份未认证**：所有“协议族”都是形状匹配，不能证明对端是谁。
 4. **版本漂移**：工具名、TLS 栈、分发方式（如 Claude Code 从 Node 包变成原生二进制、Codex 从 Node 变 Rust）会改变结论；本文以 2026-11-10 本机版本为准。
 5. **闭源产品（Cursor/Windsurf/Copilot CLI）几乎全为 unknown**；OpenHands/Goose 的工具名未逐字核对。
 6. **agtap 场景是合成的**：32 个 TOML 不能替代任何产品抓包。
+7. **容器内行为覆盖率约 11%（ADR-0253，2026-11-23 实测）**：本矩阵列出的多数产品会在容器/沙箱里
+   执行工具（Codex 的沙箱、OpenHands 的容器、Claude Code 的 bash 沙箱）。实测 9 次同参数采集，
+   容器内 `cat` 的 EXEC 出现 **2 次（22%）**、其凭据 `FILE_OPEN` 出现 **1 次（11%）**——
+   **取决于探针 attach 与容器运行时启动的先后**，不是稳定边界。**宿主侧不容器化的 Agent
+   覆盖率接近 100%**，所以"命中率"必须按是否容器化分开说。
 
 ## 10. 复现本机取证
 

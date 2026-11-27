@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::responsibility::classification::candidates::is_sensitive_path;
+use crate::responsibility::classification::candidates::is_credential_file_path;
 use crate::responsibility::types::{
     Action, ActionCandidateType, CorrelationEvidence, MatchLevel, NormalizedArg,
     ResponsibilityClaim,
@@ -54,10 +54,10 @@ fn is_security_action(action: &Action) -> bool {
         action.action_type,
         ActionCandidateType::FileOpen | ActionCandidateType::FileRead
     ) && action.normalized_args.iter().any(|arg| match arg {
-        NormalizedArg::Path(path) => is_sensitive_path(path),
+        NormalizedArg::Path(path) => is_credential_file_path(path),
         NormalizedArg::PathCaptureIncomplete {
             normalized_path, ..
-        } => is_sensitive_path(normalized_path),
+        } => is_credential_file_path(normalized_path),
         _ => false,
     })
 }
@@ -188,6 +188,7 @@ mod tests {
             action_id: ActionId::from(id),
             process_id: ProcessId::new(1, 1),
             action_type,
+            fd: None,
             normalized_args: path
                 .map(|path| vec![NormalizedArg::Path(path.into())])
                 .unwrap_or_default(),

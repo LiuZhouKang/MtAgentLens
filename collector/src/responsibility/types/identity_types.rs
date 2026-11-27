@@ -51,7 +51,7 @@ pub struct ConversationIdentity {
     pub message_ids: Vec<MessageId>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AgentConfidence {
     Authoritative,
     Inferred,

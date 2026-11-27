@@ -210,6 +210,27 @@ export const DECK_THEME_CHROME = `/* ── Right diagnostics rail ────�
 .deck-lrow-kind[data-kind='tool_proposed'] { color: var(--deck-amber); }
 .deck-lrow-kind[data-kind='tool_dispatched'] { color: var(--deck-amber); }
 .deck-lrow-kind[data-kind='reasoning'] { color: #b8b8bf; }
+.deck-lrow-kind[data-kind='memory'] { color: #8b9cff; }
+.deck-state-ribbon { display: flex; align-items: center; gap: 10px; padding: 8px 0 2px; flex-wrap: wrap; }
+.deck-state-ribbon-label { font-size: 10px; letter-spacing: .08em; color: var(--deck-text-3); }
+.deck-state-ribbon-note { font-size: 11px; color: var(--deck-text-3); }
+.deck-state-ribbon-bar { display: flex; width: min(520px, 100%); height: 7px; border-radius: 2px; overflow: hidden; background: #27272a; }
+.deck-state-ribbon-seg { display: block; height: 100%; border: 0; padding: 0; cursor: pointer; opacity: .85; }
+.deck-state-ribbon-seg[data-selected='true'] { outline: 1px solid var(--deck-text-2); outline-offset: 1px; opacity: 1; }
+.deck-state-ribbon-legend { display: flex; gap: 10px; flex-wrap: wrap; }
+.deck-state-ribbon-legend-item { display: inline-flex; align-items: center; gap: 4px; font-size: 10px; color: var(--deck-text-3); }
+.deck-state-ribbon-legend-item i { width: 6px; height: 6px; border-radius: 1px; display: inline-block; }
+.deck-memory-filters { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; padding: 6px 0 8px; font-size: 11px; color: var(--deck-text-3); }
+.deck-memory-filters label { display: inline-flex; gap: 5px; align-items: center; }
+.deck-memory-filters select { background: #18181b; color: var(--deck-text-2); border: 1px solid #27272a; border-radius: 3px; font-size: 11px; padding: 1px 4px; }
+.deck-memory-table { overflow-x: auto; }
+.deck-memory-table table { width: 100%; border-collapse: collapse; font-size: 11px; }
+.deck-memory-table th { text-align: left; color: var(--deck-text-3); font-weight: 500; padding: 4px 8px; border-bottom: 1px solid #27272a; }
+.deck-memory-table td { padding: 4px 8px; border-bottom: 1px solid #1f1f23; }
+.deck-memory-table code { color: var(--deck-text-2); }
+.deck-memory-digest { background: none; border: 0; padding: 0; cursor: pointer; }
+.deck-memory-digest:hover code { color: var(--deck-text-1); }
+.deck-memory-detail { display: grid; gap: 3px; padding: 6px 0; color: var(--deck-text-3); font-size: 10px; }
 .deck-lrow-kind[data-kind='error'] { color: var(--deck-red); }
 .deck-lrow-agent {
   font-size: 9px;

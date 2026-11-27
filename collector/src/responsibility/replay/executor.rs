@@ -166,6 +166,7 @@ impl ReplayExecutor {
                         overrides: None,
                     },
                     final_verdict: Some(&final_verdict),
+                    include_graph_snapshot: true,
                 },
             );
             alert.provisional_ref = phase1_alerts.last().map(|alert| alert.alert_id.clone());

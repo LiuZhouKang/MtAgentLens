@@ -146,6 +146,7 @@ pub(crate) fn from_sse_event(
     };
 
     let mut state = SseState::new(provider);
+    state.reasoning_chars = event.data.get("reasoning_chars").and_then(Value::as_u64);
     for (event_name, parsed, data) in &parsed_frames {
         if data.is_some_and(|data| data.trim() == "[DONE]") {
             state.terminal = true;
@@ -180,6 +181,8 @@ struct SseState {
     /// canonical arguments digest.
     tool_arguments: std::collections::BTreeMap<u64, String>,
     finish_reasons: Vec<String>,
+    reasoning_chars: Option<u64>,
+    reasoning_tokens: Option<u64>,
     /// Gemini candidates finish independently; completion needs all of them.
     gemini: GeminiCandidates,
     terminal: bool,
@@ -202,6 +205,8 @@ impl SseState {
             tool_calls: Vec::new(),
             tool_arguments: std::collections::BTreeMap::new(),
             finish_reasons: Vec::new(),
+            reasoning_chars: None,
+            reasoning_tokens: None,
             gemini: GeminiCandidates::default(),
             terminal: false,
             incomplete: false,
@@ -484,6 +489,13 @@ impl SseState {
                     .and_then(|details| details.get("cached_tokens")),
                 issues,
             );
+            update_count(
+                &mut self.reasoning_tokens,
+                usage
+                    .get("completion_tokens_details")
+                    .and_then(|details| details.get("reasoning_tokens")),
+                issues,
+            );
         }
         if value.get("error").is_some() {
             self.error = true;
@@ -540,6 +552,15 @@ impl SseState {
             Some("cache_read_input_tokens"),
             issues,
         );
+        if let Some(usage) = response.get("usage") {
+            update_count(
+                &mut self.reasoning_tokens,
+                usage
+                    .get("output_tokens_details")
+                    .and_then(|details| details.get("reasoning_tokens")),
+                issues,
+            );
+        }
         if let Some(usage) = response.get("usage") {
             update_count(
                 &mut self.cache_read_input_tokens,
@@ -648,6 +669,8 @@ impl SseState {
         observation.tool_names = self.tool_names;
         observation.tool_calls = self.tool_calls;
         observation.finish_reasons = self.finish_reasons;
+        observation.reasoning_chars = self.reasoning_chars;
+        observation.reasoning_tokens = self.reasoning_tokens;
         observation.streaming = true;
         observation
     }

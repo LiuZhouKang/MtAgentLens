@@ -72,6 +72,9 @@ fn router_expected_types() -> BTreeSet<String> {
         "EXIT",
         "PROCESS_SNAPSHOT",
         "FILE_OPEN",
+        "FILE_READ",
+        "FILE_CLOSE",
+        "FILE_DUP",
         "FILE_WRITE",
         "FILE_DELETE",
         "FILE_TRUNCATE",
@@ -86,7 +89,11 @@ fn router_expected_types() -> BTreeSet<String> {
     // Uppercase strings that are data, not event types. EXEC/EXIT used to be
     // excluded by requiring an underscore, which meant a missing producer for
     // them was invisible to this contract.
-    let non_event: BTreeSet<&str> = ["AF_INET", "AF_INET6"].into_iter().collect();
+    // Socket families are *data* (the `net_op.family` value), not event types.
+    // `AF_UNIX` joined them with ADR-0046 when the channel model stopped
+    // filtering local IPC: routing reads it to decide whether a network event
+    // carries a channel identity instead of a host/port tuple.
+    let non_event: BTreeSet<&str> = ["AF_INET", "AF_INET6", "AF_UNIX"].into_iter().collect();
 
     let mut found = BTreeSet::new();
     for cap in body.split('"').enumerate() {

@@ -114,6 +114,19 @@ function SessionRow({
         >
           <em>ERR</em> {formatInteger(errors)}
         </span>
+        {item.reasoning_chars > 0 ? (
+          <span className="deck-session-metric" title="witnessed reasoning bytes">
+            <em>RSN</em> {formatCompactInteger(item.reasoning_chars)}
+          </span>
+        ) : null}
+        {item.memory_reads + item.memory_writes > 0 ? (
+          <span
+            className="deck-session-metric"
+            title="Agent memory span 计数（路径不导出）"
+          >
+            <em>MEM</em> {item.memory_reads}R/{item.memory_writes}W
+          </span>
+        ) : null}
       </span>
       <TokenBar item={item} maxTokens={maxTokens} />
       <span className="deck-sr-only">第 {index + 1} 个，共 {total} 个会话</span>

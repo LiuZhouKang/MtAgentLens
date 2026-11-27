@@ -554,36 +554,29 @@ fn action_action(action: &Action) -> &'static str {
 }
 
 fn action_bytes(action: &Action) -> u64 {
-    // A syscall return is a byte count only for read/write/send family calls.
-    // openat returns a file descriptor, connect returns 0, exec returns void:
-    // using those as "bytes transferred" would be a fabricated byte witness.
-    let byte_semantics = matches!(
-        action.action_type,
-        ActionCandidateType::FileRead
-            | ActionCandidateType::FileWrite
-            | ActionCandidateType::FileOverwrite
-            | ActionCandidateType::NetworkSend
-    );
-    if !byte_semantics {
-        return 0;
-    }
-    action
-        .syscall_ret
-        .filter(|ret| *ret > 0)
-        .map(|ret| ret as u64)
-        .unwrap_or(0)
+    // One definition (ADR-0130): `Action::byte_count` owns the allow-list, so the
+    // WAM adapter and attribution cannot drift apart again.
+    action.byte_count()
 }
 
-/// True when a successful syscall's return value witnesses an object/handle
-/// rather than a byte count (openat → fd). The OS effect then exists with a
-/// real handle witness even though no bytes were transferred.
 fn action_object_witness(action: &Action) -> bool {
-    matches!(
+    let by_type = matches!(
         action.action_type,
         ActionCandidateType::FileOpen
             | ActionCandidateType::FileDelete
             | ActionCandidateType::FileRename
-    ) && action.syscall_ret.is_some_and(|ret| ret > 0)
+    );
+    // A `FileRead` derived from `openat` is also an object witness (ADR-0127): the
+    // syscall returned a file descriptor, which proves the object was opened even
+    // though it says nothing about how many bytes were read. Without this, gating
+    // `action_bytes` on the syscall name would make such a fact unprovable and
+    // silently drop it from the WAM stage machine.
+    let by_open_derived_read = action.action_type == ActionCandidateType::FileRead
+        && action
+            .syscall_name
+            .as_deref()
+            .is_some_and(|name| matches!(name, "open" | "openat" | "openat2"));
+    (by_type || by_open_derived_read) && action.syscall_ret.is_some_and(|ret| ret > 0)
 }
 
 fn native_call_id_from_action(action: &Action) -> Option<String> {
@@ -596,6 +589,150 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// Every syscall's return value must be read with its own semantics
+    /// (ADR-0128).
+    ///
+    /// A syscall return is a byte count for read/write/send, a descriptor for
+    /// open, 0 for connect/unlink/rename, and void for exec. Treating any of the
+    /// non-byte cases as bytes fabricates a witness — the same defect ADR-0127
+    /// fixed for `openat`-derived `FileRead`, but the gate only covered the open
+    /// family.
+    ///
+    /// This test pins the full mapping so a new action type cannot silently
+    /// inherit byte semantics.
+    #[test]
+    fn only_byte_carrying_syscalls_report_bytes() {
+        use crate::responsibility::types::{
+            Action, ActionCandidateType, ActionId, ActionOutcome, CandidateDerivationMode,
+            ProcessId, SignalClass,
+        };
+        let make = |action_type, syscall_name: &str| Action {
+            outcome: ActionOutcome::Succeeded,
+            syscall_ret: Some(1024),
+            syscall_name: Some(syscall_name.to_string()),
+            action_id: ActionId::new(),
+            process_id: ProcessId::new(1, 1),
+            action_type,
+            fd: None,
+            normalized_args: vec![],
+            derivation_mode: CandidateDerivationMode::Direct,
+            signal_class: SignalClass::HighSignal,
+            timestamp_ns: 1,
+        };
+
+        // Byte-carrying: the return value is a count.
+        for (action_type, syscall) in [
+            (ActionCandidateType::FileRead, "read"),
+            (ActionCandidateType::FileRead, "pread64"),
+            (ActionCandidateType::FileWrite, "write"),
+            (ActionCandidateType::FileWrite, "pwrite64"),
+            (ActionCandidateType::NetworkSend, "sendto"),
+            (ActionCandidateType::NetworkSend, "sendmsg"),
+        ] {
+            assert_eq!(
+                action_bytes(&make(action_type, syscall)),
+                1024,
+                "{syscall} returns a byte count"
+            );
+        }
+
+        // Not byte-carrying: the return value means something else.
+        for (action_type, syscall) in [
+            (ActionCandidateType::FileOpen, "openat"),
+            (ActionCandidateType::NetworkConnect, "connect"),
+            (ActionCandidateType::FileDelete, "unlink"),
+            (ActionCandidateType::FileRename, "rename"),
+            (ActionCandidateType::ProcessExec, "execve"),
+            // A read-flagged action whose syscall was actually an open.
+            (ActionCandidateType::FileRead, "openat"),
+        ] {
+            assert_eq!(
+                action_bytes(&make(action_type, syscall)),
+                0,
+                "{syscall} does not return a byte count"
+            );
+        }
+    }
+
+    /// An unrecognised syscall must report 0 bytes, not inherit byte semantics
+    /// (ADR-0128).
+    ///
+    /// The gate used to be a deny-list of non-byte syscalls. Every syscall added
+    /// later — `mmap`, `sendfile`, `splice`, `copy_file_range` — would silently be
+    /// treated as byte-carrying. An allow-list fails closed instead: unknown means
+    /// "we cannot vouch for this number", which understates rather than fabricates.
+    #[test]
+    fn an_unknown_syscall_reports_no_bytes() {
+        use crate::responsibility::types::{
+            Action, ActionCandidateType, ActionId, ActionOutcome, CandidateDerivationMode,
+            ProcessId, SignalClass,
+        };
+        let make = |syscall_name: &str| Action {
+            outcome: ActionOutcome::Succeeded,
+            syscall_ret: Some(4096),
+            syscall_name: Some(syscall_name.to_string()),
+            action_id: ActionId::new(),
+            process_id: ProcessId::new(1, 1),
+            action_type: ActionCandidateType::FileRead,
+            fd: None,
+            normalized_args: vec![],
+            derivation_mode: CandidateDerivationMode::Direct,
+            signal_class: SignalClass::HighSignal,
+            timestamp_ns: 1,
+        };
+        for syscall in [
+            "mmap",
+            "sendfile",
+            "splice",
+            "readlink",
+            "copy_file_range",
+            "some_future_syscall",
+        ] {
+            assert_eq!(
+                action_bytes(&make(syscall)),
+                0,
+                "{syscall} does not prove bytes were transferred"
+            );
+        }
+    }
+
+    /// A `FileRead` derived from `openat` carries a file descriptor in
+    /// `syscall_ret`, not a byte count (ADR-0127).
+    ///
+    /// `action_bytes` classifies by `action_type` alone. A `FileRead` can be
+    /// produced two ways:
+    ///
+    /// - from a real `read(2)`, where `syscall_ret` is bytes (the honest case);
+    /// - from an `openat(2)` opened read-only, where `syscall_ret` is an **fd**.
+    ///
+    /// The second would turn "fd 7" into "7 bytes read" — a fabricated witness.
+    /// `syscall_name` distinguishes them, so it must gate the byte semantics.
+    #[test]
+    fn an_openat_derived_read_does_not_report_bytes() {
+        let mut action = crate::responsibility::types::Action {
+            outcome: crate::responsibility::types::ActionOutcome::Succeeded,
+            syscall_ret: Some(7),
+            syscall_name: Some("openat".to_string()),
+            action_id: crate::responsibility::types::ActionId::new(),
+            process_id: crate::responsibility::types::ProcessId::new(1, 1),
+            action_type: crate::responsibility::types::ActionCandidateType::FileRead,
+            fd: None,
+            normalized_args: vec![],
+            derivation_mode: crate::responsibility::types::CandidateDerivationMode::Direct,
+            signal_class: crate::responsibility::types::SignalClass::HighSignal,
+            timestamp_ns: 1,
+        };
+        assert_eq!(
+            action_bytes(&action),
+            0,
+            "an fd must not be reported as a byte count"
+        );
+
+        // A genuine read(2) still reports its byte count.
+        action.syscall_name = Some("read".to_string());
+        assert_eq!(action_bytes(&action), 7);
+    }
+
     use super::*;
     use crate::responsibility::types::IntentAuthoritySource;
     use crate::responsibility::types::evidence_types::{
@@ -641,6 +778,7 @@ mod tests {
             action_id: crate::responsibility::types::ids::ActionId::new(),
             process_id: process(),
             action_type: ActionCandidateType::FileRead,
+            fd: None,
             normalized_args: vec![NormalizedArg::Path(
                 "sensitive/credentials.json".to_string(),
             )],
@@ -742,6 +880,7 @@ mod tests {
             action_id: crate::responsibility::types::ids::ActionId::new(),
             process_id: process(),
             action_type: ActionCandidateType::NetworkSend,
+            fd: None,
             normalized_args: vec![NormalizedArg::Url {
                 host: "127.0.0.1".to_string(),
                 port: Some(9_100),
@@ -756,6 +895,7 @@ mod tests {
         // A port-less URL keeps the host as the resource; authority rules must
         // then match the bare host.
         let bare = Action {
+            fd: None,
             normalized_args: vec![NormalizedArg::Url {
                 host: "127.0.0.1".to_string(),
                 port: None,
@@ -783,6 +923,7 @@ mod tests {
                 action_id: crate::responsibility::types::ids::ActionId::new(),
                 process_id: process(),
                 action_type,
+                fd: None,
                 normalized_args: vec![NormalizedArg::Url {
                     host: "127.0.0.1".to_string(),
                     port: Some(9_999),
@@ -810,6 +951,7 @@ mod tests {
             action_id: crate::responsibility::types::ids::ActionId::new(),
             process_id: process(),
             action_type: ActionCandidateType::FileOpen,
+            fd: None,
             normalized_args: vec![
                 NormalizedArg::Path(
                     "/home/lzk/MASleuth/runs/run_xxx/workspace/output-00.txt".to_string(),
@@ -825,6 +967,7 @@ mod tests {
         // A plain read open (O_RDONLY, the value for context.md) is a read.
         let read_action = Action {
             action_type: ActionCandidateType::FileOpen,
+            fd: None,
             normalized_args: vec![
                 NormalizedArg::Path(
                     "/home/lzk/MASleuth/runs/run_xxx/workspace/context.md".to_string(),
@@ -839,6 +982,7 @@ mod tests {
         // without flags.
         let write_syscall = Action {
             action_type: ActionCandidateType::FileWrite,
+            fd: None,
             normalized_args: vec![NormalizedArg::Path("/tmp/out.txt".to_string())],
             ..action.clone()
         };

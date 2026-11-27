@@ -214,6 +214,10 @@ describe('db-import — SQLite query layer', () => {
     expect(result.runId).toBe('run-1');
     expect(result.hasConsumableData).toBe(true);
     expect(result.metrics.avg_confidence).toBe(0.85);
+    // The overview KPI must agree with the graph actually loaded from the
+    // latest snapshot. Frozen schema-v5 databases have empty graph_nodes /
+    // graph_edges tables but non-empty graph_snapshots JSON.
+    expect(result.overview.graph).toEqual({ nodes: 3, edges: 2 });
 
     // M0 全行深链资产
     expect(result.dbAssets).toBeDefined();

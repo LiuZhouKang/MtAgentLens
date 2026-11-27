@@ -44,11 +44,19 @@ CERT_RESULT_ORDER = (
 )
 
 
-def _count(conn: sqlite3.Connection, table: str) -> int:
+def _count(conn: sqlite3.Connection, table: str, tables: set[str]) -> int | None:
+    """Row count for `table`, or `None` when the table does not exist.
+
+    A missing table is not an empty one: a capture whose phase 2 never persisted has no
+    `wam_assessments` at all, and reporting 0 there reads as "the run produced no assessments"
+    (ADR-0291). The caller already lists the tables, so the distinction is free.
+    """
+    if table not in tables:
+        return None
     try:
         return conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
     except sqlite3.OperationalError:
-        return 0
+        return None
 
 
 def audit(db_path: Path) -> dict:
@@ -57,11 +65,11 @@ def audit(db_path: Path) -> dict:
     out: dict = {
         "schema": SCHEMA,
         "db": str(db_path),
-        "intents": _count(conn, "intents"),
-        "actions": _count(conn, "actions"),
-        "correlation_evidence": _count(conn, "correlation_evidence"),
-        "wam_assessments": _count(conn, "wam_assessments"),
-        "cers_certificates": _count(conn, "cers_certificates"),
+        "intents": _count(conn, "intents", tables),
+        "actions": _count(conn, "actions", tables),
+        "correlation_evidence": _count(conn, "correlation_evidence", tables),
+        "wam_assessments": _count(conn, "wam_assessments", tables),
+        "cers_certificates": _count(conn, "cers_certificates", tables),
     }
 
     if "wam_assessments" in tables:
@@ -71,7 +79,7 @@ def audit(db_path: Path) -> dict:
                 "select decision, count(*) from wam_assessments group by decision"
             )
         }
-        out["staged_claims"] = _count(conn, "wam_assessments")
+        out["staged_claims"] = _count(conn, "wam_assessments", tables)
         stage_rows = conn.execute(
             "select stages_json from wam_assessments"
         ).fetchall()

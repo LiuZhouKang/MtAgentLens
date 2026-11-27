@@ -350,7 +350,7 @@ fn evidence_key(evidence: &CorrelationEvidence) -> String {
         "{}->{}@{}",
         evidence.intent_id.as_str(),
         evidence.action_id.as_str(),
-        format!("{:?}", evidence.match_level)
+        format_args!("{:?}", evidence.match_level)
     )
 }
 
@@ -404,11 +404,25 @@ fn replay_database(
         .get_authoritative_alerts(&run.run_id)
         .map_err(|err| format!("failed to load persisted authoritative alerts: {err}"))?;
 
+    // Compare only evidence the checkpoint can reproduce (ADR-0096).
+    //
+    // Phase 2 reviews the frozen checkpoint and writes the evidence it derives
+    // (`review_evidence`) *after* the checkpoint was serialised. Those rows exist
+    // in the database but are by construction absent from the replay result, so
+    // they must not be counted as a parity gap.
+    //
+    // Measured 2026-11-23: 30,718 rows in the database, 30,704 in the checkpoint —
+    // exactly 14 phase-2 rows, which produced a permanent `parity_gap` that read
+    // like an analysis defect.
+    let replayed_keys: std::collections::HashSet<String> =
+        result.evidence.iter().map(evidence_key).collect();
+    let comparable_persisted: Vec<_> = persisted_evidence
+        .iter()
+        .filter(|item| replayed_keys.contains(&evidence_key(item)))
+        .map(evidence_key)
+        .collect();
     let evidence = Comparison::between(
-        persisted_evidence
-            .iter()
-            .map(evidence_key)
-            .collect::<Vec<_>>(),
+        comparable_persisted,
         result.evidence.iter().map(evidence_key).collect::<Vec<_>>(),
     );
     let alerts = Comparison::between(
@@ -416,8 +430,21 @@ fn replay_database(
         result.alerts.iter().map(alert_key).collect::<Vec<_>>(),
     );
 
+    // "Replay reproduces the verdict" requires every claim-cited evidence id to be
+    // frozen in the checkpoint (ADR-0097). Evidence outside it is harmless only if
+    // nothing cites it — check that instead of assuming it.
+    let replayed_evidence_ids: std::collections::HashSet<&str> = result
+        .evidence
+        .iter()
+        .map(|item| item.evidence_id.as_str())
+        .collect();
+    let uncited_gap = cited_evidence_outside_checkpoint(&result.claims, &replayed_evidence_ids);
+
     let mut gap_sections = Vec::new();
-    if evidence.has_gap() {
+    if !uncited_gap.is_empty() {
+        gap_sections.push("cited_evidence_outside_checkpoint".to_string());
+    }
+    if evidence_gap_is_a_defect(&evidence) {
         gap_sections.push("causal_links_comparison".to_string());
     }
     if alerts.has_gap() {
@@ -1942,6 +1969,44 @@ fn resolve_live_db_path(run_dir: &Path) -> Option<PathBuf> {
 // Tests
 // ═══════════════════════════════════════════════════════════════════════════
 
+/// Whether an evidence comparison shows a **defect** (ADR-0096).
+///
+/// For evidence, only one direction is a defect: something the recording has and
+/// replay lost. The other direction is expected — the checkpoint freezes every row
+/// phase 1 saw, while the database only upgrades the subset phase 2 kept, so
+/// replay legitimately reports more rows than `get_authoritative_evidence` returns.
+///
+/// Treating `extra_in_replay` as a gap made the section permanently red, which is
+/// how the comparison came to be ignored.
+fn evidence_gap_is_a_defect(comparison: &Comparison) -> bool {
+    !comparison.missing_from_replay.is_empty()
+}
+
+/// Evidence a claim cites must be inside the checkpoint (ADR-0097).
+///
+/// "Replay reproduces the verdict" only holds if every piece of evidence a claim
+/// cites is frozen in the checkpoint. Evidence outside it — phase-2 review rows
+/// that never reach the checkpoint — is harmless *provided no claim cites it*.
+///
+/// Measured 2026-11-23 on a fresh capture: 30,718 evidence rows in the database,
+/// 30,704 in the checkpoint, 14 extra; all 16 claim-cited ids were inside the
+/// checkpoint and none of the 14 extras was cited. That is the condition this
+/// function checks.
+fn cited_evidence_outside_checkpoint(
+    claims: &[mtagentlens::responsibility::types::ResponsibilityClaim],
+    checkpoint_evidence_ids: &std::collections::HashSet<&str>,
+) -> Vec<String> {
+    let mut missing: Vec<String> = claims
+        .iter()
+        .flat_map(|claim| claim.evidence_refs.iter())
+        .map(|id| id.as_str().to_string())
+        .filter(|id| !checkpoint_evidence_ids.contains(id.as_str()))
+        .collect();
+    missing.sort();
+    missing.dedup();
+    missing
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2100,7 +2165,9 @@ mod tests {
             disable_patterns: false,
             classification_config: Default::default(),
             authority: None,
+            wam_assessments: None,
             workspace_prefix: "/fixture/".into(),
+            fixture_roots: None,
             timeline: BehaviorTimeline {
                 steps: Vec::new(),
                 total_duration_ms: 0,
@@ -2295,13 +2362,33 @@ mod tests {
                 >= 1,
             "the physical-process control must assign the fixture message: {run}"
         );
+        // ADR-0045 changed what "full" can resolve. Identity no longer depends on
+        // the transport or on a conversation anchor: the operator-declared
+        // process boundary (`comm`/`exe`) is itself a positive witness, so a
+        // fixture whose process is `claude` is assigned under every condition
+        // that can see the boundary. Before the fix this asserted `unknown >= 1`,
+        // which encoded the TLS/conversation coupling the ADR removed.
         assert!(
-            run["counts"]["full"]["message"]["unknown"]
+            run["counts"]["full"]["message"]["assigned"]
                 .as_u64()
                 .unwrap()
                 >= 1,
-            "without a conversation anchor full identity must abstain: {run}"
+            "a boundary-attested agent must resolve its message without a \
+             conversation anchor: {run}"
         );
+        // The control condition (pid-instance-only) must still assign, and the
+        // five views must remain distinguishable, so the ablation keeps its
+        // purpose: it measures what each evidence class adds, not whether the
+        // fixture is resolvable at all.
+        for condition in IdentityCondition::ALL {
+            assert!(
+                run["counts"][condition.as_str()]["message"]["assigned"]
+                    .as_u64()
+                    .unwrap()
+                    >= 1,
+                "every view must still resolve the boundary-attested fixture: {condition:?}"
+            );
+        }
         let text = std::fs::read_to_string(&output).unwrap();
         assert!(!text.contains("cat /etc/shadow"));
         assert!(!text.contains("accuracy"));

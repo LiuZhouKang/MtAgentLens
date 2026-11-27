@@ -562,6 +562,7 @@ mod sse_processor_tests {
                 super::super::sse_processor::SSEAccumulator {
                     message_id: None,
                     accumulated_text: "partial".to_string(),
+                    reasoning_chars: 0,
                     accumulated_json: std::collections::HashMap::new(),
                     current_block_index: None,
                     events: vec![],

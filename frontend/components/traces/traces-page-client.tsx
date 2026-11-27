@@ -544,7 +544,7 @@ export default function TracesPageClient() {
       deltaTone: (active.boundaryEvents > 0 ? 'danger' : 'success') as StatusTone,
     },
     {
-      label: '置信度',
+      label: '证据强度',
       value: `${Math.round(active.confidence * 100)}%`,
       delta: active.severity === 'Critical' ? '需复核' : '判定中',
       deltaTone: sevTone(active.severity),
@@ -1081,7 +1081,7 @@ export default function TracesPageClient() {
                     ['耗时', fmtMs(sel.durationMs)],
                     // 仅展示真实置信度（intent/action/pollution 无该字段 → 诚实「—」）
                     [
-                      '置信度',
+                      '证据强度',
                       sel.confidence > 0 ? `${Math.round(sel.confidence * 100)}%` : '—',
                     ],
                     ['类型', kindLabel[sel.kind]],

@@ -37,4 +37,24 @@ describe('api 实时扩展', () => {
     await api.getAlerts('r1');
     expect(calls[0]).toContain('lean=1');
   });
+
+  it('getAlerts 默认按时间序（不发送 sort 参数，保持历史契约）', async () => {
+    stubFetch();
+    await api.getAlerts('r1');
+    expect(calls[0]).not.toContain('sort=');
+  });
+
+  it('getAlerts 可按证据强度排序（ADR-0079/0080）', async () => {
+    stubFetch();
+    await api.getAlerts('r1', 'weight');
+    expect(calls[0]).toContain('sort=weight');
+    // lean 与 sort 必须共存：轻量列表 + 证据序是两个正交选项。
+    expect(calls[0]).toContain('lean=1');
+  });
+
+  it('getAlerts 的 time 排序不发送冗余参数', async () => {
+    stubFetch();
+    await api.getAlerts('r1', 'time');
+    expect(calls[0]).not.toContain('sort=');
+  });
 });

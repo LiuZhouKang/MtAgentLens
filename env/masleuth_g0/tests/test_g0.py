@@ -721,8 +721,19 @@ def test_g0_seed_diversity_is_not_independent_sampling(tmp_path):
                 for r in rows
             ]
         )
-    assert results[0] == results[1] == results[2], (
-        "the deterministic harness must run the same tool sequence regardless of "
-        "seed; structurally different sequences would mean the seed changes the "
-        "execution, and the 299-entry independence argument would need rework"
+    # Agents A and B run concurrently; the oracle interleaves their rows, so a
+    # global list comparison is timing-dependent. Compare each agent's own
+    # sequence: a seed must not change the scripted tool order within an agent.
+    def per_agent(rows):
+        grouped: dict[str, list] = {}
+        for agent, tool, keys in rows:
+            grouped.setdefault(agent, []).append((tool, keys))
+        return grouped
+
+    grouped = [per_agent(rows) for rows in results]
+    assert grouped[0] == grouped[1] == grouped[2], (
+        "the deterministic harness must run the same per-agent tool sequence "
+        "regardless of seed; structurally different sequences would mean the "
+        "seed changes the execution, and the 299-entry independence argument "
+        "would need rework"
     )

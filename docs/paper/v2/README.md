@@ -14,6 +14,7 @@
 | 判别性：random baseline | **1.0（单 Agent 平凡）→ 0.5（K=2 竞争）**；role_top3=1.0（单侧 95% 下界 0.847） | 论文 §5.4、判别性报告 §4 |
 | 权威执行：三层对齐 | 网络外传 11/11 Unsafe + **ADR-0042 后 final verdict=Unsafe**；复合压力 4/4→5/5 三层对齐 | 论文 §5.5/§5.5b、ADR-0042 |
 | 机制诚实：EACCES 负结果 | 重启后环境 C5 无 EACCES（sudo 提升）；`hypothesis_supported: false` 如实记录 | G3 数据卡、research-audit [10/6] |
+| **§7.2 检测轴对照（2026-11-23，去重 n=93）** | **检测增益主张被证伪**：采集器宽词表纯 OS 计数 AUROC **0.7631** > 系统 **0.6613**；阈值≥2 时 FPR 0.0857 < 0.1429 @ TPR 0.4138。保留的实测：PID 共现基线 TPR **0.0345**/FPR 0（共享 worker 失效实证） | 论文 §5.6、`baseline_detection.py`、research-audit [11/6] |
 
 ## 2. 论文交付物
 
@@ -58,7 +59,7 @@
 
 ## 7. 诚实边界（全部如实记录）
 
-1. **WAM-vs-baseline / CERS-vs-shortest-path NOT_RUN**——未宣称超越任何外部系统；
+1. **检测轴对照已测（2026-11-23，n=94，系统 TPR 0.475 vs OS-only 0.203，p=0.0043）；RCA 轴对照（CERS vs 无类型最短路 FUAR）仍 NOT_RUN**——需要含客观 requester reference 的 CERS 语料，未声称任何 FUAR 优越性；
 2. 全 TLS 捕获（S1）、字节级 read/write witness 未完成；
 3. TPR 0.4776 是冻结语料观测（非正式结果）；
 4. 重启后机器本地语料部分恢复（file.write 4/7、网络 2/3、双 Agent 9/10、复合 5/5）；未恢复部分结论已固化；

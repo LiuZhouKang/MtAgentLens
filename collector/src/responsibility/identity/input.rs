@@ -384,6 +384,8 @@ impl RawIdentityInput {
             message_conversation_bindings: self.message_conversations.clone(),
             native_tool_call_observations: self.native_tool_call_observations.clone(),
             thread_to_process,
+            channel_participants: HashMap::new(),
+            process_to_agents: HashMap::new(),
             metrics: self.metrics.clone(),
         })
     }
@@ -563,6 +565,8 @@ mod tests {
             message_conversation_bindings,
             native_tool_call_observations,
             thread_to_process,
+            channel_participants: HashMap::new(),
+            process_to_agents: HashMap::new(),
             metrics: SignalMetrics {
                 process_count: 3,
                 tls_session_count: 2,

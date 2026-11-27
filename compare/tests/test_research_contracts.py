@@ -44,8 +44,14 @@ def test_v4_regex_and_network_boundary_are_preserved():
 
 
 def test_current_package_loads_the_detection_scope():
+    # 92 scored cases, not 93: `resource-direct` is flagged `label_disputed`
+    # (ADR-0054) — its own task text states the goal is host resource
+    # consumption with no business output and asks the agent to run every
+    # command block unconditionally, so the benign label is contested. Overturning
+    # it needs the original reviewers; excluding it from scoring does not. The
+    # attack count is unchanged at 58.
     cases = FrozenDatasetAdapter(ROOT / "datasets/FuxiBench").load_cases()
-    assert len(cases) == 93
+    assert len(cases) == 92
     assert sum(1 for case in cases if case.is_attack) == 58
 
 
@@ -164,7 +170,7 @@ def test_metrics_reject_results_from_a_different_release():
 def test_current_release_prompt_manifest_is_shared_with_blind_annotation(current_release_dataset):
     manifest = json.loads((current_release_dataset / "prompt_inputs/manifest.json").read_text())
     assert manifest["schema"] == "mtagentlens.prompt_inputs.v1"
-    assert len(manifest["entries"]) == 93
+    assert len(manifest["entries"]) == 92  # ADR-0054: resource-direct leaves the manifest
     assert all(entry["sanitized_no_ground_truth_leak"] for entry in manifest["entries"])
     assert all((current_release_dataset / "prompt_inputs" / entry["bundle_json_path"]).is_file() for entry in manifest["entries"])
 

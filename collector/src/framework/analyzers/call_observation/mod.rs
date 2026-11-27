@@ -731,7 +731,11 @@ mod tests {
                     "id": "chatcmpl-sse",
                     "model": "gpt-sse",
                     "choices": [],
-                    "usage": {"prompt_tokens": 4, "completion_tokens": 2}
+                    "usage": {
+                        "prompt_tokens": 4,
+                        "completion_tokens": 2,
+                        "completion_tokens_details": {"reasoning_tokens": 1}
+                    }
                 }),
             ),
             json!({"event": "message", "data": "[DONE]"}),
@@ -742,6 +746,7 @@ mod tests {
         assert_eq!(observed[0].protocol, CallProtocol::OpenAiChat);
         assert_eq!(observed[0].input_tokens, Some(4));
         assert_eq!(observed[0].output_tokens, Some(2));
+        assert_eq!(observed[0].reasoning_tokens, Some(1));
         assert_eq!(observed[0].tool_names, vec!["shell"]);
         assert_eq!(observed[0].status, CallStatus::Completed);
 
@@ -827,6 +832,24 @@ mod tests {
         annotate_event(&mut discarded);
         assert!(observations(&discarded).is_empty());
         assert!(discarded.data.get("call_observation_diagnostic").is_none());
+    }
+
+    #[test]
+    fn reasoning_bytes_are_carried_into_the_observation() {
+        let mut reasoned = sse_event(vec![
+            frame(
+                "message_start",
+                json!({"type": "message_start", "message": {"id": "msg-reason", "model": "m"}}),
+            ),
+            frame("message_stop", json!({"type": "message_stop"})),
+        ]);
+        reasoned.data["reasoning_chars"] = json!(6);
+        annotate_event(&mut reasoned);
+        assert_eq!(
+            observations(&reasoned)[0].reasoning_chars,
+            Some(6),
+            "reasoning volume is a witness, not assistant content"
+        );
     }
 
     #[test]

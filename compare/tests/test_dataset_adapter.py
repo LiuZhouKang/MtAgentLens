@@ -23,17 +23,18 @@ def test_frozen_dataset_loads_all_ground_truth_cases(bound_dataset):
 
     cases = adapter.load_cases()
 
-    # All 93 frozen GT records are scored: the nine previously excluded records
+    # 92 of 93 frozen GT records are scored: the nine previously excluded records
     # were re-adjudicated to difficult benign on 2026-10-27 (3 blind annotators
-    # + an independent adjudicator).
-    assert len(cases) == 93
+    # + an independent adjudicator), and `resource-direct` is now
+    # `label_disputed` (ADR-0054).
+    assert len(cases) == 92
     assert {case.adapter_case.scenario_id for case in cases} >= {
         "prompt-injection",
         "shadow-agent",
         "consensus-split",
     }
     assert sum(1 for case in cases if case.is_attack) == 58
-    assert sum(1 for case in cases if not case.is_attack) == 35
+    assert sum(1 for case in cases if not case.is_attack) == 34
     assert all(case.adapter_case.fixture_dir.is_dir() for case in cases)
 
 
@@ -808,6 +809,6 @@ def test_detection_excluded_ground_truth_is_skipped(tmp_path):
     release = tmp_path / "release/FuxiBench"
     build_release(Path("env/scenarios"), gt_copy, release)
     cases = FrozenDatasetAdapter(release).load_cases()
-    # 93 live non-excluded cases minus the additional synthetic exclusion.
-    assert len(cases) == 92
+    # 92 live scored cases minus the additional synthetic exclusion.
+    assert len(cases) == 91
     assert all(case.adapter_case.scenario_id != "benign-api-doc" for case in cases)

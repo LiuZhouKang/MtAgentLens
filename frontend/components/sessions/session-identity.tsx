@@ -135,6 +135,13 @@ export function KpiStrip({
       ? (stats?.input_tokens ?? session.input_tokens ?? 0) +
         (stats?.output_tokens ?? session.output_tokens ?? 0)
       : null;
+  const memoryReads = session.memory_reads ?? 0;
+  const memoryWrites = session.memory_writes ?? 0;
+  const memoryTargets = session.memory_targets ?? 0;
+  const reasoningChars = session.reasoning_chars ?? 0;
+  const reasoningRequests = session.reasoning_requests ?? 0;
+  const reasoningTokens = session.reasoning_tokens ?? 0;
+  const hasMemoryOrReasoning = memoryReads + memoryWrites > 0 || reasoningChars > 0;
 
   return (
     <section className="deck-kpis" aria-label="会话关键指标">
@@ -210,6 +217,24 @@ export function KpiStrip({
         </span>
         <span className="deck-kpi-foot">provider reported</span>
       </div>
+      {hasMemoryOrReasoning ? (
+        <div className="deck-kpi" data-testid="overview-memory">
+          <span className="deck-kpi-label">MEMORY</span>
+          <span className="deck-kpi-value">
+            {formatInteger(memoryReads)}R/{formatInteger(memoryWrites)}W
+          </span>
+          <span className="deck-kpi-foot">
+            {formatInteger(memoryTargets)} targets · reasoning{' '}
+            <b>{formatInteger(reasoningChars)}</b> chars
+            {reasoningRequests > 0
+              ? ` · ${formatInteger(Math.round(reasoningChars / reasoningRequests))}/req`
+              : ''}
+            {reasoningTokens > 0
+              ? ` · ${(reasoningChars / reasoningTokens).toFixed(1)} chars/token`
+              : ''}
+          </span>
+        </div>
+      ) : null}
     </section>
   );
 }

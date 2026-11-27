@@ -82,7 +82,7 @@ def test_prompt_baseline_gate_uses_independent_prompt_lockfile() -> None:
 
     assert checks["tool_lock_reproducibility"]["status"] == "pass"
     assert checks["prompt_baseline_input_contract"]["status"] == "pass"
-    assert evidence["expected_cases"] == 93
+    assert evidence["expected_cases"] == 92  # resource-direct is label_disputed (ADR-0054)
     assert evidence["prompt_lockfile"] == "compare/tool-lock.prompt.json"
     assert set(evidence["prompt_tools_present"]) >= {"llm-guard", "meta-prompt-guard", "vigil"}
     assert evidence["prompt_manifest_total_cases"] > 0

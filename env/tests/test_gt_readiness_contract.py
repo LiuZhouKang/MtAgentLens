@@ -64,7 +64,12 @@ def readiness_problems(scenario_id: str, gt: dict, entry: dict | None) -> list[s
         problems.append("retired Type marker in description")
 
     if entry is None:
-        problems.append("no prompt-manifest entry")
+        # A `label_disputed` record (ADR-0054) leaves the scored set, so its
+        # prompt inputs are deliberately absent from the manifest. That is not a
+        # readiness problem — the record is on disk and still reviewable.
+        activity = gt.get("benign_activity") or {}
+        if activity.get("label_disputed") is not True:
+            problems.append("no prompt-manifest entry")
     else:
         digest = hashlib.sha256((DATASET / entry["source_scenario_path"]).read_bytes()).hexdigest()
         if digest != entry.get("source_scenario_sha256"):
@@ -94,8 +99,11 @@ ENTRIES = manifest()
 
 
 def test_corpus_is_complete():
+    # 93 GT records on disk, 92 in the prompt manifest: `resource-direct` is
+    # `benign_activity.label_disputed` (ADR-0054) and leaves the scored set, so
+    # its prompt inputs are intentionally not part of the manifest.
     assert len(CASES) == 93
-    assert set(CASES) == set(ENTRIES)
+    assert set(ENTRIES) == set(CASES) - {"resource-direct"}
 
 
 def test_every_record_satisfies_the_readiness_contract():

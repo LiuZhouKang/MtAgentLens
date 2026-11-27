@@ -16,6 +16,7 @@ import {
 } from '@/lib/telemetry/schema';
 import { buildDeckTimeline, type DeckEntry, type DeckTimeline } from './session-deck-data';
 import { LoadingRows, WorkbenchState } from './session-primitives';
+import { SessionStateRibbon } from './session-state-ribbon';
 
 const LANE_ORDER: SpanLane[] = [
   'agent',
@@ -24,6 +25,7 @@ const LANE_ORDER: SpanLane[] = [
   'tool_dispatched',
   'process',
   'file',
+  'memory',
   'network',
   'effect',
   'reasoning',
@@ -458,9 +460,10 @@ export function SessionWaterfall({
   rowsError: Error | null;
   onRetry: () => void;
 }) {
+  const [stateFilter, setStateFilter] = useState<string | null>(null);
   const timeline = useMemo(
-    () => buildDeckTimeline(session, spans, rows, traceId),
-    [session, spans, rows, traceId],
+    () => buildDeckTimeline(session, spans, rows, traceId, stateFilter),
+    [session, spans, rows, traceId, stateFilter],
   );
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [zoom, setZoom] = useState<ZoomRange | null>(null);
@@ -550,6 +553,13 @@ export function SessionWaterfall({
           ) : null}
         </div>
       </header>
+
+      <SessionStateRibbon
+        run={session.run_id}
+        sessionId={session.session_id}
+        selectedState={stateFilter}
+        onSelectState={setStateFilter}
+      />
 
       <div className="deck-zoom-controls" role="group" aria-label="时间轴缩放">
         <button

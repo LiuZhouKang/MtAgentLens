@@ -115,7 +115,7 @@ export function LiveAlertFeed({ limit = 5 }: { limit?: number }) {
                 onClick={() => focusAlert(a)}
                 title={a.summary}
                 // H1：严重度仅靠彩色圆点（aria-hidden）表达，读屏器丢失——并入可访问名
-                aria-label={`${a.severity}：${a.title}，置信度 ${Math.round(a.confidence * 100)}%`}
+                aria-label={`${a.severity}：${a.title}，证据强度 ${Math.round(a.confidence * 100)}%（不是概率）`}
                 style={{
                   display: 'flex',
                   alignItems: 'center',

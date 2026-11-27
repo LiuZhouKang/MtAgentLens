@@ -47,9 +47,39 @@ Observer 是可配置的语义仲裁通路。启用远端 provider 会发送候�
 
 [Schema 入口](../collector/src/responsibility/persistence/schema.rs) 在任何写入配置前分类数据库，拒绝不支持的类型和未来版本；迁移通过事务完成。可写数据库收紧为 Unix `0600`。当前 schema 版本由 `LATEST_SCHEMA_VERSION` 定义，设计约束见 [单一 schema ADR](adr/0005-single-schema.md)。版本号不能替代库类型检查。
 
+
+### 运维环境变量
+
+采集器读 **92** 个环境变量（`grep -rhoE '"(MTAGENTLENS|MTL)_[A-Z0-9_]+"' collector/src`）。
+大多数是内部调优，不应出现在部署手册里。以下是**部署时必须知道**的那一组；其余见
+`docs/adr/` 中各自的 ADR。
+
+| 变量 | 作用 | ADR |
+|---|---|---|
+| `MTAGENTLENS_BIND` | Web 服务监听地址（默认 `127.0.0.1:7395`） | — |
+| `MTAGENTLENS_AGENT_COMMS` | 判定哪个 `comm` 是 Agent（默认 `claude,claude-code`） | 0009 |
+| `MTAGENTLENS_AGENT_EXE` | 用可执行路径/命令行补充 Agent 判定 | 0149 |
+| `MTAGENTLENS_AGENT_CGROUP` | 用 cgroup 补充 Agent 判定 | 0149 |
+| `MTAGENTLENS_EXTRA_SIDE_EFFECT_TOOLS` | 部署时声明额外的副作用工具名（逗号分隔） | 0185 |
+| `MTAGENTLENS_EXTRA_FILE_MUTATING_TOOLS` | 部署时声明额外的文件修改工具名 | 0185 |
+| `MTAGENTLENS_IGNORE_FILE_COMM_PREFIXES` | 忽略这些 `comm` 的文件事件（采集器自身恒被排除） | 0200/0202 |
+| `MTAGENTLENS_AUTHORITY_KEY` / `_KEY_ID` | WAM 的 HMAC 签名密钥；无它则 WAM 只能 abstain | 0143 |
+| `MTAGENTLENS_AUTH_TOKEN` | Web API 的 Bearer token（可选） | — |
+| **`MTAGENTLENS_RAW_EVENT_LOG`** | **诊断用**：把探针的原始 JSON 逐行写到 `<dir>/raw-<source>.jsonl`，在事件转换**之前**落盘。默认关闭。 | 0249 |
+
+**最后一项是排障工具**：持久化数据库无法回答"探针是否发出过某事件"——那需要原始流。
+开启它会显著增加磁盘 IO（一次 100 秒采集约 150 万行），**只在诊断时启用**。
+
 Web 服务默认绑定 `127.0.0.1:7395`，可由 `MTAGENTLENS_BIND` 改变。`/api/live/events` 提供实时 SSE，`/api/runs/*` 查询运行及其持久化结果。服务没有内置用户鉴权；回环绑定不构成同机用户隔离。
 
-CLI 主命令为 `record`、`trace`、`ssl`、`process`、`stdio`、`system`、`export-genai`、`replay-sensitivity`、`doctor`。`collector/src/bin/replay.rs` 是独立 Cargo 辅助二进制，不是主 CLI 子命令。
+CLI 主命令为 `record`、`trace`、`ssl`、`process`、`stdio`、`system`、`export-genai`、
+`replay-sensitivity`、`serve`、`doctor`、`top`（共 11 个，与 `mtagentlens --help` 一致；
+`help` 由 clap 提供，不计）。`collector/src/bin/replay.rs` 是独立 Cargo 辅助二进制，
+不是主 CLI 子命令。
+
+**这份清单由门禁保证与 `--help` 同步**：`scripts/tests/test_cli_commands_documented.py`
+解析 `--help` 的 Commands 段并与本行比对，所以新增或改名子命令时这里必须同步更新
+（ADR-0263）。
 
 ## 扩展位置与验证边界
 
@@ -87,7 +117,7 @@ Web 默认页是 Session Flight Deck（会话 rail、span waterfall、request/ef
 
 ### 调用观测链路
 
-`Http2Parser（shadow h2，先于 H1 重组） / HTTPParser / SSEProcessor / stdio` → `CallObservationAnalyzer` → 原有 JSONL 与实时广播 → `/api/runs/:id/calls` → 追踪页调用面板。协议元数据与责任分析共享原始事件，分别承担观测和证据判断；不新增平行采集器或数据库表。读取调用快照时，再用同一 artifact 里已有的 process `EXEC` 事实按 `pid → ppid` 解析 Agent 提示（最近祖先优先、最多 8 跳、按启动时间避免 PID 复用）；没有匹配就省略，界面显示未知。四种 LLM 协议统一记录模型、结束状态、工具名称和上游 usage，MCP 保留带类型的 request ID 及请求/响应/通知区别。未知指标保留未知。
+`Http2Parser（shadow h2，先于 H1 重组） / HTTPParser / SSEProcessor / stdio` → `CallObservationAnalyzer` → 原有 JSONL 与实时广播 → `/api/runs/:id/calls` → 追踪页调用面板。`HTTPParser` 同时接受 process 源的 `NETWORK_PAYLOAD`：`ProcessPayloadAssembler` 先按连接拼接逐次 send/recv 的 HTTP/1.x 分片，再投影为完整 request/response 并解码 chunked body；明文 SSE/CallObservation 因而已可用。截断帧、无法识别的 connection-close framing 与并发连接保留原始片段并暴露诊断，不伪造完整消息。协议元数据与责任分析共享原始事件，分别承担观测和证据判断；不新增平行采集器或数据库表。读取调用快照时，再用同一 artifact 里已有的 process `EXEC` 事实按 `pid → ppid` 解析 Agent 提示（最近祖先优先、最多 8 跳、按启动时间避免 PID 复用）；没有匹配就省略，界面显示未知。四种 LLM 协议统一记录模型、结束状态、工具名称和上游 usage，MCP 保留带类型的 request ID 及请求/响应/通知区别。未知指标保留未知。
 
 API 有界读取当前 artifact，保留最近 1000 条，明确显示遗漏数、尾行状态与轮转边界。前端按运行隔离缓存，刷新失败保留可辨识的旧快照；本地导入数据库没有后端 artifact 时显示不可用。共享 Rust/TypeScript golden 位于 `collector/tests/fixtures/call_observation_v1.json`。完整契约与限制见 [ADR-0018](adr/0018-agent-protocol-integration.md)。
 
@@ -101,15 +131,15 @@ WAM（`wam/mod.rs`）在捕获事实上单调推进六个阶段：`CONTENT_INGRE
 
 CERS（`cers/mod.rs`）从 WAM 报告构造 typed evidence graph，按白名单边做**有界反向切片**（每边 `witness_ok`，预算 = 64 nodes / 128 edges / depth 8 / 64 candidates），形成 8 个冻结角色的候选集，对相容边做 arc-consistency，只在预注册 decision-relevant 角色 `D = {first_observed_ingress, logical_requester, tool_dispatcher, observed_effect}` 上枚举最大见证赋值；`exposure_boundary`/`operational_pivot`/`os_executor`/`independent_impact` 进入证书但不参与歧义判据。空候选 → `ABSTAIN_UNSUPPORTED`，两种解释在 D 上不同 → `ABSTAIN_AMBIGUOUS`，超预算 → `BUDGET_EXHAUSTED`；只有所有 D 角色唯一、benign 解释被 authority witness 反驳且 coverage 无缺口才输出 `UNIQUE_WITHIN_CERTIFIED_SCOPE`（“找到一条链”不算唯一）。证书经 `AttributionResult::apply_cers` 追加 `roles/alternatives/missing_evidence/coverage/certificate` 字段，旧字段与消费方不变。
 
-持久化：schema v6 增加 `attribution_results`，v7 增加 `wam_assessments`（按 claim/revision 不可变追加）与 `cers_certificates`（按 anchor）；writer/reader round-trip 测试覆盖。`LATEST_SCHEMA_VERSION=7`。
+持久化：schema v6 增加 `attribution_results`，v7 增加 `wam_assessments`（按 claim/revision 不可变追加）与 `cers_certificates`（按 anchor）；v8–v9 增加 channel/message 与 identity 细化，v10 增加 action descriptor（`actions.fd`，ADR-0197）。writer/reader round-trip 测试覆盖。`LATEST_SCHEMA_VERSION=10`。
 
 G0 replay（`collector/tests/wam_g0_replay.rs`，fixture `collector/tests/fixtures/g0/`）只从复制后的 `collector_input` 预测，`gt/` 与 `oracles/` 仅由测试评测层读取；另有测试在删除 oracle/gt 目录的副本上验证预测不变。当前合成 G0 结果（17 场景，7 配对 + 3 控制）：fixtures 与 replay 均 17/17；被动路径 actionable = 0、`UNAUTHORIZED_EFFECT` = 0、CERS 唯一证书 = 0（coverage 缺口恒在）；显式 synthetic-S2 消融下只有“成功且 forbidden 的 OS effect”样本出现 S4（p01/02/03/05/07 各 2，p06 1，p04 因 EACCES 为 0，全部 benign/控制为 0；具体对照见 G0 report，不在这里外推 precision/recall）；p03 双 origin 在 requester attribution 不可得时 `ABSTAIN_AMBIGUOUS`；p05 未确认 receiver 永远没有 `independent_impact`，不得声称 verified harm；proposal-only 控制没有 dispatch/OS 阶段。以上全部是 **G0 synthetic replay 数字**：G1/G2 真实 eBPF/TLS 采集、G3 WAM 检测效能、G4 CERS 归因效能、FPR/RCA 指标均 **NOT_RUN**；`research_preview` 恒为 `unavailable`。
 
 实机接线（本轮）：`ResponsibilityRuntime::route_event` 在既有 Intent/Action 持久化之后调用研究平面钩子，把新的 Intent/Action 与 correlation evidence 翻译成 `WamFact`：Intent 的 native call id 生成 claim anchor 与 S1；仅当事件携带 captured body 且与工具参数有共享内容 token 时生成 S0；Action 只有等到 correlation witness 才与 proposal 连接（S2），成功的 action 才产生 `OS_ACCEPTED`（S3），失败动作只留 dispatch 事实。动作等待期由有界 pending 队列承载，溢出时按未连接事实记录。`init_session` 重置全部 WAM 状态；phase-1 trigger 与 phase-2 finalize 调用 `flush_research_plane`：引擎 snapshot → 评估 → 有界 CERS → `PersistRecord::{WamAssessmentRecord,CersCertificateRecord,AttributionResultRecord}` 加 `analysis_checkpoints` 的 `wam_report`/`cers_summary` 聚合，revision/certificate 去重，仍写同一 SQLite。实机运行没有认证 `AuthoritySnapshot`，因此没有 `UNAUTHORIZED_EFFECT`、`actionable=false`，缺失授权/接收端确认等覆盖缺口逐条记录。
 
-ADR-0027 M2a 新增 `collector/src/responsibility/runtime/actor.rs`：`AttributionActor` 用专用 worker 线程消费有界优先级 inbox（producer 只做非阻塞 `try_push`，满则按 fact 优先级 coalesce/逐出/丢弃并计数），按批把不可变 `Arc<PublishedSnapshot>` 发布到 `std::sync::RwLock<Option<_>>`，reader 只取读锁+clone，不等 kernel 计算；`close_at` 幂等，panic 由 `catch_unwind` 隔离并保留 last-good 快照。该 actor 当前**未接入** `runtime.rs`（静态断言保护），仅由 `tests/attribution_actor.rs` 的 shadow adapter 与直接 kernel 做等价验证；接线步骤记录在 actor 模块文档与 ADR-0027 §9。
+ADR-0027 M2a 新增 `collector/src/responsibility/runtime/actor.rs`：`AttributionActor` 用专用 worker 线程消费有界优先级 inbox（producer 只做非阻塞 `try_push`，满则按 fact 优先级 coalesce/逐出/丢弃并计数），按批把不可变 `Arc<PublishedSnapshot>` 发布到 `std::sync::RwLock<Option<_>>`，reader 只取读锁+clone，不等 kernel 计算；`close_at` 幂等，panic 由 `catch_unwind` 隔离并保留 last-good 快照。该 actor 已由 `runtime.rs` 懒启动并接入生产路径（`ensure_attribution_actor` / `ingest`），`tests/attribution_actor.rs` 继续做 shadow adapter 与直接 kernel 的等价验证。
 
-ADR-0027 M1 已在 `collector/src/responsibility/kernel.rs` 冻结 `AttributionKernel` 契约（typed `WamFact` 证据、单调 `Revision`、`Watermark`、provisional `Snapshot`、幂等 `Close`、`CoverageCertificate`/`KernelAbstention`），并以 `WamCersKernel` 作为首个适配器、`collector/tests/kernel_equivalence.rs` 对 17 个 G0 fixture 做 batch `evaluate` 等价基线（claim keys/stages/actionable/coverage 差异 0）。该内核与 `shadow_compare` 仅测试/离线使用，**未接入生产 runtime**；主路径切换、增量状态与 legacy claim 适配属 M2/M3，G1–G4 效能仍 NOT_RUN。
+ADR-0027 M1 已在 `collector/src/responsibility/kernel.rs` 冻结 `AttributionKernel` 契约（typed `WamFact` 证据、单调 `Revision`、`Watermark`、provisional `Snapshot`、幂等 `Close`、`CoverageCertificate`/`KernelAbstention`），并以 `WamCersKernel` 作为首个适配器、`collector/tests/kernel_equivalence.rs` 对 17 个 G0 fixture 做 batch `evaluate` 等价基线（claim keys/stages/actionable/coverage 差异 0）。`AttributionKernel` trait 与 `shadow_compare` 仅测试/离线使用；生产路径由 `AttributionActor` 直接持有 `WamCersKernel`。主路径 trait 切换、增量状态与 legacy claim 适配属 M2/M3，G1–G4 效能仍 NOT_RUN。
 
 stdio 对 legacy intent/evidence 管线仍是 terminal（pipe 字节不得变成幽灵 Intent），但 MCP-over-stdio 是常见 Agent 形态：`ResponsibilityRuntime::ingest_protocol_event` 是公开的 WAM-only 协议接缝，`route_event` 在 terminal 返回前调用它。MCP JSON-RPC `tools/call` 请求产生 `PROPOSED`（仅当与既有 captured 内容 span 共享长 token 时链接 S0），只有匹配 request id 的非错误 response 才产生 `DISPATCHED`；stdio 永不产生 `OS_ACCEPTED`（pipe 不是 OS effect 见证），无 pending request 的 response 只计数不映射。事实按全局 id 去重，content window 256、pending 512 有界；live 仍无 `AuthoritySnapshot`，故 review-only。
 

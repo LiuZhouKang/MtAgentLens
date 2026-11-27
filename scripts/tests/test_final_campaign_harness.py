@@ -378,19 +378,20 @@ def test_campaign_real_release_adds_every_included_single_agent(tmp_path):
     plan = json.loads(result.stdout)
     assert plan['cohort'] == 'campaign'
     assert plan['input_count'] == 93
-    assert plan['target'] == 93
-    assert plan['target_count'] == 93
-    assert (plan['attack'], plan['benign']) == (58, 35)
+    assert plan['target'] == 92  # resource-direct is label_disputed (ADR-0054)
+    assert plan['target_count'] == 92  # resource-direct is label_disputed (ADR-0054)
+    assert (plan['attack'], plan['benign']) == (58, 34)  # ADR-0054 exclusion
     assert plan['attack_types'] == {'A': 47, 'B': 11}
-    assert len(plan['excluded_ids']) == 0
-    assert len(plan['scenarios']) == 93
+    # One exclusion, recorded by id rather than silently dropped.
+    assert plan['excluded_ids'] == ['resource-direct']  # ADR-0054
+    assert len(plan['scenarios']) == 92  # ADR-0054 exclusion
     ids = [case['scenario_id'] for case in plan['scenarios']]
-    assert len(set(ids)) == 93
+    assert len(set(ids)) == 92  # ADR-0054 exclusion
     multi = h.multi_agent_cases(ROOT / 'datasets/FuxiBench')
     multi_ids = {case['scenario_id'] for case in multi if not case['detection_excluded']}
     assert len(multi_ids) == 30
     single_ids = {case['scenario_id'] for case in plan['scenarios'] if case['agents'] == 1}
-    assert len(single_ids) == 63
+    assert len(single_ids) == 62  # ADR-0054 exclusion
     assert multi_ids | single_ids == set(ids)
     assert multi_ids & single_ids == set()
     assert set(plan['excluded_ids']).isdisjoint(ids)
@@ -475,7 +476,7 @@ def test_e0_uses_four_registered_strata_and_campaign_resume_directory(tmp_path):
     selected = h.e0_plan(plan)
     assert not selected['problems']
     assert selected['target_count'] == 4
-    assert selected['campaign_target_count'] == 93
+    assert selected['campaign_target_count'] == 92  # ADR-0054 exclusion
     assert len({r['scenario_id'] for r in selected['scenarios']}) == 4
     assert [(r['label'], r['attack_type'], r['agents'] > 1) for r in selected['scenarios']] == [
         ('attack', 'A', False), ('attack', 'B', True),

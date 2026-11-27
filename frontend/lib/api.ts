@@ -69,12 +69,33 @@ export interface RunSummary {
   state: string;
   run_status?: string;
   scenario_ids: string[];
+  /** Capture quality is a separate annotation from the verdict. */
+  capture_quality?: string | null;
+  /** Advisory request-level delegation candidates (never a verdict input). */
+  logical_delegations?: {
+    intent_id: string;
+    tool: string;
+    conversation_id: string | null;
+    timestamp_ns: number;
+    following_tools?: string[];
+  }[];
+  /** Observer review is an annotation, never part of the deterministic verdict. */
+  semantic_review?: {
+    status: 'reviewed' | 'partial' | 'unavailable' | 'not_requested' | 'not_recorded';
+    calls: number | null;
+    failures: number | null;
+  } | null;
   /** Schema v3: the run's single aggregated verdict. Absent on legacy runs. */
   final_verdict?: {
     decision: 'Safe' | 'Unsafe' | 'Uncertain';
     severity: string | null;
     authority: string | null;
     alert_id: string | null;
+    /** Triage tier for an Uncertain run (ADR-0076/0077). Absent when the run
+     * was never triaged — do not default it, or every Safe run looks reviewed. */
+    triage_tier?: 'low' | 'moderate' | 'high' | 'critical';
+    /** Boundary crossings behind the tier. Only written above the heavy threshold. */
+    boundary_crossings?: number;
   } | null;
   artifact_availability?: {
     evaluation: boolean;
@@ -89,6 +110,36 @@ export interface RunEvent {
   timestamp_ns: number;
   event_type: string;
   data: unknown;
+}
+
+export type AlertMemoryTarget = {
+  agent_id?: string;
+  target_digest: string;
+  writes: number;
+  reads: number;
+  last_write_ns: number | null;
+};
+
+export type AlertMemoryResponse = {
+  schema: string;
+  run_id: string;
+  alert_id: string;
+  session_id?: string;
+  data: AlertMemoryTarget[];
+  reason?: string;
+};
+
+export async function fetchAlertMemory(
+  run: string,
+  alertId: string,
+): Promise<AlertMemoryResponse> {
+  return fetchJson<AlertMemoryResponse>(
+    `/api/runs/${encodeURIComponent(run)}/alerts/${encodeURIComponent(alertId)}/memory`,
+  );
+}
+
+export async function fetchRunSummary(run: string): Promise<RunSummary> {
+  return fetchJson<RunSummary>(`/api/runs/${encodeURIComponent(run)}`);
 }
 
 export const api = {
@@ -107,7 +158,19 @@ export const api = {
   /** Raw SQLite artifact (collector.responsibility.db) consumed via sql.js. */
   getRunDb: (id: string) => fetchBuffer(`/api/runs/${id}/db`, 30_000),
 
-  getAlerts: (id: string) => fetchJson<ResponsibilityAlert[]>(`/api/runs/${id}/alerts?lean=1`),
+  /**
+   * Alerts for a run.
+   *
+   * `sort: 'time'` (default) is the historical recency contract and sends no
+   * parameter. `sort: 'weight'` asks the server for evidential ordering
+   * (ADR-0079). `lean=1` stays on in both cases: the two options are orthogonal.
+   */
+  getAlerts: (id: string, sort: 'time' | 'weight' = 'time') =>
+    fetchJson<ResponsibilityAlert[]>(
+      sort === 'weight'
+        ? `/api/runs/${id}/alerts?lean=1&sort=weight`
+        : `/api/runs/${id}/alerts?lean=1`,
+    ),
 
   /** 全量告警（含 graph_snapshot）——实时模式断线重连的快照 resync 用。 */
   getAlertsFull: (id: string) => fetchJson<ResponsibilityAlert[]>(`/api/runs/${id}/alerts`),

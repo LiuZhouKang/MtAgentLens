@@ -20,7 +20,7 @@ pub const APPLICATION_ID: i64 = 0x4D54_4C31;
 
 /// Highest schema version this binary can write. Bumped only together with the
 /// matching entry in [`MIGRATIONS`].
-pub const LATEST_SCHEMA_VERSION: i64 = 8;
+pub const LATEST_SCHEMA_VERSION: i64 = 10;
 
 /// Tables that only the retired causal schema has. Any hit means the file is a
 /// legacy causal database and must never receive live DDL.
@@ -1017,6 +1017,58 @@ fn migrate_to_v8(conn: &Connection) -> rusqlite::Result<()> {
     )
 }
 
+/// v9 — channels: make the transport a first-class, open kind (ADR-0046).
+///
+/// The pipeline used `tls_sessions` as *the* transport table, so an agent that
+/// never opened TLS (a local model gateway on a Unix socket, a stdio MCP bridge)
+/// had nowhere to put its channel. This adds a general `channels` table and
+/// projects every existing TLS session into it as `kind='tls'` with
+/// `channel_id='tls:'||tls_session_id`, so a v8 capture keeps its meaning and
+/// the TLS identifier is never rewritten.
+///
+/// `tls_sessions` is intentionally left in place: read paths still answer
+/// TLS-shaped queries from it, and dropping it would break every historical run.
+fn migrate_to_v9(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS channels (
+            channel_id      TEXT NOT NULL,
+            kind            TEXT NOT NULL,
+            inode           INTEGER,
+            path            TEXT,
+            pid             INTEGER NOT NULL,
+            start_time_ns   INTEGER NOT NULL,
+            timestamp_ns    INTEGER NOT NULL,
+            run_id          TEXT NOT NULL,
+            PRIMARY KEY(run_id, channel_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_channels_run ON channels(run_id);
+        CREATE INDEX IF NOT EXISTS idx_channels_kind ON channels(kind, run_id);
+        CREATE INDEX IF NOT EXISTS idx_channels_process
+            ON channels(pid, start_time_ns);
+
+        CREATE TABLE IF NOT EXISTS channel_messages (
+            run_id          TEXT NOT NULL,
+            channel_id      TEXT NOT NULL,
+            message_id      TEXT NOT NULL,
+            timestamp_ns    INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(run_id, channel_id, message_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_channel_messages_run
+            ON channel_messages(run_id);",
+    )?;
+    // Project existing TLS sessions into the channel model. `INSERT OR IGNORE`
+    // keeps the migration idempotent and never overwrites a channel that a
+    // newer producer already recorded with richer fields.
+    conn.execute_batch(
+        "INSERT OR IGNORE INTO channels
+            (channel_id, kind, inode, path, pid, start_time_ns, timestamp_ns, run_id)
+         SELECT 'tls:' || tls_session_id, 'tls', NULL, NULL,
+                pid, start_time_ns, timestamp_ns, run_id
+         FROM tls_sessions;",
+    )?;
+    Ok(())
+}
+
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
@@ -1050,7 +1102,29 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 8,
         apply: migrate_to_v8,
     },
+    Migration {
+        version: 9,
+        apply: migrate_to_v9,
+    },
+    Migration {
+        version: 10,
+        apply: migrate_to_v10,
+    },
 ];
+
+/// v10 — the descriptor an action operated on.
+///
+/// Content-I/O events (`read`/`write`) carry a descriptor instead of a path: the BPF
+/// side omits the path because resolving fd->path in the kernel cost 4 of 5 captures
+/// (ADR-0125), and user space recovers it from the open events (ADR-0193/0195).
+/// Without this column the descriptor never leaves the capture, so nothing downstream
+/// can filter stdio or resolve a path (ADR-0197).
+fn migrate_to_v10(conn: &Connection) -> rusqlite::Result<()> {
+    if table_exists(conn, "actions")? {
+        conn.execute_batch("ALTER TABLE actions ADD COLUMN fd INTEGER;")?;
+    }
+    Ok(())
+}
 
 fn pragma_i64(conn: &Connection, name: &str) -> rusqlite::Result<i64> {
     conn.query_row(&format!("PRAGMA {name}"), [], |row| row.get(0))
@@ -2014,6 +2088,107 @@ mod tests {
         assert_header(&conn, LATEST_SCHEMA_VERSION);
         let kind = classify_schema(&conn).unwrap();
         assert_eq!(kind, SchemaKind::Live);
+    }
+
+    /// ADR-0046: a v8 database must gain the channel model without losing or
+    /// rewriting its TLS identity.
+    ///
+    /// The compatibility contract is exact: every existing `tls_sessions` row
+    /// becomes a `channels` row with `kind='tls'` and
+    /// `channel_id='tls:'||tls_session_id`. The historical identifier is never
+    /// rewritten, and `tls_sessions` stays readable for old queries.
+    #[test]
+    fn v9_projects_existing_tls_sessions_into_channels() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = temp_db_path(&dir, "v8-with-tls.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            live_tables(&conn);
+            conn.execute(
+                "INSERT INTO runs (run_id, started_at_ns) VALUES ('r1', 100)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO tls_sessions
+                    (tls_session_id, pid, start_time_ns, timestamp_ns, run_id)
+                 VALUES ('ssl-42-1234', 42, 1000, 1200, 'r1')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let conn = open_responsibility_db(&path).unwrap();
+        assert_header(&conn, LATEST_SCHEMA_VERSION);
+
+        // The TLS row is untouched...
+        let tls_rows: i64 = conn
+            .query_row("SELECT count(*) FROM tls_sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(tls_rows, 1, "the historical TLS table must survive");
+
+        // ...and projected into the channel model with the same identifier.
+        let (channel_id, kind, pid, start_ns): (String, String, i64, i64) = conn
+            .query_row(
+                "SELECT channel_id, kind, pid, start_time_ns FROM channels",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(channel_id, "tls:ssl-42-1234");
+        assert_eq!(kind, "tls");
+        assert_eq!(pid, 42);
+        assert_eq!(start_ns, 1000);
+    }
+
+    /// Re-running the migration must not duplicate or overwrite channels.
+    #[test]
+    fn v9_projection_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = temp_db_path(&dir, "v9-idem.db");
+        let conn = open_responsibility_db(&path).unwrap();
+        conn.execute(
+            "INSERT INTO runs (run_id, started_at_ns) VALUES ('r1', 100)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tls_sessions
+                (tls_session_id, pid, start_time_ns, timestamp_ns, run_id)
+             VALUES ('ssl-1', 7, 10, 20, 'r1')",
+            [],
+        )
+        .unwrap();
+        // Simulate a re-run of the projection.
+        migrate_to_v9(&conn).unwrap();
+        migrate_to_v9(&conn).unwrap();
+        let channels: i64 = conn
+            .query_row("SELECT count(*) FROM channels", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(channels, 1, "the projection must be idempotent");
+    }
+
+    /// A capture with no TLS at all must still migrate cleanly: the channel
+    /// model is not allowed to require TLS rows to exist.
+    #[test]
+    fn v9_works_for_a_capture_without_any_tls() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = temp_db_path(&dir, "v8-no-tls.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            live_tables(&conn);
+            conn.execute(
+                "INSERT INTO runs (run_id, started_at_ns) VALUES ('r1', 100)",
+                [],
+            )
+            .unwrap();
+        }
+        let conn = open_responsibility_db(&path).unwrap();
+        assert_header(&conn, LATEST_SCHEMA_VERSION);
+        let channels: i64 = conn
+            .query_row("SELECT count(*) FROM channels", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(channels, 0);
     }
 
     #[test]

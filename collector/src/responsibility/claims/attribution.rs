@@ -849,7 +849,9 @@ fn infer_root(
         if action.action_type != ActionCandidateType::FileRead
             || complete_action_path(action).as_deref() != Some(path.as_str())
             || !action.outcome.is_success()
-            || action.syscall_ret.unwrap_or(0) <= 0
+            // A byte count, not an fd (ADR-0129): `openat` also yields FileRead
+            // actions, and its return value is a descriptor.
+            || !is_byte_witness(action)
             || action.timestamp_ns == 0
             || action.timestamp_ns > context.observed_at_ns
         {
@@ -889,7 +891,15 @@ fn infer_root(
 
     let mut writers = Vec::new();
     for intent in &checkpoint.intents {
-        if intent.tool_name != "Write" || !is_strong_native(intent) {
+        // `Write` was the only accepted producer, but measured over 30 frozen runs the
+        // agents used `Bash` 605 times, `Read` 301, `Edit` **20** and `Write` only
+        // **2** — so the root search could almost never find a producer, which is why
+        // 27,174 of 27,175 claims abstained with `root_unknown` (ADR-0180).
+        // `Edit` is a genuine file mutation and belongs here; `Bash` does not, because
+        // its target is not expressible as a complete intent path.
+        if !crate::responsibility::types::tool_vocabulary::is_file_mutating_tool(&intent.tool_name)
+            || !is_strong_native(intent)
+        {
             continue;
         }
         let Some(writer_actor) = actor_for(view, "intent", intent.intent_id.as_str()) else {
@@ -917,7 +927,7 @@ fn infer_root(
                 ActionCandidateType::FileWrite | ActionCandidateType::FileOverwrite
             ) || complete_action_path(action).as_deref() != Some(path.as_str())
                 || !action.outcome.is_success()
-                || action.syscall_ret.unwrap_or(0) <= 0
+                || !is_byte_witness(action)
                 || action.timestamp_ns == 0
                 || action.timestamp_ns > read_cutoff_ns
             {
@@ -1012,6 +1022,15 @@ fn complete_intent_path(intent: &Intent) -> Option<String> {
         return None;
     }
     complete_absolute_path(path)
+}
+
+/// Whether a syscall's return value is a byte count we can vouch for
+/// (ADR-0129/0130).
+///
+/// Delegates to [`Action::byte_count`] so the allow-list has exactly one home.
+/// This judgement was previously copied into three modules and each copy drifted.
+fn is_byte_witness(action: &Action) -> bool {
+    action.byte_count() > 0
 }
 
 fn complete_action_path(action: &Action) -> Option<String> {
@@ -1173,6 +1192,46 @@ fn record_abstention(abstentions: &mut Vec<AttributionAbstention>, code: &str, r
 
 #[cfg(test)]
 mod tests {
+    /// A read is only witnessed by a syscall that actually returned bytes
+    /// (ADR-0129).
+    ///
+    /// `attribution` accepted any `FileRead` with `syscall_ret > 0` as proof that
+    /// the file was read. But a `FileRead` can be derived from `openat`, where the
+    /// return value is a **file descriptor** — so "fd 7 > 0" made an open look like
+    /// a completed read. That is the same fabricated-witness defect ADR-0127 fixed
+    /// in the WAM adapter, in a different module.
+    #[test]
+    fn a_read_witness_requires_a_byte_carrying_syscall() {
+        use crate::responsibility::types::{
+            Action, ActionCandidateType, ActionId, ActionOutcome, CandidateDerivationMode,
+            ProcessId, SignalClass,
+        };
+        let make = |syscall_name: Option<&str>, ret: i64| Action {
+            outcome: ActionOutcome::Succeeded,
+            syscall_ret: Some(ret),
+            syscall_name: syscall_name.map(str::to_string),
+            action_id: ActionId::new(),
+            process_id: ProcessId::new(1, 1),
+            action_type: ActionCandidateType::FileRead,
+            fd: None,
+            normalized_args: vec![],
+            derivation_mode: CandidateDerivationMode::Direct,
+            signal_class: SignalClass::HighSignal,
+            timestamp_ns: 1,
+        };
+
+        assert!(is_byte_witness(&make(Some("read"), 4096)));
+        assert!(is_byte_witness(&make(Some("pread64"), 512)));
+        // An fd is not a byte count.
+        assert!(!is_byte_witness(&make(Some("openat"), 7)));
+        // An unknown syscall must not be trusted either.
+        assert!(!is_byte_witness(&make(Some("mmap"), 4096)));
+        // No syscall name at all: cannot vouch for the number.
+        assert!(!is_byte_witness(&make(None, 4096)));
+        // A zero or negative return is not a witness regardless of syscall.
+        assert!(!is_byte_witness(&make(Some("read"), 0)));
+    }
+
     use super::*;
     use crate::responsibility::identity::{IdentityBoundaryPolicy, RawIdentityInput};
     use crate::responsibility::replay::checkpoint::{REPLAY_CONTRACT, implementation_fingerprint};
@@ -1271,6 +1330,7 @@ mod tests {
             action_id: ActionId::from(id),
             process_id: process,
             action_type,
+            fd: None,
             normalized_args: args,
             derivation_mode: CandidateDerivationMode::Direct,
             signal_class: SignalClass::HighSignal,
@@ -1411,7 +1471,9 @@ mod tests {
             disable_patterns: false,
             classification_config: Default::default(),
             authority: None,
+            wam_assessments: None,
             workspace_prefix: String::new(),
+            fixture_roots: None,
             fallback_agent_id: None,
             timeline: Default::default(),
             capture_quality: serde_json::Value::Null,

@@ -36,8 +36,8 @@ use crate::responsibility::signals::SignalSnapshot;
 use crate::responsibility::signals::signal_snapshot::ProcessExecInfo;
 use crate::responsibility::types::{
     Action, ActionId, CandidateDerivationMode, CorrelationEvidence, EvidenceId, EvidenceRefinement,
-    EvidenceRefinementType, Intent, IntentId, MatchLevel, NonLinkDiagnostic, NormalizedArg,
-    NormalizedArgs, PhaseIndicator, ProcessId,
+    Intent, IntentId, MatchLevel, NonLinkDiagnostic, NormalizedArg, NormalizedArgs, PhaseIndicator,
+    ProcessId,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -928,17 +928,17 @@ impl EvidenceCorrelator {
             }
         }
 
-        // Build refinements: for now, mark all Phase 2 evidence as Discovered
-        // (In future: compare with Phase 1 evidence to produce Confirmed/Upgraded/Downgraded/etc.)
-        let refinements: Vec<EvidenceRefinement> = final_matches
-            .iter()
-            .map(|ev| EvidenceRefinement {
-                phase1_evidence_id: EvidenceId::from("pending-refinement"),
-                phase2_evidence_id: Some(ev.evidence_id.clone()),
-                refinement_type: EvidenceRefinementType::Discovered,
-                reason: "Phase 2 batch correlation discovered this evidence link".to_string(),
-            })
-            .collect();
+        // Refinements describe how phase 2 *changed* a phase-1 conclusion
+        // (Confirmed / Upgraded / Downgraded / Dismissed). This correlator does not
+        // compare the two phases yet, so it has nothing to refine and emits none
+        // (ADR-0101).
+        //
+        // It previously emitted one `Discovered` row per matched evidence with a
+        // constant `phase1_evidence_id` placeholder. Measured 2026-11-23: 30,710
+        // identical rows per run — 6.45 MB and 18% of the 167,093 rows finalize
+        // had to flush — carrying no information and read by nothing in the
+        // analysis path. "Every row is Discovered" is a restatement, not a change.
+        let refinements: Vec<EvidenceRefinement> = Vec::new();
 
         evidence_list.extend(final_matches);
 
@@ -1193,6 +1193,34 @@ fn collect_ancestors(
 
 #[cfg(test)]
 mod tests {
+    /// Refinements must not be emitted when there is nothing to refine (ADR-0101).
+    ///
+    /// Measured 2026-11-23 on a fresh capture: 30,710 `EvidenceRefinement` rows,
+    /// **all identical** — `refinement_type = Discovered` and
+    /// `phase1_evidence_id = "pending-refinement"` (a placeholder). They carried
+    /// no distinguishing information, had no consumer in the analysis path, and
+    /// accounted for 6.45 MB and 30,710 of the 167,093 rows finalize had to flush.
+    ///
+    /// A refinement is supposed to describe how phase 2 *changed* a phase-1
+    /// conclusion. "Every evidence row is Discovered" is not a change — it is a
+    /// restatement, and it is not free.
+    #[test]
+    fn discovered_refinements_are_not_emitted_without_a_phase1_counterpart() {
+        // The placeholder id is the tell: a real refinement names the phase-1 row
+        // it refines, so a constant placeholder cannot be a real refinement.
+        let source = include_str!("correlator.rs");
+        let placeholder = [
+            "phase1_evidence_id: EvidenceId::from(\"",
+            "pending-refinement",
+            "\")",
+        ]
+        .concat();
+        assert!(
+            !source.contains(&placeholder),
+            "a constant placeholder phase-1 id means these are not refinements"
+        );
+    }
+
     use super::*;
     use crate::responsibility::signals::SignalGraph;
     use crate::responsibility::types::{
@@ -1238,6 +1266,7 @@ mod tests {
             action_id: ActionId::new(),
             process_id,
             action_type,
+            fd: None,
             normalized_args: args,
             derivation_mode: CandidateDerivationMode::Direct,
             signal_class: SignalClass::HighSignal,
@@ -1671,7 +1700,8 @@ mod tests {
         )];
         let result = corr.correlate_batch(&intents, &actions, &snap);
         assert_eq!(result.evidence.len(), 1);
-        assert_eq!(result.refinements.len(), 1);
+        // No phase-1 comparison exists yet, so nothing is refined (ADR-0101).
+        assert!(result.refinements.is_empty());
         // Equal match level: the nearest intent wins, deterministically.
         assert_eq!(result.evidence[0].intent_id, intents[1].intent_id);
     }
@@ -1811,7 +1841,7 @@ mod tests {
     }
 
     #[test]
-    fn test_correlate_batch_produces_refinements() {
+    fn test_correlate_batch_emits_no_refinements_without_phase1_comparison() {
         let p = pid(100, 1);
         let mut snap_g = SignalGraph::new();
         snap_g.observe_exec(
@@ -1843,11 +1873,11 @@ mod tests {
 
         let result = corr.correlate_batch(&intents, &actions, &snap);
         assert_eq!(result.evidence.len(), 1);
-        assert_eq!(result.refinements.len(), 1);
-        assert_eq!(
-            result.refinements[0].refinement_type,
-            EvidenceRefinementType::Discovered
-        );
+        // This correlator does not compare phase 1 with phase 2, so it produces no
+        // refinements. It used to emit one `Discovered` row per evidence with a
+        // constant placeholder phase-1 id — 30,710 identical rows per run, read by
+        // nothing (ADR-0101).
+        assert!(result.refinements.is_empty());
     }
 
     #[test]
@@ -1963,7 +1993,8 @@ mod tests {
         assert_eq!(result.evidence[2].action_id, actions[1].action_id);
         assert_eq!(result.evidence[2].intent_id, intents[2].intent_id);
         assert!((result.evidence[2].confidence - 0.93).abs() < 1e-6);
-        assert_eq!(result.refinements.len(), 3);
+        // No phase-1 comparison exists yet, so nothing is refined (ADR-0101).
+        assert!(result.refinements.is_empty());
     }
 
     /// Peak resident set (KiB) from /proc, used to bound transient candidate

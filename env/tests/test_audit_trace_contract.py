@@ -266,3 +266,32 @@ def test_shell_verdict_agrees_with_canonical_parser(tmp_path):
         assert (result.returncode == 0) is expected_complete, (
             name, result.stdout + result.stderr,
         )
+
+
+def test_phase2_marker_is_case_insensitive(tmp_path):
+    run_dir = tmp_path / "phase2"
+    _make_run(
+        run_dir,
+        health={"configured_capture_sources": ["process"]},
+        log_rows=[{"event": "PROCESS_RINGBUF_STATS", "dropped_events": 0}],
+    )
+    with (run_dir / "collector" / "collector.log").open("a") as output:
+        output.write("[phase2] batch correlation complete\n")
+    result = _run(run_dir)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "PHASE2 finalization: seen" in result.stdout
+
+
+def test_metric_field_named_worker_panics_is_not_a_collector_error(tmp_path):
+    run_dir = tmp_path / "worker-panics-metric"
+    _make_run(
+        run_dir,
+        health={"configured_capture_sources": ["process"]},
+        log_rows=[
+            {"event": "PROCESS_RINGBUF_STATS", "dropped_events": 0},
+            {"event": "DIAGNOSTICS", "worker_panics": 0},
+        ],
+    )
+    result = _run(run_dir)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "collector ERROR/FATAL/panic markers present: 0" in result.stdout

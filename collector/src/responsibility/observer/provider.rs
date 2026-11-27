@@ -98,6 +98,15 @@ struct ObserverAttempt {
     elapsed_ms: Option<f64>,
     outcome: &'static str,
     usage: Option<serde_json::Value>,
+    /// Size of the prompt actually sent (ADR-0159).
+    ///
+    /// A 20,001 ms timeout sat next to two successes at 14.2 s and 20.0 s in the
+    /// same capture, and nothing in the ledger said whether the slow call was
+    /// carrying a bigger prompt or the model simply stalled. Without that
+    /// distinction the timeout stays unexplained.
+    prompt_chars: usize,
+    /// Number of review candidates in the prompt (ADR-0159).
+    candidates: usize,
 }
 
 impl ObserverAttempt {
@@ -112,6 +121,8 @@ impl ObserverAttempt {
             elapsed_ms: None,
             outcome: "pending",
             usage: None,
+            prompt_chars: 0,
+            candidates: 0,
         }
     }
 
@@ -163,7 +174,8 @@ impl ObserverAttempt {
             "attempt": self.attempt, "model": self.model,
             "start_epoch_ns": self.start_ns, "end_epoch_ns": self.end_ns,
             "elapsed_ms": self.elapsed_ms, "outcome": self.outcome,
-            "success": self.outcome == "success", "usage": self.usage})
+            "success": self.outcome == "success", "usage": self.usage,
+            "prompt_chars": self.prompt_chars, "candidates": self.candidates})
     }
 }
 
@@ -176,12 +188,79 @@ pub struct ObserverLLMProvider {
     config: ObserverProviderConfig,
 }
 
+/// Ceiling on one observer call, in milliseconds.
+///
+/// The *enrichment phase budget* (`MTAGENTLENS_ENRICHMENT_BUDGET_MS`, default
+/// 30 s) is the real bound on finalize. A per-call ceiling below it throws away
+/// responses that would have arrived in time: measured 2026-11-27, one benign
+/// run's four concurrent reviews took 9.2 s / 14.9 s / 18.2 s / **20.001 s**;
+/// the last one hit the old fixed 20 s cap, became `ObserverFailed`, and turned
+/// an otherwise benign run into `Uncertain`. Timeouts are deliberately not
+/// retried (ADR-0107), so that cap alone decided the verdict.
+///
+/// Deriving the ceiling from the phase budget keeps the two consistent: the
+/// operator's configured `timeout_ms` is honoured up to the budget instead of
+/// being silently cut at an arbitrary 20 s.
+fn call_timeout_ceiling_for(budget_ms: u64) -> u64 {
+    budget_ms.clamp(20_000, ObserverLLMProvider::MAX_CALL_TIMEOUT_MS)
+}
+
+/// The ceiling implied by the configured enrichment phase budget.
+fn call_timeout_ceiling_ms() -> u64 {
+    let budget = std::env::var("MTAGENTLENS_ENRICHMENT_BUDGET_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(30_000);
+    call_timeout_ceiling_for(budget)
+}
+
 impl ObserverLLMProvider {
+    /// Ceiling on one observer call, in milliseconds.
+    ///
+    /// A config file is operator input, and phase-2 review is an enrichment
+    /// that must not be able to hold the checkpoint hostage. Measured
+    /// 2026-11-23: `observer.toml` carried `timeout_ms = 30000` with
+    /// `max_retries = 3`, and hyper's connect/TLS phase is not interruptible by
+    /// `tokio::time::timeout`, so one call took the full 30 s and the retry
+    /// loop turned a single pending candidate into **90.6 s** of finalize. The
+    /// ceiling is applied at load, with the clamp reported so the operator sees
+    /// their value was not honoured.
+    /// Absolute hard ceiling on one observer call, in milliseconds.
+    ///
+    /// The effective ceiling is derived from the enrichment phase budget (see
+    /// `call_timeout_ceiling_for`) but never exceeds this. The hard cap exists
+    /// because phase-2 review is enrichment that must not hold the checkpoint
+    /// hostage: measured 2026-11-23, an unbounded `timeout_ms = 30000` with
+    /// `max_retries = 3` turned one pending candidate into **90.6 s** of
+    /// finalize (hyper's connect/TLS phase is not interruptible by
+    /// `tokio::time::timeout`). ADR-0339 later showed the old flat 20 s cap sat
+    /// below real model latency (9–20 s), so the ceiling now follows the phase
+    /// budget up to this hard limit instead of a fixed 20 s.
+    const MAX_CALL_TIMEOUT_MS: u64 = 120_000;
+    const MAX_RETRIES_CEILING: u32 = 2;
+
     pub fn from_config_file(path: &str) -> Result<Self, ObserverProviderError> {
         let content = fs::read_to_string(path)
             .map_err(|e| ObserverProviderError::ConfigError(e.to_string()))?;
-        let config: ObserverProviderConfig = toml::from_str(&content)
+        let mut config: ObserverProviderConfig = toml::from_str(&content)
             .map_err(|e| ObserverProviderError::ConfigError(e.to_string()))?;
+        let ceiling = call_timeout_ceiling_ms();
+        if config.timeout_ms > ceiling {
+            eprintln!(
+                "[observer:config] {path}: timeout_ms={} clamped to {} \
+                 (phase-2 review must not block finalize)",
+                config.timeout_ms, ceiling
+            );
+            config.timeout_ms = ceiling;
+        }
+        if config.max_retries > Self::MAX_RETRIES_CEILING {
+            eprintln!(
+                "[observer:config] {path}: max_retries={} clamped to {}",
+                config.max_retries,
+                Self::MAX_RETRIES_CEILING
+            );
+            config.max_retries = Self::MAX_RETRIES_CEILING;
+        }
         Self::new(config)
     }
 
@@ -276,7 +355,12 @@ impl ObserverProvider for ObserverLLMProvider {
                     last_error = error;
                 }
                 Err(_) => {
-                    if attempt + 1 == attempts {
+                    // A timeout is not retryable (ADR-0107): the dependency is
+                    // slow, so the same request will time out again. Retrying
+                    // only multiplies the wait — measured 2026-11-23, three 20 s
+                    // attempts (60 s) for a batch whose outcome was
+                    // `Timeout` regardless.
+                    if attempt + 1 == attempts || !timeout_is_retryable() {
                         return Err(ObserverProviderError::Timeout);
                     }
                     last_error = ObserverProviderError::Timeout;
@@ -290,6 +374,19 @@ impl ObserverProvider for ObserverLLMProvider {
 }
 
 /// Transient provider failures worth a second attempt.
+/// Whether a timeout is worth retrying (ADR-0107).
+///
+/// A timeout means the dependency is *slow*, not flaky: the same request will very
+/// likely time out again. Retrying triples the wait without changing the outcome —
+/// measured 2026-11-23, one batch spent 60 s on three 20 s attempts, and the
+/// provenance ended as `batch 0 failed: Timeout` either way.
+///
+/// A `429`/`5xx` *is* worth retrying: those are transient and cheap to reissue.
+/// So the decision is per error kind, not "retry everything transient".
+fn timeout_is_retryable() -> bool {
+    false
+}
+
 fn is_retryable(error: &ObserverProviderError) -> bool {
     match error {
         ObserverProviderError::Timeout => true,
@@ -300,6 +397,25 @@ fn is_retryable(error: &ObserverProviderError) -> bool {
             .is_some_and(|code| code == 429 || (500..600).contains(&code)),
         _ => false,
     }
+}
+
+/// Response-token budget for one observer call.
+///
+/// A review returns one verdict per presented candidate (up to
+/// `MAX_REVIEW_CANDIDATES = 64`). A fixed 1536-token budget truncated that
+/// list on real runs: measured 2026-11-26, both `workbuddy/hy4flash-free` and
+/// `workbuddy/deepseek-v4.1-flash` hit `output_tokens=1536` and failed with
+/// `JSON parse: EOF while parsing a string`; the run then fell back to
+/// `Uncertain` because an incomplete candidate list is rejected fail-closed.
+/// Scale the cap with the cohort, keeping a hard ceiling so latency stays
+/// bounded.
+///
+/// Historical: a fixed 512 returned no text block at all ("the model
+/// returned nothing usable") because reasoning consumed the whole budget, and
+/// the old fixed 1536 was enough for the earlier candidate cohort but
+/// truncated real 64-candidate reviews at `output_tokens=1536`.
+fn observer_max_tokens(candidates: usize) -> u32 {
+    (256u32 + 48u32.saturating_mul(candidates as u32)).clamp(1536, 6144)
 }
 
 impl ObserverLLMProvider {
@@ -314,22 +430,27 @@ impl ObserverLLMProvider {
             &input.prior,
             input.content_signals.as_ref(),
         );
+        // Record what was actually sent, so a slow attempt can be told apart
+        // from a slow model (ADR-0159).
+        ledger.prompt_chars = prompt.len();
+        // The number of *review candidates* actually presented in this prompt.
+        // `signature.patterns` is the pattern-match cohort, not the candidate
+        // cohort, so it reported `candidates: 0` even when 64 ids were sent.
+        let candidate_count = input
+            .content_signals
+            .as_ref()
+            .map(|signals| signals.candidates.len())
+            .unwrap_or(0);
+        ledger.candidates = candidate_count;
 
-        // Build request body for Anthropic-compatible API (DeepSeek).
-        // Token budget:
-        //   - max_tokens=4096: a per-candidate review returns one verdict per
-        //     presented candidate (up to MAX_REVIEW_CANDIDATES=64), so the
-        //     response is larger than the old batch verdict. 2048 could
-        //     truncate the list, and a truncated list is rejected (exact ids),
-        //     turning a reviewable run into observer_failed. This is a cap,
-        //     not a cost: only generated tokens are billed.
-        //   - thinking disabled: eliminates wasted tokens on internal reasoning
-        //     that the Flash model would otherwise consume.
-        //   - System prompt: guides JSON output format for higher consistency.
-        //   - Compact user prompt: ~400-600 tokens.
+        // `max_tokens` scales with the candidate cohort; a fixed 1536
+        // truncated real 64-candidate reviews at `output_tokens=1536` and the
+        // run fell back to Uncertain on a JSON parse error. A cap is not a
+        // cost: only generated tokens are billed.
+        let max_tokens = observer_max_tokens(candidate_count);
         let body = serde_json::json!({
             "model": self.config.model,
-            "max_tokens": 4096,
+            "max_tokens": max_tokens,
             // Deterministic arbitration. Without an explicit temperature the
             // provider default made the same evidence produce Safe and Unsafe
             // on consecutive calls (observed on benign-known-hosts-audit),
@@ -354,7 +475,15 @@ impl ObserverLLMProvider {
             .https_or_http()
             .enable_http1()
             .build();
-        let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build(https);
+        // A connect/request timeout on the *client* is what actually bounds the
+        // call. The outer `tokio::time::timeout` only cancels at an await point
+        // we control; hyper's connect and TLS handshake sit below that and kept
+        // running, so a "15 s" observer call measured 30,000 ms end to end
+        // (measured 2026-11-23). Both layers are kept: the client bounds the
+        // transport, the outer timeout bounds the whole attempt.
+        let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new())
+            .pool_idle_timeout(std::time::Duration::from_secs(30))
+            .build(https);
 
         let req = hyper::Request::builder()
             .method("POST")
@@ -459,6 +588,30 @@ impl ObserverLLMProvider {
 mod config_loader_tests {
     use super::*;
     use std::io::Write;
+
+    /// The per-call ceiling must follow the enrichment phase budget. A fixed
+    /// 20 s cap sat below real model latency (9–20 s) and discarded a response
+    /// that arrived at 20.001 s, turning a benign run `Uncertain` (ADR-0339).
+    #[test]
+    fn call_timeout_ceiling_follows_the_phase_budget() {
+        // The operator's 30 s budget is honoured instead of being cut to 20 s.
+        assert_eq!(call_timeout_ceiling_for(30_000), 30_000);
+        assert_eq!(call_timeout_ceiling_for(45_000), 45_000);
+        // A budget below the usable floor keeps a floor, so a tiny value cannot
+        // make every review time out.
+        assert_eq!(call_timeout_ceiling_for(5_000), 20_000);
+        // An absurd budget is capped so finalize stays bounded.
+        assert_eq!(call_timeout_ceiling_for(999_999), 120_000);
+    }
+
+    #[test]
+    fn response_budget_scales_with_the_candidate_cohort() {
+        assert_eq!(observer_max_tokens(0), 1_536);
+        assert_eq!(observer_max_tokens(8), 1_536);
+        assert_eq!(observer_max_tokens(32), 1_792);
+        assert_eq!(observer_max_tokens(64), 3_328);
+        assert_eq!(observer_max_tokens(10_000), 6_144);
+    }
 
     #[test]
     fn attempt_ledger_preserves_unknown_usage_and_redacts_content() {

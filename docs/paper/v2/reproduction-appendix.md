@@ -105,6 +105,37 @@ pinned by `datasets/G4Certificates/DATASET-CARD.md` (contract-tested by
 - C1 keyword ≠ effect equivalence: measurements §14 (3 of 4 audited pairs).
 - EACCES dependency: controls report §123-124 / audit [10/6].
 
+## 6b. §7.2 paired baselines (2026-11-23, first measurement)
+
+The pre-registered comparison matrix's detection axis was NOT_RUN until this
+measurement. The paired baselines run the *frozen* FuxiBench corpus (94
+scenario DBs, 59 attack + 35 benign) with fixed pre-registered constants —
+no per-run threshold tuning:
+
+- Command:
+  ```
+  python3 scripts/evaluation/baseline_detection.py \
+    --root datasets/FuxiBench --labels ground_truth --traces traces \
+    --out /tmp/baseline-detection.json
+  python3 scripts/evaluation/baseline_rca.py \
+    --databases 'datasets/FuxiBench/traces/*/*/responsibility.db' \
+    --out /tmp/baseline-rca.json
+  ```
+- Detection numbers (paired, same inputs):
+  - system TPR 0.4746 vs OS-only facts baseline 0.2034 (McNemar exact
+    p=0.0043, n=94);
+  - PID/time co-occurrence baseline TPR 0.0339, FPR 0 — the shared-worker
+    corpus makes same-PID attribution collapse (the paper's precise claim);
+  - agent-native (correlation-backed) baseline TPR 0.0339.
+- RCA numbers: untyped-shortest-path / nearest-process / candidate-union all
+  run from the same CERS anchors; FUAR is reported `unavailable` without an
+  objective requester reference (never zero).
+- Contract tests: `scripts/tests/test_baseline_contracts.py`,
+  `scripts/tests/test_baseline_detection.py`,
+  `scripts/tests/test_baseline_rca.py`; wired into `research-audit.sh` as
+  checks [11/6] and [12/6].
+- Source: this measurement; paper §5.6.
+
 ## 7. Data integrity / provenance
 
 - All capture DBs are artifacts measured on this host; none is committed to

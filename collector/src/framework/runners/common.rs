@@ -188,6 +188,39 @@ fn source_capture_complete(name: &str, row: &serde_json::Value) -> bool {
             .is_none_or(|count| count.as_u64().is_some_and(|n| n > 0))
 }
 
+/// How long a helper gets to drain and exit after SIGTERM before SIGKILL.
+///
+/// The probe flushes its pending table, file-hash window and ring-buffer stats on
+/// shutdown. A busy probe (high event volume, or a loaded machine) needs more
+/// than the old hard-coded 2 s: a capture in that state was SIGKILLed, marked
+/// `forced_kill`, and its whole run degraded to `capture_quality: degraded` even
+/// though nothing was lost (ADR-0346). A well-behaved helper exits immediately,
+/// so the extra grace only applies to genuinely slow drains.
+fn helper_shutdown_grace() -> std::time::Duration {
+    let ms = std::env::var("MTAGENTLENS_HELPER_SHUTDOWN_GRACE_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(5_000);
+    std::time::Duration::from_millis(ms)
+}
+
+/// Record a helper's exit status and reconcile the forced-kill marker.
+/// Record a helper's exit status and reconcile the forced-kill marker.
+///
+/// The supervisor sends SIGTERM, waits two seconds, then sets `forced_kill`
+/// and sends SIGKILL. A helper can exit with code 0 in the race window after
+/// the flag was set but before SIGKILL lands; that is a clean exit and must
+/// not degrade capture quality forever.
+fn record_exit_status(row: &mut serde_json::Value, code: Option<i32>) {
+    row["exit_status"] = code
+        .map(serde_json::Value::from)
+        .unwrap_or(serde_json::Value::Null);
+    if code == Some(0) {
+        row["forced_kill"] = false.into();
+    }
+}
+
 pub fn capture_health_snapshot() -> serde_json::Value {
     let sources = CAPTURE_HEALTH
         .get_or_init(Default::default)
@@ -265,12 +298,39 @@ impl BinaryExecutor {
             self.binary_path,
             self.additional_args
         );
-        let mut child = TokioCommand::new(&self.binary_path)
+        let mut command = TokioCommand::new(&self.binary_path);
+        command
             .args(&self.additional_args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
+            .kill_on_drop(true);
+        // A probe that outlives its `record` process is an orphan: it keeps the
+        // uprobe attached and steals CPU from the next run (measured 2026-11-27:
+        // two `tls_capture` probes survived an aborted run for hours and degraded
+        // every later capture). `kill_on_drop` only fires on a clean Drop, which a
+        // SIGKILLed parent never reaches. `PR_SET_PDEATHSIG` makes the *kernel*
+        // deliver SIGTERM to the child when this process dies, for any death.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: `pre_exec` runs in the forked child before exec. The closure
+            // only issues a single async-signal-safe `prctl` syscall with no
+            // allocation, locking, or access to Rust state, so it is safe in that
+            // context. A non-zero return is ignored on purpose: failing to arm the
+            // death signal must not prevent the probe from starting.
+            unsafe {
+                command.as_std_mut().pre_exec(|| {
+                    unsafe extern "C" {
+                        fn prctl(option: i32, ...) -> i32;
+                    }
+                    const PR_SET_PDEATHSIG: i32 = 1;
+                    const SIGTERM: i32 = 15;
+                    let _ = prctl(PR_SET_PDEATHSIG, SIGTERM);
+                    Ok(())
+                });
+            }
+        }
+        let mut child = command.spawn()?;
         let stdout = child.stdout.take().ok_or("missing helper stdout")?;
         let stderr = child.stderr.take().ok_or("missing helper stderr")?;
         let name = self
@@ -414,7 +474,7 @@ impl BinaryExecutor {
                         .status()
                         .await;
                 }
-                match tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await {
+                match tokio::time::timeout(helper_shutdown_grace(), child.wait()).await {
                     Ok(status) => status,
                     Err(_) => {
                         update_capture_health(&key, |row| row["forced_kill"] = true.into());
@@ -424,11 +484,7 @@ impl BinaryExecutor {
                 }
             };
             update_capture_health(&key, |row| {
-                row["exit_status"] = status
-                    .ok()
-                    .and_then(|status| status.code())
-                    .map(serde_json::Value::from)
-                    .unwrap_or(serde_json::Value::Null);
+                record_exit_status(row, status.ok().and_then(|status| status.code()));
             });
             // These readers continue after the consumer drops, preventing
             // broken pipes during final flush. Their output is bounded by rx.
@@ -469,6 +525,24 @@ impl AnalyzerProcessor {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[test]
+    fn helper_shutdown_grace_is_at_least_five_seconds() {
+        // A busy probe needs more than the old 2 s to drain before SIGKILL;
+        // the default widened to 5 s (ADR-0346). Only assert the lower bound so
+        // an operator override cannot fail this test.
+        assert!(
+            helper_shutdown_grace() >= std::time::Duration::from_secs(5),
+            "default shutdown grace must be at least five seconds"
+        );
+    }
+
+    fn clean_exit_clears_a_forced_kill_race_flag() {
+        let mut row = serde_json::json!({"forced_kill": true, "exit_status": null});
+        super::record_exit_status(&mut row, Some(0));
+        assert_eq!(row["exit_status"], 0);
+        assert_eq!(row["forced_kill"], false);
+    }
     use super::*;
     use tokio::io::BufReader;
 

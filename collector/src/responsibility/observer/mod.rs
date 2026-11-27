@@ -2,6 +2,8 @@
 // Copyright (c) 2026 MtAgentLens Project
 
 pub mod cache;
+pub mod circuit;
+pub mod enrichment;
 pub mod llm;
 pub mod mock;
 pub mod provider;

@@ -44,3 +44,9 @@ def test_health_lines_do_not_report_the_removed_onnx_classifier(tmp_path):
         log={"event": "removed classifier banner", "text": "DeBERTa classifier"},
     )
     assert summary.health_lines(run) == []
+
+
+def test_display_path_keeps_external_runs_absolute(tmp_path):
+    external = tmp_path / "run"
+    external.mkdir()
+    assert summary.display_path(external) == str(external)

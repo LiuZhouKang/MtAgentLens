@@ -542,7 +542,17 @@ describe('G4Explorer', () => {
     render(
       <G4Explorer
         loaders={loaders(
-          async () => [{ ...runEntry(runId), final_verdict: 'Unsafe' }],
+          async () => [
+            {
+              ...runEntry(runId),
+              final_verdict: {
+                decision: 'Unsafe',
+                severity: 'Critical',
+                authority: 'Authoritative',
+                alert_id: 'a-1',
+              },
+            },
+          ],
           async () => cers(runId, [certificate('claim:1', 'ABSTAIN_UNSUPPORTED')]),
         )}
       />,

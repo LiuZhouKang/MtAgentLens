@@ -1234,6 +1234,12 @@ export async function loadDatabase(
     const intents = extractIntentsFromDb(db);
     const actions = extractActionsFromDb(db);
     const overview = extractDatasetOverviewFromDb(db);
+    // `graph_snapshots.nodes_json/edges_json` is the graph actually rendered by
+    // every page. The legacy `graph_nodes` / `graph_edges` tables are empty in
+    // schema-v5 databases (the frozen corpus and older artifacts), so reading
+    // them alone showed "0 nodes" next to a 186-node graph. Keep the KPI on the
+    // same source as the graph.
+    overview.graph = { nodes: graph.nodes.length, edges: graph.edges.length };
     const counts = extractCountsFromDb(db);
     const processExtract = extractProcessEventsFromDb(db);
     const tlsExtract = extractTlsSessionsFromDb(db);

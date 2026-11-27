@@ -21,6 +21,14 @@ def latest_run() -> Path:
     return runs[-1]
 
 
+def display_path(path: Path) -> str:
+    """Repo-relative when possible; absolute for runs outside the checkout."""
+    try:
+        return str(path.relative_to(ROOT))
+    except ValueError:
+        return str(path)
+
+
 def shorten(value: object, width: int = 96) -> str:
     text = "" if value is None else str(value)
     text = text.replace(str(ROOT), "<repo>")
@@ -260,8 +268,8 @@ def main() -> int:
 
     print_title("MtAgentLens 运行概览")
     print(f"Scenario     : {scenario}")
-    print(f"Run          : {run.relative_to(ROOT)}")
-    print(f"Database     : {db.relative_to(ROOT)}")
+    print(f"Run          : {display_path(run)}")
+    print(f"Database     : {display_path(db)}")
     if status:
         duration = int(status.get("end_epoch", 0)) - int(status.get("start_epoch", 0))
         print(f"Agent status : {status.get('state', 'unknown')} | exit={status.get('exit_code', 'n/a')} | duration={duration}s")

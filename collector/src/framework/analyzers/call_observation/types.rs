@@ -126,6 +126,13 @@ pub struct CallObservation {
     #[serde(default)]
     pub arguments_digest: Option<String>,
     pub finish_reasons: Vec<String>,
+    /// Reasoning bytes witnessed in the SSE stream (thinking/reasoning_content).
+    /// The text itself is never stored; this is a volume witness only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_chars: Option<u64>,
+    /// Provider-reported reasoning tokens, only when the provider exposes them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
     pub streaming: bool,
     /// Always `None` in this work package: syscall or stream duration is not
     /// evidence of request latency and must not be reused here.
@@ -154,6 +161,8 @@ impl CallObservation {
             tool_calls: Vec::new(),
             arguments_digest: None,
             finish_reasons: Vec::new(),
+            reasoning_chars: None,
+            reasoning_tokens: None,
             streaming: false,
             latency_ns: None,
             ttft_ns: None,

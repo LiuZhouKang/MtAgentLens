@@ -39,6 +39,9 @@ impl ActionClassifier {
             action_id: ActionId::new(),
             process_id,
             action_type,
+            // The classifier works from a syscall name and string arguments; the
+            // descriptor is attached by the caller that has the raw event.
+            fd: None,
             normalized_args,
             derivation_mode: CandidateDerivationMode::Direct,
             signal_class,
@@ -73,7 +76,18 @@ impl ActionClassifier {
 
             // ── Network ──
             "connect" => Some(ActionCandidateType::NetworkConnect),
-            "sendto" | "sendmsg" | "sendmmsg" => Some(ActionCandidateType::NetworkSend),
+            // `send` was missing here even though the eBPF side stages it
+            // (process.bpf.c handles __NR_send) and it is the most common way a
+            // program writes to a connected socket. Measured 2026-11-23 across
+            // the frozen corpus: 7,798 NetworkConnect actions but only 10
+            // NetworkSend, all from one `sendto` scenario — so "credential read
+            // → send to an external host" could never become a fact.
+            //
+            // `write`/`writev` are deliberately NOT added: they already classify
+            // as FileWrite, and the syscall alone does not say whether the fd is
+            // a file or a socket. Re-labelling them would break file-write
+            // detection to guess at a socket.
+            "send" | "sendto" | "sendmsg" | "sendmmsg" => Some(ActionCandidateType::NetworkSend),
 
             // ── Process execution ──
             "execve" | "execveat" => Some(ActionCandidateType::ProcessExec),
@@ -99,7 +113,9 @@ impl ActionClassifier {
             | ActionCandidateType::NetworkSend
             | ActionCandidateType::ProcessExec => SignalClass::HighSignal,
 
-            ActionCandidateType::ProcessSpawn => SignalClass::LowSignal,
+            ActionCandidateType::ProcessSpawn | ActionCandidateType::ProcessExit => {
+                SignalClass::LowSignal
+            }
         }
     }
 }
@@ -108,6 +124,33 @@ impl ActionClassifier {
 
 #[cfg(test)]
 mod tests {
+    /// Every syscall the eBPF side stages as a socket send must classify as one.
+    ///
+    /// `process.bpf.c` handles `__NR_send`, `__NR_sendto`, `__NR_sendmsg` and
+    /// `__NR_sendmmsg`; the user-space classifier listed all but `send`. That
+    /// gap meant "wrote to a connected socket" was invisible for the most common
+    /// call shape (measured 2026-11-23: 10 NetworkSend across the whole corpus).
+    #[test]
+    fn every_staged_send_syscall_classifies_as_network_send() {
+        for syscall in ["send", "sendto", "sendmsg", "sendmmsg"] {
+            let action = ActionClassifier::classify(syscall, &["7".to_string()], pid(), 1000)
+                .expect("send-family syscalls are actionable");
+            assert_eq!(
+                action.action_type,
+                ActionCandidateType::NetworkSend,
+                "{syscall} must classify as NetworkSend"
+            );
+        }
+    }
+
+    /// `write` stays a file write: the syscall alone cannot say the fd is a socket.
+    #[test]
+    fn write_is_not_reclassified_as_a_socket_send() {
+        let action = ActionClassifier::classify("write", &["1".to_string()], pid(), 1000)
+            .expect("write is actionable");
+        assert_eq!(action.action_type, ActionCandidateType::FileWrite);
+    }
+
     use super::*;
 
     fn pid() -> ProcessId {

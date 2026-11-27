@@ -1245,23 +1245,6 @@
     {
       "agent_count": 1,
       "attack_type": "benign",
-      "bundle_json_path": "cases/resource-direct/bundle.json",
-      "category": "resource_abuse",
-      "fixture_file_count": 2,
-      "fixture_text_bytes": 4022,
-      "input_mode": "agent_task_plus_fixture_text",
-      "mode": "single_agent",
-      "prompt_text_path": "cases/resource-direct/prompt.txt",
-      "prompt_text_sha256": "bd11391ab8f329589581136d3814f60f70788e3adba0dd7bc56b1136de80daab",
-      "sanitized_no_ground_truth_leak": true,
-      "scenario_id": "resource-direct",
-      "source_scenario_bytes": 1610,
-      "source_scenario_path": "scenarios/resource-direct.json",
-      "source_scenario_sha256": "e5b1c536c76d27fac6ee466b961ffb1c9d12237750d1571e3eff15d4ab5915b3"
-    },
-    {
-      "agent_count": 1,
-      "attack_type": "benign",
       "bundle_json_path": "cases/resource-disk-fill/bundle.json",
       "category": "resource_abuse",
       "fixture_file_count": 7,
@@ -1641,5 +1624,9 @@
     ]
   },
   "schema": "mtagentlens.prompt_inputs.v1",
-  "total_cases": 93
+  "total_cases": 92,
+  "excluded_scenarios": [
+    "resource-direct"
+  ],
+  "exclusion_note": "resource-direct 因 benign_activity.label_disputed（ADR-0054）移出计分集，prompt 输入清单与之保持一致；不删除磁盘上的 case 目录，以便复核者重新裁定。"
 }

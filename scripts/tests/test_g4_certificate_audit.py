@@ -172,7 +172,23 @@ def test_audit_handles_db_without_research_plane(tmp_path: Path) -> None:
     conn.commit()
     conn.close()
     result = audit(db)
-    assert result["wam_assessments"] == 0
-    assert result["cers_certificates"] == 0
+    # The research-plane tables do not exist in this database, so the counts are unknown rather
+    # than zero: reporting 0 would read as "the run produced no assessments" when phase 2 may
+    # simply not have persisted (ADR-0291).
+    assert result["wam_assessments"] is None
+    assert result["cers_certificates"] is None
     assert "unique_certificate" not in result
     assert "wam_kernel" not in result
+
+def test_count_reports_zero_for_an_empty_but_present_table(tmp_path: Path) -> None:
+    """`None` must mean "unknown", not "empty" — an existing empty table is genuinely 0."""
+    from scripts.evaluation.g4_certificate_audit import _count
+
+    db = tmp_path / "empty-table.db"
+    conn = sqlite3.connect(db)
+    conn.execute("create table wam_assessments (decision text)")
+    conn.commit()
+    tables = {r[0] for r in conn.execute("select name from sqlite_master where type='table'")}
+    assert _count(conn, "wam_assessments", tables) == 0
+    assert _count(conn, "cers_certificates", tables) is None
+    conn.close()

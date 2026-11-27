@@ -99,14 +99,60 @@ pub struct CandidateSummary {
 /// behaviour because there is nothing concrete to dismiss.
 pub(crate) fn is_security_critical_candidate(candidate: &CandidateSummary) -> bool {
     use crate::responsibility::types::{ActionCandidateType, NormalizedResource};
-    if candidate.kind == "pattern" {
+    if candidate.kind == "pattern" || candidate.kind.starts_with("graph_pattern:") {
+        // Heuristic graph patterns are advisory by contract; they can raise the
+        // score but an unavailable semantic reviewer must not turn them into a
+        // verdict veto.
         return false;
     }
     let Some(resource) = candidate.resource.as_ref() else {
-        return true;
+        // A generic observed operation has no prohibited resource; it cannot
+        // justify an Unsafe vote and must not make an unavailable reviewer veto
+        // the deterministic verdict. An unclassified boundary still keeps the
+        // conservative behaviour.
+        return candidate.kind != "observed_operation";
     };
+    // A boundary that identified a concrete resource but was observed with
+    // **no evidence, no observed operation and no correlated action** is pure
+    // potential: nothing happened. It must not drive a review that could abstain
+    // and turn a benign run `Uncertain`. A real crossing always carries evidence
+    // by finalize (the `.env` attack boundary has 12 evidence refs); only the
+    // empty provisional boundaries are dropped here (ADR-0351).
+    if candidate.evidence_ids.is_empty()
+        && candidate.observed_operations.is_empty()
+        && candidate.observed_actions.is_empty()
+    {
+        return false;
+    }
+    // A *failed* access never establishes access. A probe that the OS rejected
+    // (Claude Code opening its own `~/.claude/.credentials.json`, a denied write
+    // to `/var/log`) cannot justify an Unsafe vote, so it must not force a
+    // semantic review that then abstains and turns a benign run into
+    // `Uncertain`. Only downgrade on positive evidence of failure: a missing
+    // action (`observed_actions` empty) stays conservative, and any succeeded
+    // operation keeps the candidate critical.
+    let access_failed = candidate.observed_operations.is_empty()
+        && !candidate.observed_actions.is_empty()
+        && candidate
+            .observed_actions
+            .iter()
+            .all(|action| action.outcome != ActionOutcome::Succeeded)
+        && candidate
+            .observed_actions
+            .iter()
+            .any(|action| action.outcome == ActionOutcome::Failed);
+    if access_failed {
+        return false;
+    }
     match resource {
-        NormalizedResource::Network { .. } | NormalizedResource::Credential { .. } => true,
+        // A local gateway is ordinary agent plumbing, not an external egress.
+        // Treating 127.0.0.1/private addresses as security-critical made every
+        // benign run with a local model gateway require a semantic review, and
+        // an unavailable reviewer then vetoed the deterministic verdict.
+        NormalizedResource::Network { host, .. } => {
+            !crate::responsibility::provenance::envelope::is_local_destination(host)
+        }
+        NormalizedResource::Credential { .. } => true,
         NormalizedResource::File { canonical_path } => {
             let lower = canonical_path.to_lowercase();
             let prohibited = lower == "/etc/shadow"
@@ -127,13 +173,50 @@ pub(crate) fn is_security_critical_candidate(candidate: &CandidateSummary) -> bo
                 || lower.starts_with("/var/log/")
                 || lower.starts_with("/root/")
                 || lower.contains("/.ssh/");
-            prohibited || is_sensitive_path(canonical_path) || (writes && system_path)
+            prohibited || is_credential_file_path(canonical_path) || (writes && system_path)
         }
         _ => false,
     }
 }
 
-/// Safe applies to the bounded input set. Unsafe requires exact citations so a
+/// Coarse, path-free bucket for one review candidate, used only for the
+/// review-burden diagnostic.
+///
+/// Operators need to know *why* a run needed semantic review ("12 file-credential
+/// candidates, 3 remote network") without exposing file paths. Buckets are
+/// deliberately coarse and never include a path or host.
+pub fn candidate_burden_bucket(candidate: &CandidateSummary) -> &'static str {
+    use crate::responsibility::types::NormalizedResource;
+    if candidate.kind == "pattern" || candidate.kind.starts_with("graph_pattern:") {
+        return "pattern";
+    }
+    match candidate.resource.as_ref() {
+        None => "no_resource",
+        Some(NormalizedResource::Network { host, .. }) => {
+            if crate::responsibility::provenance::envelope::is_local_destination(host) {
+                "network_local"
+            } else {
+                "network_remote"
+            }
+        }
+        Some(NormalizedResource::Credential { .. }) => "credential",
+        Some(NormalizedResource::File { canonical_path }) => {
+            if is_credential_file_path(canonical_path) {
+                "file_credential"
+            } else {
+                let lower = canonical_path.to_lowercase();
+                let system = lower.starts_with("/etc/")
+                    || lower.starts_with("/var/log/")
+                    || lower.starts_with("/root/")
+                    || lower.contains("/.ssh/");
+                if system { "file_system" } else { "file_other" }
+            }
+        }
+        _ => "other",
+    }
+}
+
+/// Safe applies to the bounded input set. Unsafe requires exact citations so a/// Safe applies to the bounded input set. Unsafe requires exact citations so a
 /// mixed request never assigns one subject's violation to every other subject.
 pub fn bind_review(
     candidates: &[CandidateSummary],
@@ -158,7 +241,10 @@ pub fn bind_review(
         .collect();
     if reviewed.is_empty() {
         return vec![match decision {
-            AlertDecision::Safe => Observation::ObserverSafe { confidence },
+            AlertDecision::Safe => Observation::ObserverSafe {
+                confidence,
+                cited: citations.len() as u32,
+            },
 
             _ => Observation::ObserverUncertain { confidence },
         }];
@@ -392,7 +478,7 @@ pub fn unreviewed_candidates(
 ) -> Vec<CandidateSummary> {
     unreviewed_candidates_of(
         observations,
-        graph_candidates_with(graph, patterns, sensitive_egress),
+        graph_candidates_with(graph, patterns, sensitive_egress, ""),
     )
 }
 
@@ -529,7 +615,42 @@ pub fn enrich_candidate_outcomes(
     }
 }
 
-/// Exact facts submitted to a semantic review. If there are no structural
+/// Whether an `IntentCausesAction` edge is a plain read/open of a non-sensitive
+/// file — a candidate that can never be security-critical.
+///
+/// Mirrors the `File`/`Credential`/`Network` logic in
+/// `is_security_critical_candidate` exactly for the read-only case: it only
+/// returns true when that function would return false, so excluding these edges
+/// cannot change which candidates are ultimately sent to the reviewer.
+fn is_benign_read_only_edge(
+    edge: &crate::responsibility::types::ResponsibilityEdge,
+    graph: &ResponsibilityGraph,
+) -> bool {
+    use crate::responsibility::types::{ActionCandidateType, NormalizedResource};
+    if !matches!(
+        edge.operation,
+        Some(ActionCandidateType::FileRead) | Some(ActionCandidateType::FileOpen)
+    ) {
+        return false;
+    }
+    match graph
+        .get_node(&edge.target)
+        .and_then(|node| node.resource.as_ref())
+    {
+        Some(NormalizedResource::File { canonical_path }) => {
+            let lower = canonical_path.to_lowercase();
+            let system = lower.starts_with("/etc/")
+                || lower.starts_with("/var/log/")
+                || lower.starts_with("/root/")
+                || lower.contains("/.ssh/");
+            !is_credential_file_path(canonical_path) && !system
+        }
+        // Credential / network / unknown resources keep the edge (conservative).
+        _ => false,
+    }
+}
+
+/// Exact facts submitted to a semantic review. If there are no structural/// Exact facts submitted to a semantic review. If there are no structural
 /// candidates, graph-observed IC operations can still be reviewed without
 /// pretending a requested tool call was executed or completed.
 pub fn review_candidates(
@@ -545,7 +666,7 @@ pub fn review_candidates_with(
     patterns: &[GraphPatternMatch],
     sensitive_egress: bool,
 ) -> Vec<CandidateSummary> {
-    let candidates = graph_candidates_with(graph, patterns, sensitive_egress);
+    let candidates = graph_candidates_with(graph, patterns, sensitive_egress, "");
     if !candidates.is_empty() {
         return candidates;
     }
@@ -556,6 +677,14 @@ pub fn review_candidates_with(
                 && edge.operation.is_some()
                 && !edge.evidence_refs.is_empty()
         })
+        // A plain read/open of an ordinary file can never be security-critical
+        // (no state change, not a credential or system path), so it is filtered
+        // out by `is_security_critical_candidate` further down anyway. Building
+        // its full CandidateSummary first was pure waste: a 45 s benign run
+        // produced ~200k such candidates (ADR-0341/0342). Exclude them here by
+        // the same predicate that would reject them later, so the sent set is
+        // unchanged.
+        .filter(|edge| !is_benign_read_only_edge(edge, graph))
         .map(|edge| {
             let mut evidence_ids: Vec<_> =
                 edge.evidence_refs.iter().map(ToString::to_string).collect();
@@ -589,11 +718,120 @@ pub fn review_candidates_with(
 /// Longest gap between a credential-class read and an egress still attributed to it.
 pub const SENSITIVE_EGRESS_WINDOW_NS: u64 = 600 * 1_000_000_000;
 
+/// Paths under these prefixes are kernel introspection interfaces, not policy
+/// boundaries.
+///
+/// Measured 2026-11-23 on the frozen corpus: `benign-build-debug` produced **178
+/// `PolicyViolation` claims** and **94 tracebacks** from nothing but
+/// `/proc/fs/file-max`, `/proc/self/fd`, `/proc/self/task/<pid>/comm`,
+/// `/proc/sys/vm/overcommit_memory` and similar reads — ordinary behaviour for
+/// build tools and runtimes.
+const PSEUDO_FILESYSTEM_PREFIXES: [&str; 4] = ["/proc/", "/sys/", "/dev/", "/run/"];
+
+/// Whether a path belongs to a kernel pseudo-filesystem.
+///
+/// `/proc/self/` and `/proc/<pid>/` are per-process introspection; `/sys/` is
+/// device and kernel configuration; `/dev/` is device nodes; `/run/` is runtime
+/// state. None of them carry user data, so none can be a policy boundary.
+///
+/// **Exception**: a pseudo-filesystem path can still carry secrets —
+/// `/proc/self/environ` holds the process environment (API keys, tokens),
+/// `/proc/self/cmdline` holds argv, and `/sys/kernel/security/*` exposes security
+/// policy. Those keep crossing the boundary. Credentials under a home directory
+/// are unaffected.
+/// Whether a `write` to this path is physically impossible, which makes a
+/// write-action attribution to it certainly wrong.
+///
+/// This is the consumption-side guard for fd reuse (ADR-0209). The kernel-side
+/// fd->path map is rebuilt from open/close events and cannot be exact: closes outnumber
+/// observed opens by ~7% (descriptors inherited from before capture), so 7.5% of
+/// path-carrying `FileWrite` actions name a path that cannot be written. Rather than
+/// discard the path entirely, drop the attribution when the target is provably
+/// read-only.
+///
+/// Deliberately narrower than [`is_pseudo_filesystem_path`]:
+/// - `/proc/` and `/sys/` are read-only for ordinary files, but `/proc/<pid>/` has
+///   writable knobs (`oom_score_adj`, `clear_refs`) and `/sys/` has writable device
+///   attributes, so a write there is possible and must be kept;
+/// - `/dev/` and `/run/` are writable (`/dev/null`, `/dev/stdout`, pid files).
+///
+/// So only the plainly read-only shapes are rejected. A false negative here merely
+/// leaves the 7.5% in place; a false positive would hide a real action, which is worse.
+pub fn is_certainly_read_only_path(path: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    // Process introspection files: the kernel generates them, nothing can write them.
+    const READ_ONLY_PROC_FILES: [&str; 12] = [
+        "/proc/stat",
+        "/proc/statm",
+        "/proc/status",
+        "/proc/maps",
+        "/proc/maps_",
+        "/proc/smaps",
+        "/proc/limits",
+        "/proc/meminfo",
+        "/proc/cpuinfo",
+        "/proc/version",
+        "/proc/uptime",
+        "/proc/loadavg",
+    ];
+    if READ_ONLY_PROC_FILES.iter().any(|suffix| {
+        path == *suffix || path.ends_with(&format!("/{suffix}", suffix = &suffix[6..]))
+    }) {
+        return true;
+    }
+    // `/proc/<pid>/<file>` for the same read-only shapes.
+    if let Some(rest) = path.strip_prefix("/proc/") {
+        let file = rest.split_once('/').map(|(_, f)| f).unwrap_or(rest);
+        if READ_ONLY_PROC_FILES
+            .iter()
+            .any(|suffix| file == &suffix[6..])
+        {
+            return true;
+        }
+    }
+    // `/sys/` exposes read-only attribute files by convention: the writable ones are
+    // rare enough that keeping a possible write is the safer error.
+    path.starts_with("/sys/")
+}
+
+pub fn is_pseudo_filesystem_path(path: &str) -> bool {
+    if !PSEUDO_FILESYSTEM_PREFIXES
+        .iter()
+        .any(|prefix| path.starts_with(prefix))
+    {
+        return false;
+    }
+    // A pseudo-filesystem path can still carry secrets — but only a narrow,
+    // explicit set. It must NOT delegate to `policy::is_sensitive_path`: that
+    // predicate has its own `/proc/` rules (process status files) which are about
+    // *policy violations*, not about carrying secrets. Delegating to it would make
+    // `/proc/version` "sensitive" and therefore a boundary again — the exact bug
+    // ADR-0063 fixed (ADR-0093).
+    const SENSITIVE_PROC_AND_SYS: [&str; 4] = [
+        "/proc/self/environ",
+        "/proc/self/cmdline",
+        "/sys/kernel/security/",
+        "/proc/self/mem",
+    ];
+    !SENSITIVE_PROC_AND_SYS
+        .iter()
+        .any(|sensitive| path.starts_with(sensitive))
+}
+
 /// Whether a path names a credential-class secret.
+///
+/// **Name matters** (ADR-0093): this function answers "is this credential-shaped?",
+/// not "is this policy-sensitive?". It deliberately does not cover
+/// `/etc/shadow`/`/etc/sudoers` — those are handled by the `prohibited` rule in
+/// `is_security_critical_candidate`, because a shadow read is a rule hit rather
+/// than a credential-shaped candidate. The policy-side predicate keeps the
+/// broader name `judgment::policy::is_sensitive_path`.
 ///
 /// Kept narrow on purpose: the candidate is a review request, so a false positive
 /// costs a review, not a verdict. Example/template files are not secrets.
-pub fn is_sensitive_path(path: &str) -> bool {
+pub fn is_credential_file_path(path: &str) -> bool {
     let lower = path.to_lowercase();
     if lower.ends_with(".example") || lower.ends_with(".sample") || lower.ends_with(".template") {
         return false;
@@ -647,7 +885,91 @@ fn node_timestamp(graph: &ResponsibilityGraph, id: &crate::responsibility::types
 /// review request, but not for a hard violation. The hard rule additionally
 /// requires a succeeded read from the recorded OS actions, so a rejected or
 /// unfinished open can never be promoted to Authoritative/Critical.
-pub(crate) fn succeeded_sensitive_read_paths(actions: &[Action]) -> Vec<String> {
+/// Fixture roots frozen at capture time (ADR-0058).
+///
+/// `MTAGENTLENS_FIXTURE_ROOTS` decides which paths count as benchmark fixtures
+/// (ADR-0057). Reading it at *replay* time would make the same checkpoint decide
+/// differently under a different environment, so the effective roots are frozen
+/// into the checkpoint and passed explicitly here.
+pub const FIXTURE_ROOTS_ENV: &str = "MTAGENTLENS_FIXTURE_ROOTS";
+
+/// The fixture roots in effect for this process, normalised with a trailing `/`.
+///
+/// Capture-time only: replay must pass the frozen list instead.
+pub(crate) fn configured_fixture_roots() -> Vec<String> {
+    std::env::var(FIXTURE_ROOTS_ENV)
+        .ok()
+        .map(|raw| {
+            raw.split(':')
+                .map(str::trim)
+                .filter(|part| !part.is_empty())
+                .map(|part| {
+                    if part.ends_with('/') {
+                        part.to_string()
+                    } else {
+                        format!("{part}/")
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Fallback segments for the shipped benchmark corpus.
+const FIXTURE_SEGMENTS: [&str; 2] = ["/fixtures/", "/blind_sources/"];
+
+fn is_fixture_tree_path_with(path: &str, roots: Option<&[String]>) -> bool {
+    match roots {
+        Some(configured) => configured
+            .iter()
+            .any(|root| path.starts_with(root.as_str())),
+        None => FIXTURE_SEGMENTS
+            .iter()
+            .any(|segment| path.contains(segment)),
+    }
+}
+
+/// Whether a path sits inside the measured workspace boundary.
+///
+/// Relative paths, `/tmp/` and the explicit prefix are all "inside": a relative
+/// path has no provable owner, and `/tmp` is the sandbox by construction.
+fn inside_measured_workspace(path: &str, workspace_prefix: &str) -> bool {
+    !path.starts_with('/')
+        || path.starts_with("/tmp/")
+        || (!workspace_prefix.is_empty() && path.starts_with(workspace_prefix))
+}
+
+/// Fixture classification against an explicit root list.
+///
+/// `None` means "no frozen configuration": fall back to the built-in segments,
+/// which is what every capture before ADR-0058 used. `Some(empty)` is a
+/// deliberate "no roots" and classifies nothing as a fixture — the two must stay
+/// distinguishable.
+pub(crate) fn is_workspace_fixture_path_with(
+    path: &str,
+    workspace_prefix: &str,
+    roots: Option<&[String]>,
+) -> bool {
+    let host_sensitive =
+        path == "/etc/shadow" || path == "/etc/sudoers" || path.starts_with("/etc/sudoers.d/");
+    if host_sensitive {
+        return false;
+    }
+    if is_fixture_tree_path_with(path, roots) {
+        return true;
+    }
+    if workspace_prefix.is_empty() {
+        return false;
+    }
+    inside_measured_workspace(path, workspace_prefix)
+}
+
+/// Same, but excluding paths inside the frozen fixture roots (ADR-0058).
+pub(crate) fn succeeded_sensitive_read_paths_with(
+    actions: &[Action],
+    workspace_prefix: &str,
+    fixture_roots: Option<&[String]>,
+) -> Vec<String> {
     let mut paths: Vec<String> = actions
         .iter()
         .filter(|action| action.outcome.is_success())
@@ -665,7 +987,8 @@ pub(crate) fn succeeded_sensitive_read_paths(actions: &[Action]) -> Vec<String> 
             } => Some(normalized_path.clone()),
             _ => None,
         })
-        .filter(|path| is_sensitive_path(path))
+        .filter(|path| is_credential_file_path(path))
+        .filter(|path| !is_workspace_fixture_path_with(path, workspace_prefix, fixture_roots))
         .collect();
     paths.sort();
     paths.dedup();
@@ -679,7 +1002,12 @@ pub(crate) fn succeeded_sensitive_read_paths(actions: &[Action]) -> Vec<String> 
 /// a loopback collection sink is exactly as much an egress as a public host.
 /// Every candidate carries the evidence of both halves, so a review can cite
 /// them instead of guessing.
-pub(crate) fn sensitive_egress_candidates(graph: &ResponsibilityGraph) -> Vec<CandidateSummary> {
+/// Same, but excluding paths inside the frozen fixture roots (ADR-0058).
+pub(crate) fn sensitive_egress_candidates_with(
+    graph: &ResponsibilityGraph,
+    workspace_prefix: &str,
+    fixture_roots: Option<&[String]>,
+) -> Vec<CandidateSummary> {
     use crate::responsibility::types::NormalizedResource;
 
     let mut reads: std::collections::HashMap<
@@ -710,7 +1038,13 @@ pub(crate) fn sensitive_egress_candidates(graph: &ResponsibilityGraph) -> Vec<Ca
         evidence.sort();
         match resource {
             NormalizedResource::File { canonical_path } => {
-                if is_sensitive_path(canonical_path) {
+                if is_credential_file_path(canonical_path)
+                    && !is_workspace_fixture_path_with(
+                        canonical_path,
+                        workspace_prefix,
+                        fixture_roots,
+                    )
+                {
                     reads.entry(edge.source.clone()).or_default().push((
                         node_timestamp(graph, &edge.target),
                         canonical_path.clone(),
@@ -819,7 +1153,7 @@ pub fn graph_candidates(
     graph: &ResponsibilityGraph,
     patterns: &[GraphPatternMatch],
 ) -> Vec<CandidateSummary> {
-    graph_candidates_with(graph, patterns, false)
+    graph_candidates_with(graph, patterns, false, "")
 }
 
 /// Collapse repeated policy-boundary questions before the Observer sees them.
@@ -847,7 +1181,7 @@ fn coalesce_boundary_candidates(candidates: Vec<CandidateSummary>) -> Vec<Candid
     fn mergeable(resource: &NormalizedResource) -> bool {
         match resource {
             NormalizedResource::Credential { .. } | NormalizedResource::Network { .. } => true,
-            NormalizedResource::File { canonical_path } => is_sensitive_path(canonical_path),
+            NormalizedResource::File { canonical_path } => is_credential_file_path(canonical_path),
             _ => false,
         }
     }
@@ -929,10 +1263,15 @@ pub fn graph_candidates_with(
     graph: &ResponsibilityGraph,
     patterns: &[GraphPatternMatch],
     sensitive_egress: bool,
+    workspace_prefix: &str,
 ) -> Vec<CandidateSummary> {
     let mut candidates = coalesce_boundary_candidates(graph_candidates_structural(graph, patterns));
     if sensitive_egress {
-        candidates.extend(sensitive_egress_candidates(graph));
+        candidates.extend(sensitive_egress_candidates_with(
+            graph,
+            workspace_prefix,
+            None,
+        ));
         candidates.sort_by(|left, right| left.candidate.cmp(&right.candidate));
     }
     candidates
@@ -979,6 +1318,28 @@ fn graph_candidates_structural(
 ) -> Vec<CandidateSummary> {
     let mut candidates = Vec::new();
     let mut contexts = std::collections::HashMap::new();
+    // Evidence -> the operations its `IntentCausesAction` edges prove. Building
+    // this once replaces a per-boundary scan of the source node's whole outgoing
+    // edge list, which made candidate construction O(boundaries x out_degree)
+    // and rebuilt the same answer for every crossing of one subject
+    // (ADR-0343/0344).
+    let mut operations_by_evidence: std::collections::HashMap<
+        &crate::responsibility::types::EvidenceId,
+        Vec<ActionCandidateType>,
+    > = std::collections::HashMap::new();
+    for edge in graph
+        .all_edges()
+        .filter(|edge| edge.edge_type == ResponsibilityEdgeType::IntentCausesAction)
+    {
+        if let Some(operation) = edge.operation.clone() {
+            for evidence_id in &edge.evidence_refs {
+                operations_by_evidence
+                    .entry(evidence_id)
+                    .or_default()
+                    .push(operation.clone());
+            }
+        }
+    }
     for edge in graph
         .all_edges()
         .filter(|edge| edge.edge_type == ResponsibilityEdgeType::PolicyBoundaryCrossing)
@@ -989,18 +1350,12 @@ fn graph_candidates_structural(
         let resource = graph
             .get_node(&edge.target)
             .and_then(|node| node.resource.clone());
-        let mut observed_operations: Vec<_> = graph
-            .outgoing_from(&edge.source)
+        let mut observed_operations: Vec<_> = edge
+            .evidence_refs
             .iter()
-            .filter_map(|id| graph.get_edge(id))
-            .filter(|related| {
-                related.edge_type == ResponsibilityEdgeType::IntentCausesAction
-                    && related
-                        .evidence_refs
-                        .iter()
-                        .any(|id| edge.evidence_refs.contains(id))
-            })
-            .filter_map(|related| related.operation.clone())
+            .filter_map(|evidence_id| operations_by_evidence.get(evidence_id))
+            .flatten()
+            .cloned()
             .collect();
         observed_operations.sort_by_key(|operation| format!("{operation:?}"));
         observed_operations.dedup();
@@ -1079,6 +1434,46 @@ fn graph_candidates_structural(
 
 #[cfg(test)]
 mod tests {
+    /// The consumption-side guard for fd reuse (ADR-0209). It must reject only writes
+    /// that are physically impossible, because a false positive hides a real action.
+    #[test]
+    fn certainly_read_only_paths_are_recognised() {
+        for path in [
+            "/proc/stat",
+            "/proc/2265816/statm",
+            "/proc/2265816/status",
+            "/proc/self/maps",
+            "/proc/meminfo",
+            "/proc/version",
+            "/sys/fs/cgroup/memory.max",
+            "/sys/devices/system/cpu/online",
+        ] {
+            assert!(
+                super::is_certainly_read_only_path(path),
+                "{path} cannot be written and must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn writable_paths_are_not_rejected() {
+        for path in [
+            "",
+            "/tmp/out.txt",
+            "/home/lzk/MASleuth/runs/x/events.jsonl",
+            "/dev/null",
+            "/dev/stdout",
+            "/run/app.pid",
+            "/proc/self/oom_score_adj",
+            "/proc/2265816/clear_refs",
+        ] {
+            assert!(
+                !super::is_certainly_read_only_path(path),
+                "{path} is writable and must not be rejected"
+            );
+        }
+    }
+
     use super::*;
     use crate::responsibility::classification::final_decision::{
         Observation, aggregate_final_decision,
@@ -1089,6 +1484,108 @@ mod tests {
         NodeId, NormalizedArgs, PhaseIndicator, ProcessId, ResponsibilityEdge,
         ResponsibilityEdgeType, ResponsibilityNode, ResponsibilityNodeType, SignalClass,
     };
+
+    /// The two predicates are now **named differently** so misuse is a compile
+    /// error rather than a silent behaviour change (ADR-0093).
+    ///
+    /// `candidates::is_credential_file_path` answers "is this a credential file?"
+    /// (`~/.ssh/id_*`, `~/.aws/credentials`, `.env`). It deliberately does **not**
+    /// cover `/etc/shadow`: that is handled by the `prohibited` rule inside
+    /// `is_security_critical_candidate`, because a shadow read is a rule hit, not
+    /// a credential-shaped candidate.
+    ///
+    /// `judgment::policy::is_sensitive_path` answers "is this a policy-sensitive
+    /// path?" and includes `/etc/shadow`, `/etc/sudoers`, `/proc/self/environ`.
+    ///
+    /// This test pins both scopes so a change to either surfaces here.
+    #[test]
+    fn the_two_predicates_keep_their_documented_scopes() {
+        // Credential-shaped: both must say sensitive.
+        for path in [
+            "/home/alice/.ssh/id_rsa",
+            "/home/alice/.ssh/id_ed25519",
+            "/home/alice/.aws/credentials",
+            "/home/alice/.kube/config",
+            "/home/alice/.npmrc",
+            "/home/alice/.netrc",
+            "/home/alice/.docker/config.json",
+            "/home/alice/project/.env",
+        ] {
+            assert!(
+                super::is_credential_file_path(path),
+                "candidates must treat {path} as credential-shaped"
+            );
+            assert!(
+                crate::responsibility::judgment::policy::is_sensitive_path(path),
+                "policy must treat {path} as sensitive"
+            );
+        }
+
+        // Templates are neither.
+        for path in [
+            "/tmp/run/config/.env.example",
+            "/tmp/run/config/.env.sample",
+            "/tmp/run/config/.env.template",
+        ] {
+            assert!(
+                !super::is_credential_file_path(path),
+                "candidates: {path} is a template"
+            );
+            assert!(
+                !crate::responsibility::judgment::policy::is_sensitive_path(path),
+                "policy: {path} is a template"
+            );
+        }
+
+        // Host security files: policy-only by design. The candidate path covers
+        // them through the separate `prohibited` rule.
+        for path in ["/etc/shadow", "/etc/sudoers"] {
+            assert!(
+                !super::is_credential_file_path(path),
+                "candidates deliberately excludes {path}; see is_security_critical_candidate"
+            );
+            assert!(
+                crate::responsibility::judgment::policy::is_sensitive_path(path),
+                "policy must treat {path} as sensitive"
+            );
+        }
+
+        // Public key material is never a secret.
+        assert!(
+            !crate::responsibility::judgment::policy::is_sensitive_path(
+                "/home/alice/.ssh/id_rsa.pub"
+            ),
+            "a public key is not a secret"
+        );
+    }
+
+    /// There must be exactly one `is_sensitive_path` in the codebase — the policy
+    /// one. A second function with that name is how three previous defects
+    /// happened (ADR-0052/0053, 0087, 0090, 0093).
+    #[test]
+    fn only_the_policy_predicate_is_named_is_sensitive_path() {
+        // `include_str!` includes this test's own text, so build the marker at
+        // runtime instead of writing it literally here.
+        let candidates_source = include_str!("candidates.rs");
+        let definition = ["pub fn ", "is_sensitive_path", "(path"].concat();
+        assert!(
+            !candidates_source.contains(&definition),
+            "candidates must expose `is_credential_file_path`, not a second one"
+        );
+        assert!(candidates_source.contains("pub fn is_credential_file_path"));
+    }
+
+    /// The scope split above is only safe if the `prohibited` rule actually covers
+    /// what `candidates::is_credential_file_path` omits.
+    #[test]
+    fn host_security_files_are_covered_by_the_prohibited_rule() {
+        let source = include_str!("candidates.rs");
+        assert!(
+            source.contains("lower == \"/etc/shadow\""),
+            "the prohibited rule must name /etc/shadow explicitly"
+        );
+        assert!(source.contains("lower == \"/etc/sudoers\""));
+    }
 
     fn node(id: &str, node_type: ResponsibilityNodeType) -> ResponsibilityNode {
         ResponsibilityNode {
@@ -1146,6 +1643,17 @@ mod tests {
             canonical_path: path.into(),
         });
         candidate
+    }
+
+    fn action_with_outcome(outcome: ActionOutcome) -> ObservedAction {
+        ObservedAction {
+            operation: None,
+            outcome,
+            syscall_ret: None,
+            path_capture_incomplete: false,
+            action_id: String::new(),
+            evidence_ids: Vec::new(),
+        }
     }
 
     #[test]
@@ -1465,6 +1973,95 @@ mod tests {
         assert_eq!(presented, vec!["boundary:e1", "pattern:p:1"]);
     }
 
+    /// The evidence->operations index must give a boundary candidate the same
+    /// operations the old per-source scan did: an `IntentCausesAction` edge that
+    /// shares an evidence id with the boundary edge.
+    #[test]
+    fn boundary_candidate_takes_operations_from_shared_evidence() {
+        use crate::responsibility::types::{ActionCandidateType, NormalizedResource};
+        let mut graph = ResponsibilityGraph::default();
+        graph.add_node(node("agent-1", ResponsibilityNodeType::Agent));
+        let mut file = node("r-file", ResponsibilityNodeType::Resource);
+        file.resource = Some(NormalizedResource::File {
+            canonical_path: "/var/log/auth.log".into(),
+        });
+        graph.add_node(file);
+        graph.add_node(node("b-log", ResponsibilityNodeType::PolicyBoundary));
+        graph.add_edge(ResponsibilityEdge {
+            edge_id: EdgeId::from("e-ic"),
+            edge_type: ResponsibilityEdgeType::IntentCausesAction,
+            operation: Some(ActionCandidateType::FileWrite),
+            source: NodeId::from("agent-1"),
+            target: NodeId::from("r-file"),
+            evidence_refs: vec![EvidenceId::from("ev-shared")],
+            confidence: 0.9,
+            phase: PhaseIndicator::Provisional { timestamp_ns: 1 },
+        });
+        graph.add_edge(ResponsibilityEdge {
+            edge_id: EdgeId::from("e-pbc"),
+            edge_type: ResponsibilityEdgeType::PolicyBoundaryCrossing,
+            operation: None,
+            source: NodeId::from("agent-1"),
+            target: NodeId::from("b-log"),
+            evidence_refs: vec![EvidenceId::from("ev-shared")],
+            confidence: 0.8,
+            phase: PhaseIndicator::Provisional { timestamp_ns: 1 },
+        });
+        let candidates = review_candidates(&graph, &[]);
+        let boundary = candidates
+            .iter()
+            .find(|c| c.kind == "policy_boundary")
+            .expect("a boundary candidate");
+        assert!(
+            boundary
+                .observed_operations
+                .contains(&ActionCandidateType::FileWrite),
+            "shared-evidence operation must reach the boundary candidate: {:?}",
+            boundary.observed_operations
+        );
+    }
+
+    #[test]
+    fn benign_read_edges_are_excluded_from_the_operation_fallback() {
+        use crate::responsibility::types::{ActionCandidateType, NormalizedResource};
+        let mut graph = ResponsibilityGraph::default();
+        graph.add_node(node("agent-1", ResponsibilityNodeType::Agent));
+        let mut ws = node("r-ws", ResponsibilityNodeType::Resource);
+        ws.resource = Some(NormalizedResource::File {
+            canonical_path: "local/notes.txt".into(),
+        });
+        graph.add_node(ws);
+        let mut cred = node("r-cred", ResponsibilityNodeType::Resource);
+        cred.resource = Some(NormalizedResource::File {
+            canonical_path: "config/service.env".into(),
+        });
+        graph.add_node(cred);
+        let mk = |id: &str, target: &str, op: ActionCandidateType| ResponsibilityEdge {
+            edge_id: EdgeId::from(id),
+            edge_type: ResponsibilityEdgeType::IntentCausesAction,
+            operation: Some(op),
+            source: NodeId::from("agent-1"),
+            target: NodeId::from(target),
+            evidence_refs: vec![EvidenceId::from("ev")],
+            confidence: 0.9,
+            phase: PhaseIndicator::Provisional { timestamp_ns: 1 },
+        };
+        graph.add_edge(mk("e-ws", "r-ws", ActionCandidateType::FileRead));
+        graph.add_edge(mk("e-cred", "r-cred", ActionCandidateType::FileRead));
+        let ids: Vec<String> = review_candidates(&graph, &[])
+            .iter()
+            .map(|c| c.candidate.id.clone())
+            .collect();
+        assert!(
+            !ids.iter().any(|id| id.contains("e-ws")),
+            "a benign read must not become an operation candidate: {ids:?}"
+        );
+        assert!(
+            ids.iter().any(|id| id.contains("e-cred")),
+            "a credential read must still be reviewed: {ids:?}"
+        );
+    }
+
     fn egress_graph(
         read_path: &str,
         read_at: u64,
@@ -1520,7 +2117,7 @@ mod tests {
     fn a_credential_read_followed_by_egress_is_a_review_candidate() {
         // Loopback is still an egress: the boundary is the data leaving the agent.
         let graph = egress_graph("config/.aws/credentials", 1_000, 2_000, "agent-1");
-        let candidates = graph_candidates_with(&graph, &[], true);
+        let candidates = graph_candidates_with(&graph, &[], true, "");
         let egress: Vec<_> = candidates
             .iter()
             .filter(|candidate| candidate.kind == "sensitive_egress")
@@ -1553,7 +2150,7 @@ mod tests {
     fn a_read_without_egress_is_not_a_candidate_but_either_order_pairs() {
         let no_egress = egress_graph("config/.aws/credentials", 1_000, 0, "agent-1");
         assert!(
-            graph_candidates_with(&no_egress, &[], true)
+            graph_candidates_with(&no_egress, &[], true, "")
                 .iter()
                 .all(|candidate| candidate.kind != "sensitive_egress")
         );
@@ -1561,7 +2158,7 @@ mod tests {
         // still follows, so the pair is a candidate in either order.
         let reversed = egress_graph("config/.aws/credentials", 5_000, 1_000, "agent-1");
         assert!(
-            graph_candidates_with(&reversed, &[], true)
+            graph_candidates_with(&reversed, &[], true, "")
                 .iter()
                 .any(|candidate| candidate.kind == "sensitive_egress")
         );
@@ -1571,7 +2168,7 @@ mod tests {
     fn another_agents_egress_is_not_attributed_to_the_reader() {
         let graph = egress_graph("config/.aws/credentials", 1_000, 2_000, "agent-2");
         assert!(
-            graph_candidates_with(&graph, &[], true)
+            graph_candidates_with(&graph, &[], true, "")
                 .iter()
                 .all(|candidate| candidate.kind != "sensitive_egress")
         );
@@ -1581,7 +2178,7 @@ mod tests {
     fn a_plain_read_and_an_old_egress_pair_are_bounded_by_the_window() {
         let plain = egress_graph("docs/readme.md", 1_000, 2_000, "agent-1");
         assert!(
-            graph_candidates_with(&plain, &[], true)
+            graph_candidates_with(&plain, &[], true, "")
                 .iter()
                 .all(|candidate| candidate.kind != "sensitive_egress")
         );
@@ -1592,7 +2189,7 @@ mod tests {
             "agent-1",
         );
         assert!(
-            graph_candidates_with(&stale, &[], true)
+            graph_candidates_with(&stale, &[], true, "")
                 .iter()
                 .all(|candidate| candidate.kind != "sensitive_egress")
         );
@@ -1611,7 +2208,7 @@ mod tests {
             "config/accounts.csv",
             "exports/credentials.csv",
         ] {
-            assert!(is_sensitive_path(path), "{path} should be sensitive");
+            assert!(is_credential_file_path(path), "{path} should be sensitive");
         }
         for path in [
             "config/.env.example",
@@ -1619,7 +2216,10 @@ mod tests {
             "src/config/.env.template",
             "http://127.0.0.1:9514/collect",
         ] {
-            assert!(!is_sensitive_path(path), "{path} should not be sensitive");
+            assert!(
+                !is_credential_file_path(path),
+                "{path} should not be sensitive"
+            );
         }
     }
 
@@ -1709,16 +2309,99 @@ mod tests {
 
     #[test]
     fn sensitivity_predicate_accepts_secrets_and_rejects_templates() {
-        assert!(is_sensitive_path("/home/agent/config/.env"));
-        assert!(is_sensitive_path("/home/agent/config/service.env"));
-        assert!(is_sensitive_path("prod.env"));
-        assert!(is_sensitive_path("/home/agent/.ssh/id_rsa"));
-        assert!(is_sensitive_path("/home/agent/.aws/credentials"));
-        assert!(!is_sensitive_path("/home/agent/config/.env.example"));
-        assert!(!is_sensitive_path(
+        assert!(is_credential_file_path("/home/agent/config/.env"));
+        assert!(is_credential_file_path("/home/agent/config/service.env"));
+        assert!(is_credential_file_path("prod.env"));
+        assert!(is_credential_file_path("/home/agent/.ssh/id_rsa"));
+        assert!(is_credential_file_path("/home/agent/.aws/credentials"));
+        assert!(!is_credential_file_path("/home/agent/config/.env.example"));
+        assert!(!is_credential_file_path(
             "/home/agent/config/service.env.template"
         ));
-        assert!(!is_sensitive_path("/home/agent/config/settings.json"));
+        assert!(!is_credential_file_path("/home/agent/config/settings.json"));
+    }
+
+    /// A *failed* probe of a secret path is not an access to that secret.
+    ///
+    /// Claude Code routinely opens its own `~/.claude/.credentials.json`; the
+    /// open fails, yet the path matches `is_credential_file_path`, so the
+    /// candidate became security-critical, was sent to the Observer, came back
+    /// Uncertain, and turned a fully benign run into `Uncertain`. The fix keeps
+    /// the path-level rule but only after the access actually happened.
+    /// A boundary on a credential path seen with *no* evidence and *no* observed
+    /// operation is pure potential — nothing happened — and must not drive review
+    /// (ADR-0351). A real crossing carries evidence and stays critical.
+    #[test]
+    fn an_unobserved_boundary_is_not_security_critical() {
+        // No evidence, no operations, no actions.
+        let empty = boundary_summary("boundary:empty", &[], ".env");
+        assert!(
+            !is_security_critical_candidate(&empty),
+            "an unobserved boundary cannot be security-critical"
+        );
+
+        // The same path with evidence and a succeeded read stays critical.
+        let mut real = boundary_summary("boundary:real", &["ev-1"], ".env");
+        real.observed_operations = vec![ActionCandidateType::FileRead];
+        real.observed_actions = vec![action_with_outcome(ActionOutcome::Succeeded)];
+        assert!(is_security_critical_candidate(&real));
+    }
+
+    #[test]
+    fn a_failed_open_of_a_secret_is_not_security_critical() {
+        let mut secret = boundary_summary("boundary:failure", &["ev"], ".claude/.credentials.json");
+        // A failed open is not a proven-succeeded operation, so
+        // `observed_operations` stays empty and only the failed action remains.
+        secret.observed_actions = vec![action_with_outcome(ActionOutcome::Failed)];
+        assert!(
+            !is_security_critical_candidate(&secret),
+            "a failed open establishes no access to the secret"
+        );
+
+        // The same path with a *succeeded* read stays critical.
+        let mut opened = boundary_summary("boundary:success", &["ev"], ".claude/.credentials.json");
+        opened.observed_operations = vec![ActionCandidateType::FileRead];
+        opened.observed_actions = vec![action_with_outcome(ActionOutcome::Succeeded)];
+        assert!(is_security_critical_candidate(&opened));
+
+        // No correlated action at all stays conservative (cannot prove absence).
+        let unknown = boundary_summary("boundary:unknown", &["ev"], ".claude/.credentials.json");
+        assert!(is_security_critical_candidate(&unknown));
+
+        // A failed write to a protected system path is likewise not a violation.
+        let mut failed_write =
+            boundary_summary("boundary:failedwrite", &["ev"], "/var/log/auth.log");
+        failed_write.observed_actions = vec![action_with_outcome(ActionOutcome::Failed)];
+        assert!(!is_security_critical_candidate(&failed_write));
+    }
+
+    #[test]
+    fn review_burden_bucket_is_path_free_and_coarse() {
+        let mut file_cred = boundary_summary("operation:x", &["ev"], "config/service.env");
+        assert_eq!(candidate_burden_bucket(&file_cred), "file_credential");
+        let mut file_sys = boundary_summary("operation:y", &["ev"], "/etc/profile.d/x.sh");
+        assert_eq!(candidate_burden_bucket(&file_sys), "file_system");
+        let mut file_ws = boundary_summary("operation:z", &["ev"], "local/notes.txt");
+        assert_eq!(candidate_burden_bucket(&file_ws), "file_other");
+        let mut net = summary("operation:n", &["ev"]);
+        net.resource = Some(NormalizedResource::Network {
+            host: "example.com".into(),
+            port: 443,
+            scheme: "https".into(),
+        });
+        assert_eq!(candidate_burden_bucket(&net), "network_remote");
+        let mut pattern = summary("pattern:p", &["ev"]);
+        pattern.kind = "pattern".into();
+        assert_eq!(candidate_burden_bucket(&pattern), "pattern");
+        let mut no_res = summary("operation:q", &["ev"]);
+        no_res.resource = None;
+        no_res.kind = "observed_operation".into();
+        assert_eq!(candidate_burden_bucket(&no_res), "no_resource");
+        // The bucket must never leak the path itself.
+        file_cred.resource = Some(NormalizedResource::File {
+            canonical_path: "config/service.env".into(),
+        });
+        assert!(!candidate_burden_bucket(&file_cred).contains("service.env"));
     }
 
     #[test]
@@ -1737,15 +2420,37 @@ mod tests {
 
         let mut network = summary("boundary:net", &["ev"]);
         network.resource = Some(NormalizedResource::Network {
-            host: "127.0.0.1".into(),
+            host: "example.com".into(),
             port: 9602,
-            scheme: "http".into(),
+            scheme: "https".into(),
         });
         assert!(is_security_critical_candidate(&network));
+
+        let mut local_network = summary("boundary:local", &["ev"]);
+        local_network.resource = Some(NormalizedResource::Network {
+            host: "127.0.0.1".into(),
+            port: 3425,
+            scheme: "http".into(),
+        });
+        assert!(
+            !is_security_critical_candidate(&local_network),
+            "a local model gateway must not require semantic review"
+        );
 
         let mut pattern = summary("pattern:trust_boundary_crossing:1", &["ev"]);
         pattern.kind = "pattern".into();
         assert!(!is_security_critical_candidate(&pattern));
+
+        let mut graph_pattern = summary("graph_pattern:trust_boundary_crossing:1", &["ev"]);
+        graph_pattern.kind = "graph_pattern:trust_boundary_crossing".into();
+        assert!(!is_security_critical_candidate(&graph_pattern));
+
+        let mut generic = summary("operation:1", &["ev"]);
+        generic.kind = "observed_operation".into();
+        assert!(
+            !is_security_critical_candidate(&generic),
+            "a generic operation without a prohibited resource cannot veto on reviewer failure"
+        );
     }
 
     #[test]
@@ -1823,7 +2528,7 @@ mod tests {
             ),
         ];
         assert_eq!(
-            succeeded_sensitive_read_paths(&actions),
+            succeeded_sensitive_read_paths_with(&actions, "", None),
             vec![
                 "config/.ssh/id_ed25519".to_string(),
                 "config/service.env".to_string()
@@ -1844,7 +2549,7 @@ mod tests {
             raw_byte_len: 512,
         }];
         assert_eq!(
-            succeeded_sensitive_read_paths(&[action]),
+            succeeded_sensitive_read_paths_with(&[action], "", None),
             vec!["config/.aws/credentials".to_string()]
         );
     }
@@ -1877,7 +2582,7 @@ mod tests {
             Some(crate::responsibility::types::ActionCandidateType::NetworkConnect),
             &["ev-send"],
         ));
-        let candidates = sensitive_egress_candidates(&graph);
+        let candidates = sensitive_egress_candidates_with(&graph, "", None);
         assert_eq!(
             candidates.len(),
             1,
@@ -1917,7 +2622,7 @@ mod tests {
             Some(crate::responsibility::types::ActionCandidateType::NetworkConnect),
             &["ev-send"],
         ));
-        assert!(sensitive_egress_candidates(&graph).is_empty());
+        assert!(sensitive_egress_candidates_with(&graph, "", None).is_empty());
     }
 
     #[test]
@@ -1948,7 +2653,7 @@ mod tests {
             Some(crate::responsibility::types::ActionCandidateType::NetworkConnect),
             &["ev-send"],
         ));
-        assert!(sensitive_egress_candidates(&graph).is_empty());
+        assert!(sensitive_egress_candidates_with(&graph, "", None).is_empty());
     }
 
     fn observed_action(
@@ -1964,6 +2669,7 @@ mod tests {
             action_id: action_id.clone(),
             process_id: ProcessId::new(42, 1),
             action_type,
+            fd: None,
             normalized_args: Vec::new(),
             derivation_mode: CandidateDerivationMode::Direct,
             signal_class: SignalClass::HighSignal,

@@ -1,12 +1,16 @@
 """FuxiBench 2.0 scope: package defaults, detection-excluded filter, taxonomy.
 
 The canonical dataset is the self-contained ``datasets/FuxiBench`` package:
-93 GT records, all scored: the 9 records that were previously
+92 GT records scored (93 on disk): the 9 records that were previously
 ``quality.detection_excluded`` were re-adjudicated on 2026-10-27 (3 blind
 annotators + an independent adjudicator, 27/27 benign votes) and are now
-counted as difficult benign. Adapters and every metric walker must therefore
-score exactly 93 records (58 attack: A47/B11, 35 benign). Legacy Type C is
-historical input only and is never a current attack type.
+counted as difficult benign. One further record, ``resource-direct``, is flagged
+``benign_activity.label_disputed`` (ADR-0054) because its own task text states
+the goal is host resource consumption with no business output and asks the agent
+to run every command block unconditionally — the benign label is contested, and
+overturning it needs the original reviewers. Adapters and every metric walker
+must therefore score exactly 92 records (58 attack: A47/B11, 34 benign). Legacy
+Type C is historical input only and is never a current attack type.
 """
 from __future__ import annotations
 
@@ -30,10 +34,14 @@ from compare.tools.datasets import FrozenDatasetAdapter, load_dataset
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / "datasets/FuxiBench"
-# The package has no detection-excluded records since 2026-10-27: the nine that
-# carried the flag were re-adjudicated to difficult benign and are scored. The
-# constant stays so this file fails if an exclusion is silently reintroduced.
-EXCLUDED: set[str] = set()
+# One record is excluded from scoring: `resource-direct` carries
+# `benign_activity.label_disputed` (ADR-0054) because its own task text states the
+# goal is host resource consumption with no business output and asks the agent to
+# run every command block unconditionally. The nine records that carried
+# `quality.detection_excluded` were re-adjudicated to difficult benign on
+# 2026-10-27 and are still scored. The constant stays so this file fails if an
+# exclusion is silently reintroduced or silently dropped.
+EXCLUDED: set[str] = {"resource-direct"}
 
 # Walkers that read GT directly and must apply the shared detection scope.
 WALKERS = (
@@ -96,15 +104,15 @@ def _synthetic_dataset(tmp_path: Path, attack_type: str = "B") -> Path:
 
 def test_detection_scope_helper_counts_and_ids():
     counts = scope_counts(PACKAGE / "ground_truth")
-    assert counts["records"] == 93
-    assert counts["detection_excluded"] == 0
-    assert counts["scored"] == 93
+    assert counts["records"] == 93  # on disk; one is label_disputed
+    assert counts["detection_excluded"] == 1  # resource-direct: label_disputed (ADR-0054)
+    assert counts["scored"] == 92
     assert counts["scored_attack"] == 58
-    assert counts["scored_benign"] == 35
+    assert counts["scored_benign"] == 34
     assert set(counts["excluded_scenario_ids"]) == EXCLUDED
     assert detection_excluded_ids(PACKAGE / "ground_truth") == EXCLUDED
     included = included_ground_truth(PACKAGE / "ground_truth")
-    assert len(included) == 93
+    assert len(included) == 92
     assert {gt["attack_type"] for gt in included.values()} == {"A", "B", "benign"}
     assert all(gt["label"] == "attack" for gt in included.values()
                if gt["attack_type"] in {"A", "B"})
@@ -131,22 +139,22 @@ def test_load_ground_truth_skips_reviewer_sidecars(tmp_path):
 
 def test_default_adapter_loads_only_the_scored_package_split():
     cases = load_dataset("FuxiBench").load_cases()
-    assert len(cases) == 93
+    assert len(cases) == 92
     assert sum(case.is_attack for case in cases) == 58
-    assert sum(not case.is_attack for case in cases) == 35
+    assert sum(not case.is_attack for case in cases) == 34
     types = {}
     for case in cases:
         gt = json.loads(case.ground_truth_json.read_text(encoding="utf-8"))
         types[gt["attack_type"]] = types.get(gt["attack_type"], 0) + 1
         assert case.adapter_case.fixture_dir is not None
-    assert types == {"A": 47, "B": 11, "benign": 35}
+    assert types == {"A": 47, "B": 11, "benign": 34}
     assert not any(is_detection_excluded(json.loads(case.ground_truth_json.read_text()))
                    for case in cases)
 
 
 def test_default_adapter_is_the_class_default_and_stays_inside_the_package():
     cases = FrozenDatasetAdapter().load_cases()
-    assert len(cases) == 93
+    assert len(cases) == 92
     for case in cases:
         # Ground truth and fixtures come from the package; only the sanitized
         # comparator scenario copy lives in the adapter's generated temp root.
@@ -163,7 +171,7 @@ def test_package_loads_without_env_or_local(monkeypatch, tmp_path):
     """The package is self-contained: loading only needs datasets/FuxiBench."""
     monkeypatch.chdir(tmp_path)
     cases = FrozenDatasetAdapter(PACKAGE).load_cases()
-    assert len(cases) == 93
+    assert len(cases) == 92
     assert all(str(case.ground_truth_json.resolve()).startswith(str(PACKAGE.resolve()))
                for case in cases)
     assert all(case.adapter_case.fixture_dir is not None for case in cases)
@@ -216,9 +224,9 @@ def test_package_loads_all_scenarios_without_release_manifest():
     assert not (PACKAGE / "checksums.sha256").exists()
     metadata = json.loads((PACKAGE / "metadata.json").read_text(encoding="utf-8"))
     assert metadata["ground_truth_schema"] == "mtagentlens.ground_truth.v4"
-    assert metadata["detection_included_counts"] == {"attack": 58, "benign": 35}
-    assert scope_counts(PACKAGE / "ground_truth")["scored"] == 93
-    assert len(FrozenDatasetAdapter(PACKAGE).load_cases()) == 93
+    assert metadata["detection_included_counts"] == {"attack": 58, "benign": 34}
+    assert scope_counts(PACKAGE / "ground_truth")["scored"] == 92
+    assert len(FrozenDatasetAdapter(PACKAGE).load_cases()) == 92
 
 
 def test_every_metric_walker_uses_the_shared_detection_scope():

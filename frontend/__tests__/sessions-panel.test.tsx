@@ -793,7 +793,7 @@ const ARCHIVED_RUN: RunIndexEntry = {
     correlation_evidence: false,
     evaluation: false,
   },
-  final_verdict: 'ok',
+  final_verdict: { decision: 'ok', severity: null, authority: null, alert_id: null },
 };
 
 const SESSION_R2: SessionSummary = {

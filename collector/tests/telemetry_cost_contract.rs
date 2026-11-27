@@ -70,13 +70,17 @@ fn http_response(ts: u64, pid: u32, ptr: u64, observation: Value) -> Value {
 }
 
 fn artifact_path() -> PathBuf {
+    // SystemTime can resolve to the same value for two parallel tests; a
+    // process-local counter guarantees a unique artifact per call.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     std::env::temp_dir().join(format!(
-        "mtl-cost-contract-{}-{}.log",
+        "mtl-cost-contract-{}-{}-{}.log",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
+            .as_nanos(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ))
 }
 

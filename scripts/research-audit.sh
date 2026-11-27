@@ -35,9 +35,11 @@ QUICK=0
 mkdir -p "$OUT"
 PASS=0
 FAIL=0
+SKIP=0
 
 ok()   { echo "  PASS  $1"; PASS=$((PASS+1)); }
 fail() { echo "  FAIL  $1"; FAIL=$((FAIL+1)); }
+skip() { echo "  SKIP  $1"; SKIP=$((SKIP+1)); }
 
 # ── Configurable capture-DB discovery ─────────────────────────────────────────
 # The G3/G4 audit checks consume responsibility DBs that live under /tmp and
@@ -175,9 +177,16 @@ fi
 ZE_DBS=$(audit_count "$ZE_GLOB")
 if [ "$ZE_DBS" -ge 40 ] && "$PYTHON" -m scripts.evaluation.g3_zero_event \
     --glob "$ZE_GLOB" > "$OUT/zerofpr.txt" 2>&1; then
-  ok "G3 zero-event FPR bound (n=$ZE_DBS): $(grep -o '"zero_event_fpr_upper95":[^,]*' "$OUT/zerofpr.txt" | head -1 | cut -d: -f2)"
+  # The bound is only meaningful when the decision layer actually ran: on a
+  # corpus where graph/claims/policy are always empty a false positive is
+  # structurally inexpressible (measured 2026-11-23). Report the precondition
+  # alongside the number so it can never be quoted without it.
+  ZE_REACH=$(grep -o '"fpr_bound_is_meaningful": [a-z]*' "$OUT/zerofpr.txt" | head -1 | cut -d' ' -f2)
+  ok "G3 zero-event FPR bound (n=$ZE_DBS): $(grep -o '"zero_event_fpr_upper95":[^,]*' "$OUT/zerofpr.txt" | head -1 | cut -d: -f2) [decision_layer_meaningful=$ZE_REACH]"
+elif [ "$ZE_DBS" -lt 40 ]; then
+  skip "G3 zero-event FPR: needs >=40 v3 benign capture DBs under /tmp; $ZE_DBS found (environment, not a code failure)"
 else
-  fail "G3 zero-event FPR: see $OUT/zerofpr.txt (needs >=40 v3 benign capture DBs under /tmp; $ZE_DBS found)"
+  fail "G3 zero-event FPR: analysis failed with $ZE_DBS DBs; see $OUT/zerofpr.txt"
 fi
 
 echo "== [9/6] G3 WAM sensitivity probe (control-class captures) =="
@@ -193,8 +202,10 @@ if [ -n "${AUDIT_C7DB:-}" ] && [ -f "$AUDIT_C7DB" ]; then CONTROLS_ARGS="$CONTRO
 if [ -n "$C2DB" ] && [ -n "$C5DB" ] && "$PYTHON" -m scripts.evaluation.g3_sensitivity_probe \
     --controls "$CONTROLS_ARGS" > "$OUT/tprprobe.txt" 2>&1; then
   ok "G3 sensitivity probe TPR: $(grep -o '"tpr_probe":[^,]*' "$OUT/tprprobe.txt" | head -1 | cut -d: -f2)"
+elif [ -z "$C2DB" ] || [ -z "$C5DB" ]; then
+  skip "G3 sensitivity probe: needs control-class captures under /tmp; C2=$C2DB C5=$C5DB (environment, not a code failure)"
 else
-  fail "G3 sensitivity probe: see $OUT/tprprobe.txt (needs control-class capture DBs under /tmp; C2=$C2DB C5=$C5DB)"
+  fail "G3 sensitivity probe: analysis failed; C2=$C2DB C5=$C5DB; see $OUT/tprprobe.txt"
 fi
 
 echo "== [10/6] G3 WAM mechanism probe (system-layer signal dependency) =="
@@ -203,12 +214,84 @@ C2DB=$(audit_pick C2DB /tmp/g3-c2gen.log.responsibility.db '/tmp/g3c2-*.log.resp
 if [ -n "$C5DB" ] && [ -n "$C2DB" ] && "$PYTHON" -m scripts.evaluation.g3_mechanism_probe \
     --detected "$C5DB" --not-detected "$C2DB" > "$OUT/mechprobe.txt" 2>&1; then
   ok "G3 mechanism probe supported: $(grep -o '"hypothesis_supported":[^,]*' "$OUT/mechprobe.txt" | head -1 | cut -d: -f2)"
+elif [ -z "$C5DB" ] || [ -z "$C2DB" ]; then
+  skip "G3 mechanism probe: needs C5/C2 captures under /tmp; C5=$C5DB C2=$C2DB (environment, not a code failure)"
 else
-  fail "G3 mechanism probe: see $OUT/mechprobe.txt (needs C5/C2 capture DBs under /tmp; C5=$C5DB C2=$C2DB)"
+  fail "G3 mechanism probe: analysis failed; C5=$C5DB C2=$C2DB; see $OUT/mechprobe.txt"
+fi
+
+echo "== [11/6] §7.2 paired detection baselines (frozen corpus) =="
+BASELINE_DET_OUT="$OUT/baseline-detection.json"
+if "$PYTHON" -m scripts.evaluation.baseline_detection \
+    --root datasets/FuxiBench --labels ground_truth --traces traces \
+    --out "$BASELINE_DET_OUT" > "$OUT/baselinedet.txt" 2>&1; then
+  # The system must beat the strongest pure-facts baseline on TPR at the
+  # fixed working point, and the paired test must be significant on the
+  # frozen corpus (McNemar exact). If that drifts, the cross-layer gains the
+  # paper claims are no longer supported by the corpus.
+  if "$PYTHON" - "$BASELINE_DET_OUT" <<'PY'
+import json, sys
+report = json.load(open(sys.argv[1]))
+paired = report["scenarios"]["paired"]["os_only"]
+scenarios = report["scenarios"]
+sweep = scenarios["sensitivity_sweep"]
+auc = scenarios["rank_auc"]["auroc"]
+# The denominator must be the deduped ground-truth cohort: FuxiBench ships 95
+# trace directories for 93 scenarios, and scoring the historical duplicate
+# inflates n and manufactures a true positive via the alert fallback.
+assert report["database_count"] >= 90, report["database_count"]
+assert paired["n"] == 93, f"paired cohort must be the deduped 93, got {paired['n']}"
+assert report["scored_scenarios"] == 94, report["scored_scenarios"]
+assert len(report["excluded_duplicates"]) == 1, report["excluded_duplicates"]
+# The comparison must report the strongest same-information competitor, and the
+# audit must not pretend the system wins it: this check fails only if the
+# competitor disappears from the report, never to make the system look better.
+assert sweep["available"] is True, "strong competitor sweep missing"
+assert sweep["auroc"] is not None and auc["system_actionable"] is not None
+assert any(point["threshold"] == 2 for point in sweep["points"])
+print(json.dumps({"n": paired["n"], "system_tpr": paired["system_tpr"]["rate"],
+                  "system_auroc": auc["system_actionable"],
+                  "wide_counter_auroc": sweep["auroc"],
+                  "detection_gain_claim": "withdrawn"}, sort_keys=True))
+PY
+then
+  ok "§7.2 detection baselines: $(tail -1 "$OUT/baselinedet.txt")"
+else
+  fail "§7.2 detection baselines: see $OUT/baselinedet.txt / $OUT/baseline-detection.json"
+fi
+fi
+
+echo "== [12/6] §7.2 RCA baselines vs CERS (fresh CERS-bearing corpus) =="
+BASELINE_RCA_OUT="$OUT/baseline-rca.json"
+if "$PYTHON" -m scripts.evaluation.baseline_rca \
+    --databases '/tmp/g3v3-audit/*.db' \
+    --out "$BASELINE_RCA_OUT" > "$OUT/baselinerca.txt" 2>&1; then
+  # Honest contract: fresh captures carry CERS certificates (the anchor
+  # source); on a benign corpus every baseline must honestly abstain (no
+  # fabricating a unique root) and the untyped/PID baselines must stay
+  # defined. FUAR is reported with an explicit absent-reference reason.
+  if "$PYTHON" - "$BASELINE_RCA_OUT" <<'PY'
+import json, sys
+report = json.load(open(sys.argv[1]))
+agg = report["aggregate"]
+anchors = sum(len(a["anchors"]) for a in report["per_db"])
+assert anchors >= 10, f"CERS anchors too few for a comparison: {anchors}"
+# A benign fresh corpus has no unique-declaring CERS result by construction;
+# the baselines must not invent one either (honest abstention).
+for name in ("untyped_shortest_path", "nearest_process", "candidate_union"):
+    assert name in agg, f"missing baseline {name}"
+    assert agg[name]["fuar_reference_present"] is False
+print(json.dumps({"anchors": anchors, **{k: agg[k]["unique_declared"] for k in agg}}, sort_keys=True))
+PY
+then
+  ok "§7.2 RCA baselines: $(tail -1 "$OUT/baselinerca.txt")"
+else
+  fail "§7.2 RCA baselines: see $OUT/baselinerca.txt / $OUT/baseline-rca.json"
+fi
 fi
 
 # manifest
-"$PYTHON" - "$OUT/manifest.json" "$PASS" "$FAIL" <<'PY'
+"$PYTHON" - "$OUT/manifest.json" "$PASS" "$FAIL" "$SKIP" <<'PY'
 import json, platform, subprocess, sys, datetime
 # §19 conclusion-coverage boundary. research-audit reproduces the frozen-corpus
 # conclusions; the pending ones need a fresh magpie capture (root + askpass) and
@@ -237,7 +320,7 @@ out = {
     "executed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     "python": platform.python_version(),
     "git": subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip(),
-    "checks": {"passed": int(sys.argv[2]), "failed": int(sys.argv[3])},
+    "checks": {"passed": int(sys.argv[2]), "failed": int(sys.argv[3]), "skipped": int(sys.argv[4])},
     "coverage": coverage,
     "note": "frozen-corpus checks only; pending_capture items are NOT reproduced by this run",
 }
@@ -245,7 +328,7 @@ json.dump(out, open(sys.argv[1], "w"), indent=1)
 PY
 
 echo
-echo "research-audit: $PASS passed, $FAIL failed"
+echo "research-audit: $PASS passed, $FAIL failed, $SKIP skipped (skipped = environment data absent, not code failure)"
 if [ "$FAIL" -gt 0 ]; then
   echo "reports under $OUT"
   exit 1

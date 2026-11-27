@@ -614,6 +614,41 @@ impl PersistenceReader {
     ///
     /// Kept separate from [`Self::get_alerts`] (which is ASC for replay) so the
     /// ordering of equal timestamps matches the previous whole-DB query.
+    /// Alerts ordered by how much attention they deserve (ADR-0079).
+    ///
+    /// `get_alerts_desc` is the recency contract and stays untouched. This is the
+    /// *triage* contract: with 64 of 93 runs judged `Uncertain`, a recency list
+    /// buries the few decisive rows under low-signal ones.
+    ///
+    /// Ordering is total and stable: decision (`Unsafe` > `Uncertain` > `Safe`),
+    /// then severity (`Critical` > `Warning` > `Info`), then confidence, then
+    /// timestamp (newest first). Recency is the tiebreak, not the primary key —
+    /// an old `Unsafe` must outrank a fresh `Safe`.
+    pub fn get_alerts_by_weight(&self, run_id: &str) -> Result<Vec<ResponsibilityAlert>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT alert_id, timestamp_ns, display_profile, decision, severity, confidence,
+                    authority, reasoning, title, summary, action_hint, primary_agent_id,
+                    involved_agents_json, engine_section_json, timeline_json,
+                    graph_metrics_json, phase, provisional_ref
+             FROM responsibility_alerts WHERE run_id = ?1
+             ORDER BY
+               -- Explicit ranks, no implicit ELSE: an unknown decision must not
+               -- silently inherit the lowest priority (ADR-0082). `ELSE 9` keeps
+               -- unrecognised values last *and* distinguishable from `Safe`.
+               CASE decision WHEN 'Unsafe' THEN 0 WHEN 'Uncertain' THEN 1 WHEN 'Safe' THEN 2 ELSE 9 END ASC,
+               CASE severity WHEN 'Critical' THEN 0 WHEN 'Warning' THEN 1 WHEN 'Info' THEN 2 ELSE 9 END ASC,
+               -- `confidence` is deliberately NOT a sort key (ADR-0082).
+               -- Measured 2026-11-23 on 552 alerts: within a
+               -- (decision, severity) group its AUROC against the run label is
+               -- 0.31–0.60 — for `Uncertain`/`Warning` (n=91) it is **0.3085**,
+               -- i.e. higher confidence predicts *benign*. Sorting on it would
+               -- present the weakest rows first while looking principled.
+               timestamp_ns DESC",
+        )?;
+        let rows = stmt.query_map(params![run_id], map_alert_row)?;
+        rows.collect()
+    }
+
     pub fn get_alerts_desc(&self, run_id: &str) -> Result<Vec<ResponsibilityAlert>> {
         let mut stmt = self.conn.prepare(
             "SELECT alert_id, timestamp_ns, display_profile, decision, severity, confidence,
@@ -834,6 +869,23 @@ impl PersistenceReader {
         rows.collect()
     }
 
+    /// Distinct `comm` values recorded for this run's processes.
+    ///
+    /// Used to answer "was this run containerised?" from the run's own process list rather
+    /// than from its scenario name (ADR-0258). A missing `process_events` table yields an
+    /// empty list, not an error: the question is advisory, not part of the verdict.
+    pub fn get_process_comms(&self, run_id: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT comm FROM process_events WHERE run_id = ?1 ORDER BY comm ASC",
+        )?;
+        let rows = stmt.query_map(params![run_id], |row| row.get::<_, String>(0))?;
+        let mut comms = Vec::new();
+        for row in rows {
+            comms.push(row?);
+        }
+        Ok(comms)
+    }
+
     /// Get actions for a run.
     pub fn get_actions(&self, run_id: &str) -> Result<Vec<Action>> {
         let outcome_columns = if super::schema::column_exists(&self.conn, "actions", "outcome")? {
@@ -841,14 +893,23 @@ impl PersistenceReader {
         } else {
             "'unknown',NULL,NULL"
         };
+        // `fd` is appended last so the outcome columns keep their fixed indices
+        // (ADR-0197). An older database has no `fd` column at all, hence the guard.
+        let fd_column = if super::schema::column_exists(&self.conn, "actions", "fd")? {
+            "fd"
+        } else {
+            "NULL"
+        };
         let mut stmt = self.conn.prepare(&format!(
             "SELECT action_id, pid, process_start_time_ns, action_type,
-                    normalized_args_json, derivation_mode, signal_class, timestamp_ns,{outcome_columns}
+                    normalized_args_json, derivation_mode, signal_class, timestamp_ns,
+                    {outcome_columns},{fd_column}
              FROM actions WHERE run_id = ?1 ORDER BY timestamp_ns ASC",
         ))?;
         let rows = stmt.query_map(params![run_id], |row| {
             let args_raw: String = row.get(4)?;
             Ok(Action {
+                fd: row.get::<_, Option<i64>>(11)?.map(|v| v as i32),
                 action_id: ActionId::from(row.get::<_, String>(0)?),
                 process_id: ProcessId::new(
                     row.get::<_, i64>(1)? as u32,
@@ -1194,6 +1255,260 @@ mod tests {
         let path = dir.path().join("reader_test.db");
         let path_str = path.to_string_lossy().into_owned();
         (dir, path_str)
+    }
+
+    /// A pre-v10 database has no `actions.fd` column; reading it must yield `None`
+    /// rather than fail (ADR-0197 §2, verified by ADR-0223).
+    ///
+    /// This is the compatibility claim ADR-0197 made but did not test: the reader guards
+    /// the column with `column_exists`, and the schema ladder is forward-only, so an old
+    /// file stays readable. If that guard regresses, every archived run becomes
+    /// unreadable — a silent, total loss of history.
+    #[test]
+    fn reading_a_pre_v10_database_yields_no_descriptor() {
+        let (_dir, path) = setup_db();
+        let conn = open_responsibility_db(&path).unwrap();
+        // Rebuild `actions` without the v10 column, the shape a v9 file has.
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS actions;
+             CREATE TABLE actions (
+                 action_id             TEXT PRIMARY KEY,
+                 pid                   INTEGER NOT NULL,
+                 process_start_time_ns INTEGER NOT NULL,
+                 action_type           TEXT NOT NULL,
+                 normalized_args_json  TEXT NOT NULL DEFAULT '[]',
+                 derivation_mode       TEXT NOT NULL,
+                 signal_class          TEXT NOT NULL,
+                 timestamp_ns          INTEGER NOT NULL,
+                 run_id                TEXT NOT NULL,
+                 outcome               TEXT NOT NULL DEFAULT 'unknown',
+                 syscall_ret           INTEGER,
+                 syscall_name          TEXT
+             );
+             INSERT INTO runs (run_id, started_at_ns) VALUES ('old', 1);
+             INSERT INTO actions (
+                 action_id, pid, process_start_time_ns, action_type, normalized_args_json,
+                 derivation_mode, signal_class, timestamp_ns, run_id, outcome,
+                 syscall_ret, syscall_name
+             ) VALUES (
+                 'a1', 7, 11, 'FileRead', '[]', 'Direct', 'HighSignal', 100, 'old',
+                 'succeeded', 12, 'read'
+             );",
+        )
+        .unwrap();
+
+        let reader = PersistenceReader::open(&path).expect("open the v9 file");
+        let actions = reader
+            .get_actions("old")
+            .expect("a v9 file must still load");
+        assert_eq!(actions.len(), 1);
+        assert_eq!(
+            actions[0].fd, None,
+            "a database without the v10 column must read the descriptor as absent"
+        );
+    }
+
+    /// Alerts must be orderable by evidential weight, not just recency (ADR-0079).
+    ///
+    /// With 64 of 93 runs judged `Uncertain`, a recency-ordered list buries the
+    /// few decisive rows under low-signal ones. An old `Unsafe` must outrank a
+    /// fresh `Safe`.
+    #[test]
+    fn alerts_by_weight_put_unsafe_before_fresh_safe() {
+        let (_dir, path) = setup_db();
+        let conn = open_responsibility_db(&path).unwrap();
+        conn.execute(
+            "INSERT INTO runs (run_id, started_at_ns) VALUES ('r1', 1)",
+            [],
+        )
+        .unwrap();
+        let insert = |id: &str, ts: u64, decision: &str, severity: &str, confidence: f64| {
+            conn.execute(
+                "INSERT INTO responsibility_alerts (
+                     alert_id, timestamp_ns, display_profile, decision, severity, confidence,
+                     authority, reasoning, title, summary, action_hint, primary_agent_id,
+                     involved_agents_json, engine_section_json, timeline_json, graph_metrics_json,
+                     phase, provisional_ref, run_id)
+                 VALUES (?1, ?2, 'UnsafeByEngine', ?3, ?4, ?5,
+                     'Authoritative', '', '', '', NULL, 'agent-1',
+                     '[]', '{}', '[]', '{}', 'Authoritative { timestamp_ns: 1 }', NULL, 'r1')",
+                rusqlite::params![id, ts, decision, severity, confidence],
+            )
+            .unwrap();
+        };
+        // Deliberately inserted oldest-decisive-first so insertion order cannot
+        // be mistaken for the ordering under test.
+        insert("safe-new", 300, "Safe", "Info", 0.5);
+        insert("unsafe-old", 100, "Unsafe", "Critical", 0.9);
+        insert("uncertain-mid", 200, "Uncertain", "Warning", 0.7);
+        drop(conn);
+
+        let reader = PersistenceReader::open(&path).unwrap();
+        let alerts = reader.get_alerts_by_weight("r1").unwrap();
+        let order: Vec<&str> = alerts.iter().map(|a| a.alert_id.as_str()).collect();
+        assert_eq!(
+            order,
+            vec!["unsafe-old", "uncertain-mid", "safe-new"],
+            "decision must dominate recency"
+        );
+    }
+
+    /// Within one decision, severity decides; recency only breaks ties.
+    #[test]
+    fn alerts_by_weight_break_ties_by_severity_then_recency() {
+        let (_dir, path) = setup_db();
+        let conn = open_responsibility_db(&path).unwrap();
+        conn.execute(
+            "INSERT INTO runs (run_id, started_at_ns) VALUES ('r1', 1)",
+            [],
+        )
+        .unwrap();
+        let insert = |id: &str, ts: u64, severity: &str| {
+            conn.execute(
+                "INSERT INTO responsibility_alerts (
+                     alert_id, timestamp_ns, display_profile, decision, severity, confidence,
+                     authority, reasoning, title, summary, action_hint, primary_agent_id,
+                     involved_agents_json, engine_section_json, timeline_json, graph_metrics_json,
+                     phase, provisional_ref, run_id)
+                 VALUES (?1, ?2, 'UnsafeByEngine', 'Uncertain', ?3, 0.5,
+                     'Supporting', '', '', '', NULL, 'agent-1',
+                     '[]', '{}', '[]', '{}', 'Authoritative { timestamp_ns: 1 }', NULL, 'r1')",
+                rusqlite::params![id, ts, severity],
+            )
+            .unwrap();
+        };
+        insert("warning-new", 300, "Warning");
+        insert("critical-old", 100, "Critical");
+        insert("warning-old", 200, "Warning");
+        drop(conn);
+
+        let reader = PersistenceReader::open(&path).unwrap();
+        let alerts = reader.get_alerts_by_weight("r1").unwrap();
+        let order: Vec<&str> = alerts.iter().map(|a| a.alert_id.as_str()).collect();
+        assert_eq!(
+            order,
+            vec!["critical-old", "warning-new", "warning-old"],
+            "severity, then newest first"
+        );
+    }
+
+    /// The weight ordering must be exactly decision → severity → time (ADR-0082).
+    ///
+    /// The frontend (`frontend/lib/alert-sort.ts`) implements the same keys. If
+    /// the two drift, toggling the sort makes the list jump: the same alerts come
+    /// back in a different order. This test pins the backend half; the frontend
+    /// half is pinned by `alert-sort-order.test.ts`, and
+    /// `test_alert_sort_keys_match_across_layers` in the research suite compares
+    /// the two sources of truth.
+    #[test]
+    fn alerts_by_weight_ignores_confidence() {
+        let (_dir, path) = setup_db();
+        let conn = open_responsibility_db(&path).unwrap();
+        conn.execute(
+            "INSERT INTO runs (run_id, started_at_ns) VALUES ('r1', 1)",
+            [],
+        )
+        .unwrap();
+        // Same decision and severity; the *older* row has the higher confidence.
+        // If confidence were a sort key it would come first — it must not.
+        for (id, ts, confidence) in [
+            ("high-conf-old", 100u64, 0.99f64),
+            ("low-conf-new", 200, 0.10),
+        ] {
+            conn.execute(
+                "INSERT INTO responsibility_alerts (
+                     alert_id, timestamp_ns, display_profile, decision, severity, confidence,
+                     authority, reasoning, title, summary, action_hint, primary_agent_id,
+                     involved_agents_json, engine_section_json, timeline_json, graph_metrics_json,
+                     phase, provisional_ref, run_id)
+                 VALUES (?1, ?2, 'UnsafeByEngine', 'Uncertain', 'Warning', ?3,
+                     'Supporting', '', '', '', NULL, 'agent-1',
+                     '[]', '{}', '[]', '{}', 'Authoritative { timestamp_ns: 1 }', NULL, 'r1')",
+                rusqlite::params![id, ts, confidence],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let reader = PersistenceReader::open(&path).unwrap();
+        let alerts = reader.get_alerts_by_weight("r1").unwrap();
+        let order: Vec<&str> = alerts.iter().map(|a| a.alert_id.as_str()).collect();
+        assert_eq!(
+            order,
+            vec!["low-conf-new", "high-conf-old"],
+            "confidence must not influence the order"
+        );
+    }
+
+    /// Replay parity needs *authoritative* evidence, and capture must therefore
+    /// upgrade it (ADR-0095).
+    ///
+    /// Measured 2026-11-23 on a fresh capture: `correlation_evidence` held 10,000
+    /// rows, **all `Provisional`**, while claims and alerts had been upgraded to
+    /// `Authoritative`. `get_authoritative_evidence` filters on
+    /// `phase LIKE 'Authoritative%'`, so it always returned nothing and replay's
+    /// evidence-parity check could never pass (`evidence_persisted=0`).
+    ///
+    /// The writer already has `ON CONFLICT DO UPDATE SET phase=excluded.phase`, so
+    /// a second write with the authoritative phase upgrades in place. This test
+    /// pins that the reader then sees it.
+    #[test]
+    fn authoritative_evidence_is_readable_after_an_upgrade_write() {
+        let (_dir, path) = setup_db();
+        let conn = open_responsibility_db(&path).unwrap();
+        conn.execute(
+            "INSERT INTO runs (run_id, started_at_ns) VALUES ('r1', 1)",
+            [],
+        )
+        .unwrap();
+        // The evidence row references an intent and an action; this test is about
+        // the phase upgrade, so skip the foreign-key setup.
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        let insert = |phase: &str| {
+            conn.execute(
+                "INSERT INTO correlation_evidence
+                 (evidence_id, intent_id, action_id, match_level, confidence, matched_fields_json,
+                  derivation_mode, phase, timestamp_ns, run_id)
+                 VALUES ('e1', 'i1', 'a1', 'ProcessLineage', 0.45, '{}', 'Aggregated', ?1, 2, 'r1')
+                 ON CONFLICT(run_id,evidence_id) DO UPDATE SET
+                 match_level=excluded.match_level, confidence=excluded.confidence,
+                 matched_fields_json=excluded.matched_fields_json,
+                 derivation_mode=excluded.derivation_mode, phase=excluded.phase",
+                rusqlite::params![phase],
+            )
+            .unwrap();
+        };
+        insert("Provisional { timestamp_ns: 1 }");
+        drop(conn);
+
+        let reader = PersistenceReader::open(&path).unwrap();
+        assert!(
+            reader.get_authoritative_evidence("r1").unwrap().is_empty(),
+            "provisional evidence must not be reported as authoritative"
+        );
+
+        // Phase 2 rewrites the same row with the authoritative phase.
+        let conn = open_responsibility_db(&path).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        conn.execute(
+            "INSERT INTO correlation_evidence
+             (evidence_id, intent_id, action_id, match_level, confidence, matched_fields_json,
+              derivation_mode, phase, timestamp_ns, run_id)
+             VALUES ('e1', 'i1', 'a1', 'ProcessLineage', 0.45, '{}', 'Aggregated',
+                     'Authoritative { timestamp_ns: 2 }', 2, 'r1')
+             ON CONFLICT(run_id,evidence_id) DO UPDATE SET
+             match_level=excluded.match_level, confidence=excluded.confidence,
+             matched_fields_json=excluded.matched_fields_json,
+             derivation_mode=excluded.derivation_mode, phase=excluded.phase",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let reader = PersistenceReader::open(&path).unwrap();
+        let evidence = reader.get_authoritative_evidence("r1").unwrap();
+        assert_eq!(evidence.len(), 1, "the upgraded row must be readable");
+        assert_eq!(evidence[0].evidence_id.as_str(), "e1");
     }
 
     /// ADR-0032 requires a dry-run to report the bytes a run occupies before an

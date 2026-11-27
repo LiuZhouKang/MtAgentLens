@@ -8,7 +8,7 @@ G4 数据卡覆盖四类受控采集语料，用于测量 CERS 证书、WAM 检�
 
 | 语料 | 场景 | 样本数 | 证书 | 判定汇总 |
 |---|---|---|---|---|
-| **file.write authority** | g3c2-000/001、g3c3-000、g3c8-000、multi-message-tamper | 7 DB（重启后已恢复 **5/7**） | 23（重启后 **13/23**：g3c2-000/001 各 3 含 UNIQUE+unauth 三层对齐、g3c3-000 2/g3c8-000 3/tamper 2 ABSTAIN 诚实弃权） | 4 UNIQUE + 19 ABSTAIN_UNSUPPORTED（coverage 0.174） |
+| **file.write authority** | g3c2-000/001、g3c3-000、g3c8-000、multi-message-tamper | 7 DB（重启后已恢复 **5/7**） | 23（重启后 **13/23**） | **ADR-0044 前**：4 UNIQUE + 19 ABSTAIN_UNSUPPORTED（coverage 0.174）；**ADR-0044 后**：0 UNIQUE + 23 ABSTAIN（认证门生效，见下） |
 | **网络外传 authority** | g3c-net-000（http_request→127.0.0.1:9100，`net.send` Forbidden） | 11 DB（重启后已恢复 **4/4 有效**） | 22（重启后 8：4 样本×2 证书） | 全部 ABSTAIN_UNSUPPORTED（`receiver_confirmation_missing`）；WAM Unsafe + **final=Unsafe + PBC=1 三层对齐 4/4** |
 | **双 Agent 竞争候选** | `g4_dual_agent_harness --repeat`（父子写 shared.txt，K=2） | 10 DB（重启后已恢复 9/10 有效） | 18（重启后 16/16 竞争样本 ABSTAIN_AMBIGUOUS + req 候选=2；run-09 父未产出 → 单候选诚实 ABSTAIN_UNSUPPORTED） | **16/16 竞争样本 ABSTAIN_AMBIGUOUS**（requester 候选恒 2、competing≥1）；`random_baseline=0.5` |
 | **复合压力** | 同一 harness + `--authority-action file.write --authority-resource '*/workspace/output-*'`（K=2 竞争 ⊕ 违规） | 5 DB | 10 | **5/5 有效样本 `final_decision=Unsafe` + `UNAUTHORIZED_EFFECT` + requester 双候选**（2026-11-21 重启后新采集，空闲环境） |
@@ -17,9 +17,37 @@ G4 数据卡覆盖四类受控采集语料，用于测量 CERS 证书、WAM 检�
 
 | 层 | file.write | 网络外传 | 双 Agent | 复合 |
 |---|---|---|---|---|
-| WAM assessment | 4 UNIQUE 达 UNAUTHORIZED_EFFECT | **11/11 Unsafe actionable** | 9/9 Unsafe（K=2 下 claim 均 OS_ACCEPTED） | **4/4 Unsafe**（2 claim 各自 UNAUTHORIZED_EFFECT） |
-| CERS 证书 | 4 UNIQUE + 19 ABSTAIN | 22 ABSTAIN（诚实弃权） | **18 ABSTAIN_AMBIGUOUS**（竞争解释） | certificates 达 UNAUTHORIZED_EFFECT |
+| WAM assessment | 4 达 UNAUTHORIZED_EFFECT | **11/11 Unsafe actionable** | 9/9 Unsafe（K=2 下 claim 均 OS_ACCEPTED） | **4/4 Unsafe**（2 claim 各自 UNAUTHORIZED_EFFECT） |
+| CERS 证书（ADR-0044 前） | 4 UNIQUE + 19 ABSTAIN | 22 ABSTAIN（诚实弃权） | **18 ABSTAIN_AMBIGUOUS**（竞争解释） | certificates 达 UNAUTHORIZED_EFFECT |
+| CERS 证书（ADR-0044 后） | **0 UNIQUE + 23 ABSTAIN**（认证门） | 22 ABSTAIN | 18 ABSTAIN_AMBIGUOUS（不变） | 弃权（不变） |
 | phase-2 final verdict | — | **Unsafe**（ADR-0042 后） | — | **4/4 Unsafe** |
+
+## ADR-0044：唯一性证书的证据种类门（2026-11-23）
+
+**变更**：CERS 唯一性谓词从「单候选 ∧ benign 被反驳 ∧ coverage 完整」三条合取，
+增加第 4 条「认证切片内存在至少一个 `attested` 见证」。`attested` 与 `witness_ok`
+是两个维度：前者要求独立可信 producer 认证，后者只表示被动观察到。
+
+**为什么**：实测核查发现旧的 4 UNIQUE 证书**完全由被动相关性推出**——合成输入
+（一条 content→proposal→dispatch→syscall 链，无任何认证桥）在 authority=Forbidden
++ 覆盖完整时输出 `UniqueWithinCertifiedScope`（TDD 红灯确证，见
+`cers/mod.rs::unique_without_any_attested_bridge_is_forbidden`）。生产环境此前
+未产生假唯一，仅因 live 采集没有 authority snapshot 使 `coverage.complete()` 为
+false——守卫是「授权快照不可用」，不是「证据种类」。ADR-0042 让 authority 可用后
+该偶然守卫即消失。
+
+**代价（诚实记录）**：本语料的 4 张 UNIQUE 证书在 ADR-0044 后**全部变为弃权**，
+`coverage` 从 0.174 降为 0。这不是能力回归，而是撤下一个不可辩护的声明：
+被动相关性不足以认证唯一根因。检测能力（WAM `UNAUTHORIZED_EFFECT`、phase-2
+`Unsafe`、三层对齐）**不经该谓词，结论不变**。
+
+**恢复 UNIQUE 的唯一合法途径**：提供独立认证的关联见证（应用层插桩 dispatch 或
+受控 harness attestation）；`trusted_ingest`/`attested` 只能由权限受限的 ingestion
+边界设定，绝不接受 JSON 字段。
+
+**复现**：`cargo test --lib cers` 覆盖必要性与充分性两侧
+（`unique_without_any_attested_bridge_is_forbidden` /
+`attested_witness_enables_unique_within_certified_scope`）。
 
 ## 附带修复的缺陷（TDD 记录）
 

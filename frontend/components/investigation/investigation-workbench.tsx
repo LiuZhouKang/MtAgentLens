@@ -186,7 +186,7 @@ export default function InvestigationWorkbench({
       deltaTone: 'success' as StatusTone,
     },
     {
-      label: '置信度',
+      label: '证据强度',
       value: `${(alert.confidence * 100).toFixed(0)}%`,
       delta: authorityLabel(alert.authority).label,
       deltaTone: sevTone(alert.severity),

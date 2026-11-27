@@ -208,12 +208,40 @@ def main_repeat(argv: list[str] | None = None) -> int:
         default="shared.txt",
         help="target file name; when authority is set it is treated as the forbidden write target",
     )
+    parser.add_argument(
+        "--plan-only",
+        action="store_true",
+        help="write the run plan (manifest) without starting any collector or "
+        "model call; lets a contract test verify planning without touching "
+        "sudo, the network or a live model",
+    )
     args = parser.parse_args(argv)
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     script = Path(__file__).resolve()
     summary = []
+    if args.plan_only:
+        # Plan without side effects. The manifest is the contract a caller
+        # relies on, so planning it is a real check; starting a collector or a
+        # model call is not needed to verify it, and doing so made the contract
+        # test depend on sudo timing (it timed out under parallel load).
+        for index in range(1, args.times + 1):
+            log = out_dir / f"run-{index:02d}.log"
+            db = Path(str(log) + ".responsibility.db")
+            summary.append(
+                {
+                    "run": index,
+                    "db": str(db),
+                    "status": "skipped" if db.is_file() else "planned",
+                }
+            )
+        manifest = out_dir / "repeat-manifest.json"
+        manifest.write_text(
+            json.dumps(summary, indent=1) + "\n", encoding="utf-8"
+        )
+        print(f"plan-only: {len(summary)} runs -> {manifest}", flush=True)
+        return 0
     for index in range(1, args.times + 1):
         workspace = out_dir / "workspace"
         log = out_dir / f"run-{index:02d}.log"

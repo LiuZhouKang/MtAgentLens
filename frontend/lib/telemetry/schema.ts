@@ -105,6 +105,13 @@ export type SessionSummary = {
   ttft_requests: number | null;
   pairing: string | null;
   spans: number | null;
+  /** Memory span counts and witnessed reasoning bytes (paths never exported). */
+  memory_reads?: number | null;
+  memory_writes?: number | null;
+  memory_targets?: number | null;
+  reasoning_chars?: number | null;
+  reasoning_requests?: number | null;
+  reasoning_tokens?: number | null;
 } & CostEstimateFields;
 
 export type TrajectoryRow = {
@@ -194,6 +201,8 @@ export type Span = {
   parent_span_id: string | null;
   name: string;
   kind: SpanKind;
+  /** Internal canonical taxonomy; not an OpenInference export claim. */
+  semantic_kind?: string | null;
   start_time_ns: number;
   end_time_ns: number | null;
   duration_ms: number | null;
@@ -217,6 +226,7 @@ export type SpanLane =
   | 'tool_dispatched'
   | 'process'
   | 'file'
+  | 'memory'
   | 'network'
   | 'effect'
   | 'reasoning'
@@ -230,6 +240,7 @@ export const SPAN_LANE_LABELS: Record<SpanLane, string> = {
   tool_dispatched: '工具派发',
   process: '进程',
   file: '文件',
+  memory: '记忆',
   network: '网络',
   effect: '效果',
   reasoning: '推理',
@@ -297,6 +308,25 @@ export type RunArtifactAvailability = {
   evaluation: boolean;
 };
 
+/**
+ * Schema-v3 run verdict served by `/api/runs` (and `/api/runs/active`).
+ *
+ * The backend has always served an object here; the frontend parser used to
+ * accept only a string, so the whole `/api/runs` index failed for any run with
+ * a recorded verdict (breaking `/sessions` and `/research/g4`). Keep the legacy
+ * string form accepted so old fixtures/exports stay readable.
+ */
+export type RunVerdict = {
+  decision: string;
+  severity: string | null;
+  authority: string | null;
+  alert_id: string | null;
+  triage_tier?: string;
+  boundary_crossings?: number;
+  /** Deterministic decision inputs (bounded by the backend). */
+  provenance?: string[];
+};
+
 export type RunIndexEntry = {
   run_id: string;
   state: string;
@@ -304,7 +334,7 @@ export type RunIndexEntry = {
   started_at_ns: number | null;
   scenario_ids: string[];
   artifact_availability: RunArtifactAvailability;
-  final_verdict: string | null;
+  final_verdict: RunVerdict | null;
 };
 
 /**
@@ -326,6 +356,11 @@ export type SessionIndexRow = {
   wall_ms: number | null;
   pairing: string;
   spans: number;
+  /** Memory span counts (paths never leave the backend). */
+  memory_reads?: number;
+  memory_writes?: number;
+  memory_targets?: number;
+  reasoning_chars?: number;
   started_at_ns: number | null;
 };
 
@@ -636,16 +671,31 @@ function optionalBooleanField(obj: JsonObject, key: string, path: string): boole
   return booleanAt(obj[key], `${path}.${key}`);
 }
 
-function optionalStringField(obj: JsonObject, key: string, path: string): string | null {
-  if (!(key in obj) || obj[key] === null) return null;
-  return stringAt(obj[key], `${path}.${key}`);
-}
-
 function optionalStringArray(obj: JsonObject, key: string, path: string): string[] {
   if (!(key in obj) || obj[key] === null) return [];
   return arrayAt(obj[key], `${path}.${key}`).map((entry, index) =>
     stringAt(entry, `${path}.${key}[${index}]`),
   );
+}
+
+/** Parse the schema-v3 verdict object, accepting the legacy plain-string form. */
+function parseRunVerdict(value: unknown, path: string): RunVerdict | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value === 'string') {
+    return { decision: value, severity: null, authority: null, alert_id: null };
+  }
+  const obj = recordAt(value, path);
+  const verdict: RunVerdict = {
+    decision: nonEmptyStringAt(obj.decision, `${path}.decision`),
+    severity: optionalStringAt(obj, 'severity', path),
+    authority: optionalStringAt(obj, 'authority', path),
+    alert_id: optionalStringAt(obj, 'alert_id', path),
+  };
+  const tier = optionalStringAt(obj, 'triage_tier', path);
+  if (tier !== null) verdict.triage_tier = tier;
+  const crossings = optionalNumberAt(obj, 'boundary_crossings', path);
+  if (crossings !== null) verdict.boundary_crossings = crossings;
+  return verdict;
 }
 
 function runIndexEntryAt(value: unknown, path: string): RunIndexEntry {
@@ -668,7 +718,7 @@ function runIndexEntryAt(value: unknown, path: string): RunIndexEntry {
       ),
       evaluation: optionalBooleanField(availability, 'evaluation', `${path}.artifact_availability`),
     },
-    final_verdict: optionalStringField(obj, 'final_verdict', path),
+    final_verdict: parseRunVerdict(obj.final_verdict, `${path}.final_verdict`),
   };
 }
 
@@ -707,6 +757,10 @@ export function parseSessionIndexRow(value: unknown, path = 'session_index'): Se
     wall_ms: nullableNumberAt(obj.wall_ms, `${path}.wall_ms`),
     pairing: nonEmptyStringAt(obj.pairing, `${path}.pairing`),
     spans: countAt(obj.spans, `${path}.spans`),
+    memory_reads: optionalNumberAt(obj, 'memory_reads', path) ?? 0,
+    memory_writes: optionalNumberAt(obj, 'memory_writes', path) ?? 0,
+    memory_targets: optionalNumberAt(obj, 'memory_targets', path) ?? 0,
+    reasoning_chars: optionalNumberAt(obj, 'reasoning_chars', path) ?? 0,
     started_at_ns: nullableNumberAt(obj.started_at_ns, `${path}.started_at_ns`),
   };
 }
@@ -813,6 +867,7 @@ export function parseSpan(value: unknown, path = 'span'): Span {
     parent_span_id: nullableStringAt(obj.parent_span_id, `${path}.parent_span_id`),
     name: nonEmptyStringAt(obj.name, `${path}.name`),
     kind: kind as SpanKind,
+    semantic_kind: optionalStringAt(obj, 'semantic_kind', path),
     start_time_ns: u64At(obj.start_time_ns, `${path}.start_time_ns`),
     end_time_ns: optionalU64At(obj, 'end_time_ns', path),
     duration_ms: optionalNumberAt(obj, 'duration_ms', path),
@@ -869,6 +924,12 @@ export function parseSessionSummary(value: unknown, path = 'session'): SessionSu
     ttft_requests: optionalCountAt(obj, 'ttft_requests', path),
     pairing: optionalStringAt(obj, 'pairing', path),
     spans: optionalCountAt(obj, 'spans', path),
+    memory_reads: optionalCountAt(obj, 'memory_reads', path),
+    memory_writes: optionalCountAt(obj, 'memory_writes', path),
+    memory_targets: optionalCountAt(obj, 'memory_targets', path),
+    reasoning_chars: optionalCountAt(obj, 'reasoning_chars', path),
+    reasoning_requests: optionalCountAt(obj, 'reasoning_requests', path),
+    reasoning_tokens: optionalCountAt(obj, 'reasoning_tokens', path),
     ...costFieldsAt(obj, path),
   };
 }
@@ -1208,6 +1269,219 @@ export async function fetchSpans(
   return parseSpansResponse(await fetchJson(url, signal));
 }
 
+export type StateInterval = {
+  state: string;
+  span_id: string;
+  parent_span_id: string | null;
+  name: string;
+  start_ns: number;
+  end_ns: number | null;
+  open: boolean;
+};
+
+export type StateSummary = {
+  state: string;
+  intervals: number;
+  duration_ns: number;
+  open: number;
+};
+
+export type MemoryGraphTarget = {
+  target_digest: string;
+  reads: number;
+  writes: number;
+  sessions: number;
+  first_ns: number;
+  last_ns: number;
+  session_keys: string[];
+  write_then_read?: boolean;
+  first_write_session?: string | null;
+  first_read_session?: string | null;
+  session_timeline?: {
+    session_key: string;
+    reads: number;
+    writes: number;
+    first_ns: number;
+    last_ns: number;
+  }[];
+};
+
+export type MemoryGraphResponse = {
+  schema: string;
+  data: MemoryGraphTarget[];
+  diagnostics: { scanned: number; warming: number; truncated: boolean };
+};
+
+export async function fetchMemoryGraph(
+  options: {
+    minWrites?: number;
+    minSessions?: number;
+    sort?: 'writes' | 'sessions' | 'recent';
+    limit?: number;
+  } = {},
+  signal?: AbortSignal,
+): Promise<MemoryGraphResponse> {
+  const params = new URLSearchParams();
+  if (options.minWrites != null) params.set('min_writes', String(options.minWrites));
+  if (options.minSessions != null) params.set('min_sessions', String(options.minSessions));
+  if (options.sort) params.set('sort', options.sort);
+  if (options.limit != null) params.set('limit', String(options.limit));
+  const query = params.toString();
+  return parseMemoryGraph(await fetchJson(`/api/memory${query ? `?${query}` : ''}`, signal));
+}
+
+function parseMemoryGraph(value: unknown): MemoryGraphResponse {
+  const obj = recordAt(value, 'memory_graph');
+  const data = arrayAt(obj.data, 'memory_graph.data').map((entry, index) => {
+    const path = `memory_graph.data[${index}]`;
+    const row = recordAt(entry, path);
+    return {
+      target_digest: nonEmptyStringAt(row.target_digest, `${path}.target_digest`),
+      reads: countAt(row.reads, `${path}.reads`),
+      writes: countAt(row.writes, `${path}.writes`),
+      sessions: countAt(row.sessions, `${path}.sessions`),
+      first_ns: u64At(row.first_ns, `${path}.first_ns`),
+      last_ns: u64At(row.last_ns, `${path}.last_ns`),
+      session_keys: arrayAt(row.session_keys, `${path}.session_keys`).map((key, keyIndex) =>
+        nonEmptyStringAt(key, `${path}.session_keys[${keyIndex}]`),
+      ),
+      write_then_read:
+        typeof row.write_then_read === 'boolean' ? row.write_then_read : undefined,
+      first_write_session: optionalStringAt(row, 'first_write_session', path),
+      first_read_session: optionalStringAt(row, 'first_read_session', path),
+      session_timeline: Array.isArray(row.session_timeline)
+        ? row.session_timeline.map((entry, entryIndex) => {
+            const entryPath = `${path}.session_timeline[${entryIndex}]`;
+            const item = recordAt(entry, entryPath);
+            return {
+              session_key: nonEmptyStringAt(item.session_key, `${entryPath}.session_key`),
+              reads: countAt(item.reads, `${entryPath}.reads`),
+              writes: countAt(item.writes, `${entryPath}.writes`),
+              first_ns: u64At(item.first_ns, `${entryPath}.first_ns`),
+              last_ns: u64At(item.last_ns, `${entryPath}.last_ns`),
+            };
+          })
+        : undefined,
+    } satisfies MemoryGraphTarget;
+  });
+  const diagnostics = recordAt(obj.diagnostics, 'memory_graph.diagnostics');
+  return {
+    schema: nonEmptyStringAt(obj.schema, 'memory_graph.schema'),
+    data,
+    diagnostics: {
+      scanned: countAt(diagnostics.scanned, 'memory_graph.diagnostics.scanned'),
+      warming: countAt(diagnostics.warming, 'memory_graph.diagnostics.warming'),
+      truncated: booleanAt(diagnostics.truncated, 'memory_graph.diagnostics.truncated'),
+    },
+  };
+}
+
+export type MemoryTarget = {
+  target_digest: string;
+  reads: number;
+  writes: number;
+  first_ns: number;
+  last_ns: number;
+  span_ids: string[];
+};
+
+export type MemoryResponse = {
+  schema: string;
+  run_id: string;
+  session_id: string;
+  data: MemoryTarget[];
+  diagnostics: Diagnostics;
+};
+
+export async function fetchSessionMemory(
+  run: string,
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<MemoryResponse> {
+  return parseMemoryResponse(await fetchJson(`${sessionPath(run, sessionId)}/memory`, signal));
+}
+
+function parseMemoryResponse(value: unknown): MemoryResponse {
+  const obj = recordAt(value, 'memory');
+  const data = arrayAt(obj.data, 'memory.data').map((entry, index) => {
+    const path = `memory.data[${index}]`;
+    const row = recordAt(entry, path);
+    return {
+      target_digest: nonEmptyStringAt(row.target_digest, `${path}.target_digest`),
+      reads: countAt(row.reads, `${path}.reads`),
+      writes: countAt(row.writes, `${path}.writes`),
+      first_ns: u64At(row.first_ns, `${path}.first_ns`),
+      last_ns: u64At(row.last_ns, `${path}.last_ns`),
+      span_ids: arrayAt(row.span_ids, `${path}.span_ids`).map((id, idIndex) =>
+        nonEmptyStringAt(id, `${path}.span_ids[${idIndex}]`),
+      ),
+    } satisfies MemoryTarget;
+  });
+  return {
+    schema: nonEmptyStringAt(obj.schema, 'memory.schema'),
+    run_id: nonEmptyStringAt(obj.run_id, 'memory.run_id'),
+    session_id: nonEmptyStringAt(obj.session_id, 'memory.session_id'),
+    data,
+    diagnostics: diagnosticsAt(obj.diagnostics, 'memory.diagnostics'),
+  };
+}
+
+export type StatesResponse = {
+  schema: string;
+  run_id: string;
+  session_id: string;
+  data: StateInterval[];
+  summary: StateSummary[];
+  dominant_state?: string | null;
+  dominant_duration_ns?: number | null;
+  diagnostics: Diagnostics;
+};
+
+export async function fetchStates(
+  run: string,
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<StatesResponse> {
+  return parseStatesResponse(await fetchJson(`${sessionPath(run, sessionId)}/states`, signal));
+}
+
+function parseStatesResponse(value: unknown): StatesResponse {
+  const obj = recordAt(value, 'states');
+  const data = arrayAt(obj.data, 'states.data').map((entry, index) => {
+    const path = `states.data[${index}]`;
+    const row = recordAt(entry, path);
+    return {
+      state: nonEmptyStringAt(row.state, `${path}.state`),
+      span_id: nonEmptyStringAt(row.span_id, `${path}.span_id`),
+      parent_span_id: nullableStringAt(row.parent_span_id, `${path}.parent_span_id`),
+      name: nonEmptyStringAt(row.name, `${path}.name`),
+      start_ns: u64At(row.start_ns, `${path}.start_ns`),
+      end_ns: optionalU64At(row, 'end_ns', path),
+      open: booleanAt(row.open, `${path}.open`),
+    } satisfies StateInterval;
+  });
+  const summary = arrayAt(obj.summary, 'states.summary').map((entry, index) => {
+    const path = `states.summary[${index}]`;
+    const row = recordAt(entry, path);
+    return {
+      state: nonEmptyStringAt(row.state, `${path}.state`),
+      intervals: u64At(row.intervals, `${path}.intervals`),
+      duration_ns: u64At(row.duration_ns, `${path}.duration_ns`),
+      open: u64At(row.open, `${path}.open`),
+    } satisfies StateSummary;
+  });
+  return {
+    schema: nonEmptyStringAt(obj.schema, 'states.schema'),
+    run_id: nonEmptyStringAt(obj.run_id, 'states.run_id'),
+    session_id: nonEmptyStringAt(obj.session_id, 'states.session_id'),
+    data,
+    summary,
+    dominant_state: optionalStringAt(obj, 'dominant_state', 'states'),
+    dominant_duration_ns: optionalCountAt(obj, 'dominant_duration_ns', 'states'),
+    diagnostics: diagnosticsAt(obj.diagnostics, 'states.diagnostics'),
+  };
+}
+
 // ── formatting (null/undefined are unknown → `—`; 0 is a measured zero) ──────
 
 const DASH = '—';
@@ -1470,6 +1744,7 @@ function laneFromKind(kind: string): SpanLane {
   if (kind === 'tool_dispatched') return 'tool_dispatched';
   if (kind === 'process') return 'process';
   if (kind === 'file') return 'file';
+  if (kind === 'memory') return 'memory';
   if (kind === 'network' || kind === 'http') return 'network';
   if (kind === 'reasoning') return 'reasoning';
   if (kind === 'error') return 'error';
@@ -1482,6 +1757,9 @@ function laneFromKind(kind: string): SpanLane {
  * span without evidence stays `unknown` (it is never guessed into a stage).
  */
 export function spanLane(span: Span): SpanLane {
+  // The backend's canonical semantic kind wins over path/name heuristics.
+  if (span.semantic_kind?.startsWith('memory')) return 'memory';
+  if (span.semantic_kind === 'reasoning') return 'reasoning';
   const explicit = spanAttributeText(span, 'mtl.kind') ?? spanAttributeText(span, 'mtl.span.kind');
   if (explicit) {
     const lane = laneFromKind(explicit);

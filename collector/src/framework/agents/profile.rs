@@ -200,6 +200,18 @@ impl std::error::Error for ProfileError {}
 #[derive(Debug)]
 pub struct ProfileSet {
     profiles: Vec<AgentProfile>,
+    /// Lazily compiled executable-match sets (see `executable_index`).
+    executable_index: OnceLock<ExecutableIndex>,
+}
+
+#[derive(Debug, Default)]
+struct ExecutableIndex {
+    /// Exact executable basenames from `exe_basename` rules.
+    basenames: HashSet<String>,
+    /// The same basenames, matched as `name-*` / `name_*` variants.
+    basename_prefixes: HashSet<String>,
+    /// Substrings from `exe_path_contains` rules.
+    path_fragments: HashSet<String>,
 }
 
 impl ProfileSet {
@@ -253,6 +265,7 @@ impl ProfileSet {
 
         Ok(Self {
             profiles: raw.profiles,
+            executable_index: OnceLock::new(),
         })
     }
 
@@ -263,6 +276,64 @@ impl ProfileSet {
         SET.get_or_init(|| {
             Self::from_json(include_str!("profiles.json"))
                 .expect("embedded agent profile catalog must stay valid")
+        })
+    }
+
+    /// True when an executable path matches a reviewed profile's executable
+    /// rules (path contains / basename). `comm` is intentionally not used:
+    /// custom-named agent binaries (benchmark symlinks, renamed CLIs) are still
+    /// the same product, and the executable fact is stronger than comm.
+    pub fn matches_executable(&self, path: &str) -> bool {
+        if path.is_empty() {
+            return false;
+        }
+        let index = self.executable_index();
+        let basename = path.rsplit('/').next().filter(|name| !name.is_empty());
+        if let Some(name) = basename {
+            // Exact basenames first: the common case is a direct hit.
+            if index.basenames.contains(name) {
+                return true;
+            }
+            // Variant basenames (`claude-a2`, `claude_helper`) match their
+            // reviewed prefix. Checked without allocating a format string per
+            // rule: this runs on every spawn and profiled at 2.5% of CPU.
+            for prefix in &index.basename_prefixes {
+                if let Some(rest) = name.strip_prefix(prefix.as_str()) {
+                    if rest.starts_with('-') || rest.starts_with('_') {
+                        return true;
+                    }
+                }
+            }
+        }
+        index
+            .path_fragments
+            .iter()
+            .any(|frag| path.contains(frag.as_str()))
+    }
+
+    /// Precompiled executable-match sets.
+    ///
+    /// Built once from the static catalog: the previous implementation walked
+    /// every profile and every rule per call and allocated a `format!` string
+    /// for each basename rule.
+    fn executable_index(&self) -> &ExecutableIndex {
+        self.executable_index.get_or_init(|| {
+            let mut index = ExecutableIndex::default();
+            for profile in &self.profiles {
+                for rule in &profile.match_rules {
+                    match rule.kind {
+                        MatchKind::ExePathContains => {
+                            index.path_fragments.insert(rule.value.clone());
+                        }
+                        MatchKind::ExeBasename => {
+                            index.basenames.insert(rule.value.clone());
+                            index.basename_prefixes.insert(rule.value.clone());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            index
         })
     }
 

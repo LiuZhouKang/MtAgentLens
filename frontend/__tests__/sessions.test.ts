@@ -622,6 +622,13 @@ describe('span lane derivation (presentation only, witness first)', () => {
     expect(spanLane(withAttrs([SPAN_ATTR('mtl.kind', { stringValue: 'file' })]))).toBe('file');
   });
 
+  it('uses the backend semantic kind for memory before path heuristics', () => {
+    const span = withAttrs([SPAN_ATTR('mtl.effect.kind', { stringValue: 'file' })]);
+    expect(spanLane({ ...span, semantic_kind: 'memory' })).toBe('memory');
+    expect(spanLane({ ...span, semantic_kind: 'memory_read' })).toBe('memory');
+    expect(spanLane({ ...span, semantic_kind: 'memory_write' })).toBe('memory');
+  });
+
   it('falls back to mtl.effect.kind and gen_ai.operation.name', () => {
     expect(spanLane(withAttrs([SPAN_ATTR('mtl.effect.kind', { stringValue: 'network' })]))).toBe(
       'network',
@@ -699,6 +706,18 @@ describe('duration unknown vs measured zero', () => {
     const timeline = buildDeckTimeline(session(), [closedSpan], []);
     expect(timeline.entries[0].durationMs).toBe(2_400);
     expect(timeline.entries[0].open).toBe(false);
+  });
+
+  it('filters entries by state lane while keeping the full window', () => {
+    const timeline = buildDeckTimeline(
+      session(),
+      [closedSpan, pointSpan, openSpan],
+      [],
+      null,
+      'tool',
+    );
+    expect(timeline.entries.map((entry) => entry.spanId)).toEqual(['point']);
+    expect(timeline.windowStartNs).toBe(closedSpan.start_time_ns);
   });
 
   it('flags unknown durations for Agent Prism and leaves closed spans measured', () => {
@@ -940,7 +959,7 @@ function archivedRun(runId: string, events: boolean, startedAt: number): RunInde
     run_status: 'completed',
     started_at_ns: startedAt,
     artifact_availability: { ...RUN.artifact_availability, events },
-    final_verdict: 'ok',
+    final_verdict: { decision: 'ok', severity: null, authority: null, alert_id: null },
   };
 }
 
@@ -978,6 +997,41 @@ describe('run index / global sessions parsers (P0 API)', () => {
       /runs\[0\]\.run_id/,
     );
     expect(() => parseRunsIndex('nope')).toThrow(/runs/);
+  });
+
+  it('parses the schema-v3 final_verdict object served by /api/runs', () => {
+    const parsed = parseRunsIndex([
+      {
+        ...RUN,
+        state: 'final',
+        final_verdict: {
+          decision: 'Uncertain',
+          severity: 'Warning',
+          authority: 'Unavailable',
+          alert_id: null,
+          triage_tier: 'low',
+          boundary_crossings: 4,
+        },
+      },
+    ]);
+    expect(parsed[0].final_verdict).toEqual({
+      decision: 'Uncertain',
+      severity: 'Warning',
+      authority: 'Unavailable',
+      alert_id: null,
+      triage_tier: 'low',
+      boundary_crossings: 4,
+    });
+  });
+
+  it('accepts the legacy string final_verdict form', () => {
+    const parsed = parseRunsIndex([{ ...RUN, final_verdict: 'ok' }]);
+    expect(parsed[0].final_verdict).toEqual({
+      decision: 'ok',
+      severity: null,
+      authority: null,
+      alert_id: null,
+    });
   });
 
   it('parses /api/runs/active (null and wrapped data)', () => {

@@ -220,8 +220,18 @@ impl SignalSnapshot {
             .map(|(process_id, _)| *process_id)
     }
 
-    /// Newest incarnation of `pid` that had already started by `at_ns`.
+    /// Number of distinct incarnations recorded for a bare `pid`.
     ///
+    /// A timestamp-free event identifies an instance only when this is 0 or 1.
+    /// Above that the pid was reused and no generation can be proven from the
+    /// event alone, so callers must keep the unresolved id.
+    pub fn pid_generation_count(&self, pid: u32) -> usize {
+        self.processes
+            .range(ProcessId::new(pid, 0)..=ProcessId::new(pid, u64::MAX))
+            .count()
+    }
+
+    /// Newest incarnation of `pid` that had already started by `at_ns`.
     /// This is the time-aware counterpart of [`Self::latest_process_id`]. A
     /// bare-pid event carries no start time, so resolving it to the *newest*
     /// incarnation is wrong whenever the pid was reused: an event observed
@@ -384,14 +394,13 @@ impl SignalSnapshot {
                 Some(&p) => p,
                 None => {
                     // Parent EXEC event was missed (e.g. BPF probe startup
-                    // window).  The placeholder was created by observe_exec()
-                    // with the child's ppid.  If the parent appears as a
-                    // VALUE anywhere in parent_map (i.e. some captured child
-                    // references it), it is part of the agent's process tree
-                    // — BPF only captures processes in the filtered tree.
-                    if self.parent_map.values().any(|v| v.pid == current.pid) {
-                        return true;
-                    }
+                    // window). A process appearing as some other child's parent
+                    // does not prove that it is an agent, and it certainly does
+                    // not prove a path from this process to an agent: the old
+                    // `parent_map.values()` scan answered the ancestry question
+                    // from *another* tree's parent pointers. Only a positively
+                    // identified process on this chain can establish agent
+                    // ancestry; otherwise ownership stays unresolved.
                     return false;
                 }
             };
@@ -455,6 +464,35 @@ impl SignalSnapshot {
         self.tls_to_process.get(tls_session).copied()
     }
 
+    /// Whether `process_id` was observed as a participant of `tls_session`.
+    ///
+    /// `tls_to_process` is a last-writer index: a shared TLS socket has several
+    /// observed participants while only the newest one is recorded as owner.
+    /// Asking that index "did this process use this session" answers `false`
+    /// for every earlier participant and silently drops their evidence from
+    /// identity resolution and boundary checks.
+    pub fn is_tls_participant(&self, tls_session: &TlsSessionId, process_id: ProcessId) -> bool {
+        self.tls_participants
+            .get(tls_session)
+            .is_some_and(|participants| participants.contains(&process_id))
+    }
+
+    /// Every TLS session `process_id` was observed on, owner or not.
+    ///
+    /// The owner-borrowing [`Self::tls_sessions_for_process`] stays the hot-path
+    /// query. This one allocates and is for callers that must not lose an
+    /// earlier participant's evidence.
+    pub fn tls_sessions_participated_by(&self, process_id: ProcessId) -> Vec<TlsSessionId> {
+        let mut sessions: Vec<TlsSessionId> = self
+            .tls_participants
+            .iter()
+            .filter(|(_, participants)| participants.contains(&process_id))
+            .map(|(session, _)| session.clone())
+            .collect();
+        sessions.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+        sessions
+    }
+
     // ── Message queries ────────────────────────────────────────────
 
     /// All messages associated with a process.
@@ -465,8 +503,24 @@ impl SignalSnapshot {
         let mut seen: HashSet<&str> = HashSet::new();
         let mut result = Vec::new();
 
-        // 1. Messages from TLS sessions owned by this process
+        // 1. Messages from TLS sessions this process is the *only* participant of.
+        //
+        // `tls_to_process` keeps a last-writer owner for compatibility, but that
+        // owner is not per-message provenance: two processes can share one TLS
+        // socket and each emit directly observed messages. Projecting every
+        // session message onto the current owner handed the first process's
+        // message to the second. A shared session therefore contributes nothing
+        // here; the direct process binding below stays the captured fact.
         for tls_session in self.tls_sessions_for_process(process_id) {
+            let unique_owner = self
+                .tls_participants
+                .get(tls_session)
+                .is_none_or(|participants| {
+                    participants.len() == 1 && participants[0] == process_id
+                });
+            if !unique_owner {
+                continue;
+            }
             if let Some(msgs) = self.tls_to_messages.get(tls_session) {
                 for m in msgs {
                     if seen.insert(m.as_str()) {
@@ -814,6 +868,56 @@ mod ancestry_gap_tests {
                 lost_event_count: 0,
             },
         }
+    }
+
+    /// A missing parent edge must not connect two independent process trees.
+    ///
+    /// The removed fallback scanned `parent_map` for a pid that appears as some
+    /// other child's parent and answered the ancestor question from it. With two
+    /// unrelated trees that turned "we never observed this parent" into a
+    /// positive descendant claim, which is fabricated evidence.
+    #[test]
+    fn missing_parent_edge_does_not_connect_unrelated_trees() {
+        let root_a = pid(100, 10);
+        let child_a = pid(101, 11);
+        let root_b = pid(200, 20);
+        let child_b = pid(201, 21);
+
+        let mut parent_map = HashMap::new();
+        parent_map.insert(child_a, root_a);
+        parent_map.insert(child_b, root_b);
+        let snap = snapshot_with(parent_map);
+
+        assert!(snap.is_descendant_or_same(child_a, root_a));
+        assert!(snap.is_descendant_or_same(child_b, root_b));
+        // Cross-tree claims are unproven, never true.
+        assert!(!snap.is_descendant_or_same(child_a, root_b));
+        assert!(!snap.is_descendant_or_same(child_b, root_a));
+        // The same must hold for the two callers that gate correlation on
+        // ancestry: neither cross-process intent/action pairing nor agent
+        // ownership may be inferred across the gap.
+        assert!(!snap.can_correlate(root_b, child_a));
+        assert!(!snap.can_correlate(root_a, child_b));
+        assert!(!snap.has_agent_ancestry(child_a));
+        assert!(!snap.has_agent_ancestry(child_b));
+    }
+
+    /// A node whose own parent edge is missing cannot reach the other tree's root
+    /// just because some unrelated child references it as a parent.
+    #[test]
+    fn unobserved_parent_edge_stays_unresolved() {
+        let orphan = pid(300, 30);
+        let other_root = pid(400, 40);
+        let other_child = pid(401, 41);
+
+        let mut parent_map = HashMap::new();
+        parent_map.insert(other_child, other_root);
+        // `orphan` appears as a parent value elsewhere, but its own parent was
+        // never observed: the walk must stop instead of searching for it.
+        parent_map.insert(pid(302, 32), orphan);
+        let snap = snapshot_with(parent_map);
+
+        assert!(!snap.is_descendant_or_same(orphan, other_root));
     }
 
     /// An agent group spans processes the tree walk alone cannot connect.

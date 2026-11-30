@@ -28,6 +28,7 @@ export default function nextConfig(phase: string): NextConfig {
       ],
     }),
     experimental: {
+      agentUpgrade: 'security',
       optimizePackageImports: ['lucide-react'],
     },
     turbopack: {

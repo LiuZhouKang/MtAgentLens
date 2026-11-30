@@ -1233,6 +1233,10 @@ fn extract_or_default_process_id(event: &Event) -> ProcessId {
 /// newest incarnation is still the best available answer (the pre-existing
 /// behaviour), and the caller keeps the unresolved id when no generation had
 /// started yet.
+///
+/// Every production caller now passes the observation time and uses
+/// [`resolve_process_id_at`]; this variant remains for callers with no
+/// timestamp and for the contract test that pins the newest-generation rule.
 pub fn resolve_process_id(
     pid: ProcessId,
     snapshot: &crate::responsibility::signals::SignalSnapshot,
@@ -1240,10 +1244,14 @@ pub fn resolve_process_id(
     if pid.start_time_ns != 0 {
         return pid;
     }
-    // The snapshot is ordered by (pid, start_time_ns), so the newest
-    // incarnation of this pid is one range query — not a scan of every process
-    // in the graph (which made bare-pid events quadratic on long runs).
-    snapshot.latest_process_id(pid.pid).unwrap_or(pid)
+    // A bare pid identifies an instance only while exactly one generation is
+    // known. After PID reuse the newest generation is a guess, not a proven
+    // owner: an event with no timestamp could belong to any of them, so keep
+    // the unresolved id instead of handing it to an arbitrary incarnation.
+    match snapshot.pid_generation_count(pid.pid) {
+        0 | 1 => snapshot.latest_process_id(pid.pid).unwrap_or(pid),
+        _ => pid,
+    }
 }
 
 /// Time-aware [`resolve_process_id`]: prefer the incarnation alive at `at_ns`.
@@ -1874,34 +1882,53 @@ mod tests {
     }
 
     #[test]
-    fn bare_pid_resolves_to_newest_incarnation_and_full_ids_pass_through() {
+    fn bare_pid_resolves_only_when_one_generation_is_known() {
         let mut graph = SignalGraph::new();
-        for start in [7u64, 9] {
-            graph.observe_exec(
-                ProcessId::new(4242, start),
-                ProcessId::new(1, 0),
-                ProcessExecInfo {
-                    comm: "claude".into(),
-                    ..Default::default()
-                },
-                None,
-                start,
-            );
-        }
-        let snapshot = graph.snapshot();
-
-        assert_eq!(
-            resolve_process_id(ProcessId::new(4242, 0), &snapshot),
-            ProcessId::new(4242, 9)
+        // One generation: the bare pid has exactly one possible owner.
+        graph.observe_exec(
+            ProcessId::new(4242, 7),
+            ProcessId::new(1, 0),
+            ProcessExecInfo {
+                comm: "claude".into(),
+                ..Default::default()
+            },
+            None,
+            7,
         );
+        let single = graph.snapshot();
+        assert_eq!(
+            resolve_process_id(ProcessId::new(4242, 0), &single),
+            ProcessId::new(4242, 7)
+        );
+
+        // PID reuse: two generations of the same number. A timestamp-free event
+        // cannot say which one emitted it, so the id stays unresolved instead of
+        // borrowing the newest incarnation (a guess, not a proven owner).
+        graph.observe_exec(
+            ProcessId::new(4242, 9),
+            ProcessId::new(1, 0),
+            ProcessExecInfo {
+                comm: "claude".into(),
+                ..Default::default()
+            },
+            None,
+            9,
+        );
+        let reused = graph.snapshot();
+        assert_eq!(
+            resolve_process_id(ProcessId::new(4242, 0), &reused),
+            ProcessId::new(4242, 0),
+            "a reused pid with no observation time must stay unresolved"
+        );
+
         // An event that already carries the incarnation is never rewritten.
         assert_eq!(
-            resolve_process_id(ProcessId::new(4242, 7), &snapshot),
+            resolve_process_id(ProcessId::new(4242, 7), &reused),
             ProcessId::new(4242, 7)
         );
         // An unknown pid keeps the unresolved id instead of inventing one.
         assert_eq!(
-            resolve_process_id(ProcessId::new(9999, 0), &snapshot),
+            resolve_process_id(ProcessId::new(9999, 0), &reused),
             ProcessId::new(9999, 0)
         );
     }

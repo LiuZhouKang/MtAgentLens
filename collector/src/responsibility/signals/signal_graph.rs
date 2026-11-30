@@ -1134,6 +1134,59 @@ impl Default for SignalGraph {
 mod tests {
     use super::*;
 
+    #[test]
+    fn shared_tls_session_stays_visible_to_every_observed_participant() {
+        let mut graph = SignalGraph::new();
+        let parent = pid(300, 30);
+        let child = pid(301, 31);
+        let shared = tls("shared-socket");
+        graph.observe_tls(parent, shared.clone(), 100);
+        graph.observe_tls(child, shared.clone(), 200);
+        let snapshot = graph.snapshot();
+
+        // Ownership stays last-writer (see
+        // `tls_reverse_index_tracks_owner_and_moves_on_collision`): the owner
+        // index answers "who owns it now", not "who was seen on it".
+        assert_eq!(snapshot.process_for_tls(&shared), Some(child));
+        assert!(snapshot.tls_sessions_for_process(parent).is_empty());
+
+        // Both participants stay visible through the participant view, so a
+        // shared socket does not erase the earlier process's evidence.
+        assert!(snapshot.is_tls_participant(&shared, parent));
+        assert!(snapshot.is_tls_participant(&shared, child));
+        assert_eq!(
+            snapshot.tls_sessions_participated_by(parent),
+            vec![shared.clone()]
+        );
+        assert_eq!(snapshot.tls_sessions_participated_by(child), vec![shared]);
+    }
+
+    #[test]
+    fn shared_tls_collision_does_not_project_messages_to_latest_owner() {
+        let mut g = SignalGraph::new();
+        let first = pid(100, 10);
+        let second = pid(200, 20);
+        let session = tls("shared-socket");
+        let first_message = msg("first-message");
+        let second_message = msg("second-message");
+
+        g.observe_tls(first, session.clone(), 100);
+        g.observe_message(first, Some(session.clone()), first_message.clone());
+        g.observe_tls(second, session.clone(), 200);
+        g.observe_message(second, Some(session.clone()), second_message.clone());
+
+        let snapshot = g.snapshot();
+        assert_eq!(snapshot.process_for_tls(&session), Some(second));
+        assert_eq!(
+            snapshot.messages_for_process(first),
+            vec![first_message.clone()]
+        );
+        assert_eq!(
+            snapshot.messages_for_process(second),
+            vec![second_message.clone()]
+        );
+    }
+
     fn pid(id: u32, start: u64) -> ProcessId {
         ProcessId::new(id, start)
     }

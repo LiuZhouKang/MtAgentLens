@@ -466,6 +466,25 @@ else
   bad "structural contract tests failed — see output above"
 fi
 
+# ── Research: evidence-bounded WAM reference contract ───────────────────────
+# `research/wam_reference` is an executable contract, not a production scorer:
+# it rejects unique-attribution claims the evidence cannot support. A missing
+# file must fail here rather than silently skipping the contract.
+note "research gate  evidence-bounded WAM reference"
+if [ ! -s research/wam_reference/model.py ] || [ ! -s research/wam_reference/tests/test_model.py ]; then
+  bad "evidence-bounded WAM reference source or regression tests missing"
+else
+  WAM_OUT=$("$PYTHON" -m unittest discover -s research/wam_reference/tests -p 'test_*.py' 2>&1)
+  WAM_RC=$?
+  printf '%s\n' "$WAM_OUT" > /tmp/verify_wam_reference.log
+  WAM_RAN=$(printf '%s\n' "$WAM_OUT" | sed -nE 's/^Ran ([0-9]+) tests? in .*/\1/p' | tail -1)
+  if [ "$WAM_RC" -eq 0 ] && [ "${WAM_RAN:-0}" -ge 25 ]; then
+    ok "evidence-bounded WAM contracts: ${WAM_RAN} tests"
+  else
+    bad "evidence-bounded WAM gate failed or silently skipped (ran=${WAM_RAN:-0}, rc=$WAM_RC; see /tmp/verify_wam_reference.log)"
+  fi
+fi
+
 note "verification boundary"
 cat <<'EOF'
   · This gate does not establish detection efficacy, browser behavior or kernel loading.

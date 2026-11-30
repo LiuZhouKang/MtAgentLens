@@ -1405,8 +1405,9 @@ impl ResponsibilityRuntime {
                 let snapshot_started = Instant::now();
                 let snapshot = self.signal_graph.snapshot();
                 self.latency.record_snapshot(snapshot_started.elapsed());
-                crate::responsibility::runtime::routing::resolve_process_id(
+                crate::responsibility::runtime::routing::resolve_process_id_at(
                     unqualified_pid,
+                    event.timestamp,
                     &snapshot,
                 )
             };
@@ -1929,8 +1930,9 @@ impl ResponsibilityRuntime {
             // start_time_ns=0. Without this fix, identity resolution and
             // process tree correlation fail because ProcessId(pid,0)
             // never matches ProcessId(pid,real_start).
-            let resolved_id = crate::responsibility::runtime::routing::resolve_process_id(
+            let resolved_id = crate::responsibility::runtime::routing::resolve_process_id_at(
                 ProcessId::new(pid, start_time_ns),
+                event.timestamp,
                 &self.signal_graph.snapshot(),
             );
             let tls_session_id =

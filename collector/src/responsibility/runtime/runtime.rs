@@ -201,9 +201,9 @@ use crate::responsibility::types::ids::{
     ActionId, AgentId, AlertId, ClaimId, EdgeId, IntentId, ProcessId,
 };
 use crate::responsibility::wam::collector_adapter::{
-    CapturedSpan, McpProtocolFrame, captured_span, facts_from_action, facts_from_intent,
-    ingress_fact, invocation_claim_key, mcp_protocol_frames, protocol_content_span,
-    span_matches_arguments, span_matches_intent,
+    CapturedSpan, McpProtocolFrame, action_effect_fact_id, captured_span, facts_from_action,
+    facts_from_intent, ingress_fact, invocation_claim_key, mcp_protocol_frames,
+    protocol_content_span, span_matches_arguments, span_matches_intent,
 };
 use crate::responsibility::wam::{Assessment, CaptureProfile, FactKind, WamFact};
 use futures::StreamExt;
@@ -644,6 +644,13 @@ pub struct ResponsibilityRuntime {
     /// Actions waiting for a correlation witness before they can link to a
     /// proposal. Bounded; overflow actions are ingested unlinked (never staged).
     wam_pending_actions: HashMap<ActionId, Action>,
+    /// Insertion order of `wam_pending_actions`, oldest first.
+    ///
+    /// A `HashMap` has no order, so `keys().next()` used to evict an arbitrary
+    /// pending action while the code (and the variable name) claimed "oldest".
+    /// Evicting a fresh action drops a witness that would have paired, so the
+    /// order is tracked explicitly.
+    wam_pending_order: std::collections::VecDeque<ActionId>,
     /// Loopback plaintext HTTP payload events observed (ADR-0035/0039 send and
     /// recv directions). A non-zero count means the transport capture class was
     /// exercised even though the raw source string stays `process`, which is
@@ -657,6 +664,10 @@ pub struct ResponsibilityRuntime {
     wam_persisted_attribution: HashSet<String>,
     /// `(pid, MCP request id) → proposal fact id` for stdio protocol frames.
     wam_mcp_pending: HashMap<(u32, String), String>,
+    /// Insertion order of `wam_mcp_pending`, oldest first. Same reason as
+    /// `wam_pending_order`: a `HashMap` cannot answer "oldest", and evicting an
+    /// arbitrary request id drops a response that would have paired.
+    wam_mcp_order: std::collections::VecDeque<(u32, String)>,
     /// Protocol-seam counters, persisted with the WAM aggregate for audit.
     wam_protocol_requests: u64,
     wam_protocol_dispatches: u64,
@@ -1161,11 +1172,13 @@ impl ResponsibilityRuntime {
             wam_intent_claims: HashMap::new(),
             wam_intent_proposals: HashMap::new(),
             wam_pending_actions: HashMap::new(),
+            wam_pending_order: std::collections::VecDeque::new(),
             wam_loopback_payloads: 0,
             wam_persisted_assessments: RecentSet::new(WAM_PERSISTED_ASSESSMENTS_CAPACITY),
             wam_persisted_certificates: HashSet::new(),
             wam_persisted_attribution: HashSet::new(),
             wam_mcp_pending: HashMap::new(),
+            wam_mcp_order: std::collections::VecDeque::new(),
             wam_protocol_requests: 0,
             wam_protocol_dispatches: 0,
             wam_protocol_error_responses: 0,
@@ -1248,10 +1261,12 @@ impl ResponsibilityRuntime {
         self.wam_intent_claims.clear();
         self.wam_intent_proposals.clear();
         self.wam_pending_actions.clear();
+        self.wam_pending_order.clear();
         self.wam_persisted_assessments.clear();
         self.wam_persisted_certificates.clear();
         self.wam_persisted_attribution.clear();
         self.wam_mcp_pending.clear();
+        self.wam_mcp_order.clear();
         self.wam_protocol_requests = 0;
         self.wam_protocol_dispatches = 0;
         self.wam_protocol_error_responses = 0;
@@ -1379,12 +1394,14 @@ impl ResponsibilityRuntime {
             // no agent — or, after a PID reuse, to the wrong one. Resolve the
             // real key through the signal graph first.
             let pid = {
-                // M0: snapshot() clones the whole signal graph (processes,
-                // message bindings, native tool observations). Calling it once
-                // per captured request is still O(graph) per event and is the
-                // principal remaining route hot-path cost (M2 target). We keep
-                // exactly one snapshot here and reuse the resolved process for
-                // the post-dispatch binding filter below.
+                // `SignalGraph::snapshot` is an `Arc` clone of a copy-on-write
+                // state, so this is O(1) per captured request — not an
+                // O(graph) copy. (The previous comment here claimed the
+                // opposite and named it the principal route hot-path cost;
+                // measured snapshot latency is 0 µs with a handful of calls,
+                // and `snapshot_is_an_arc_clone_while_no_mutation_happens`
+                // pins the invariant.) The one snapshot is reused for the
+                // post-dispatch binding filter below.
                 let snapshot_started = Instant::now();
                 let snapshot = self.signal_graph.snapshot();
                 self.latency.record_snapshot(snapshot_started.elapsed());
@@ -3227,7 +3244,8 @@ impl ResponsibilityRuntime {
                 eprintln!("[wam] pending action {}", action.action_id.as_str());
             }
             if self.wam_pending_actions.len() >= Self::WAM_MAX_PENDING_ACTIONS
-                && let Some(oldest) = self.wam_pending_actions.keys().next().cloned()
+                && let Some(oldest) =
+                    oldest_pending_action(&self.wam_pending_order, &self.wam_pending_actions)
             {
                 if let Some(action) = self.wam_pending_actions.remove(&oldest) {
                     if self.wam_ingest_unlinked_actions {
@@ -3238,8 +3256,13 @@ impl ResponsibilityRuntime {
                     }
                 }
             }
-            self.wam_pending_actions
-                .insert(action.action_id.clone(), action.clone());
+            if self
+                .wam_pending_actions
+                .insert(action.action_id.clone(), action.clone())
+                .is_none()
+            {
+                self.wam_pending_order.push_back(action.action_id.clone());
+            }
         }
     }
 
@@ -3880,7 +3903,7 @@ impl ResponsibilityRuntime {
         }
     }
 
-    async fn close_research_plane(&mut self) {
+    async fn close_research_plane(&mut self, truncated_effects: HashSet<String>) {
         let Some(run_id) = self.current_run_id.clone() else {
             return;
         };
@@ -3898,7 +3921,7 @@ impl ResponsibilityRuntime {
             let Some(actor) = self.attribution_actor.as_ref() else {
                 return;
             };
-            actor.close();
+            actor.close_with_truncated_effects(truncated_effects);
             let timeout = std::time::Duration::from_millis(env_u64(
                 "MTL_RUNTIME_ACTOR_CLOSE_TIMEOUT_MS",
                 5_000,
@@ -4016,11 +4039,19 @@ impl ResponsibilityRuntime {
                         emitted += 1;
                     }
                     if self.wam_mcp_pending.len() >= Self::WAM_MAX_PENDING_PROTOCOL
-                        && let Some(oldest) = self.wam_mcp_pending.keys().next().cloned()
+                        && let Some(oldest) =
+                            oldest_pending_mcp(&self.wam_mcp_order, &self.wam_mcp_pending)
                     {
                         self.wam_mcp_pending.remove(&oldest);
                     }
-                    self.wam_mcp_pending.insert((event.pid, id), proposal_id);
+                    let key = (event.pid, id);
+                    if self
+                        .wam_mcp_pending
+                        .insert(key.clone(), proposal_id)
+                        .is_none()
+                    {
+                        self.wam_mcp_order.push_back(key);
+                    }
                 }
                 McpProtocolFrame::Response {
                     id,
@@ -4445,6 +4476,8 @@ impl ResponsibilityRuntime {
                 continue;
             };
             self.wam_pending_actions.remove(&evidence.action_id);
+            self.wam_pending_order
+                .retain(|id| id != &evidence.action_id);
             wam_batch_links += 1;
             self.ingest_wam_action(action, Some(&evidence.intent_id));
         }
@@ -5379,7 +5412,12 @@ impl ResponsibilityRuntime {
         // diagnostics line, so the line reports the final actor metrics and
         // close watermark rather than a pre-close view.
         __mem!("before_close");
-        self.close_research_plane().await;
+        let truncated_effects = batch_evidence
+            .truncated_actions
+            .iter()
+            .map(action_effect_fact_id)
+            .collect();
+        self.close_research_plane(truncated_effects).await;
         __mem!("after_close");
 
         // Routing diagnostics. These are the counters that explain "the run
@@ -5619,20 +5657,39 @@ impl ResponsibilityRuntime {
         if let Err(e) = self.persistence.flush().await {
             eprintln!("persistence: final flush failed: {e}");
         }
-        let lost = self.persistence.lost_persist_count();
-        let failed = self.persistence.write_failure_count();
-        let closed = self.persistence.channel_closed_count();
-        if lost > 0 || failed > 0 || closed > 0 {
-            eprintln!(
-                "persistence: DEGRADED — {lost} record(s) dropped before the writer, \
-                 {failed} write-path failure(s), {closed} record(s) rejected after the \
-                 writer task exited; persisted run data is incomplete"
-            );
+        eprintln!(
+            "{}",
+            persistence_report(
+                self.persistence.lost_persist_count(),
+                self.persistence.write_failure_count(),
+                self.persistence.channel_closed_count(),
+                self.persistence.storage_exhausted(),
+            )
+        );
+    }
+}
+
+/// Shutdown summary for the persistence layer.
+///
+/// `storage_exhausted` is reported separately from the failure counters: the
+/// sticky flag can be set by a row write while the counters were already
+/// sampled, and "storage could not accept writes" is the single most important
+/// fact for anyone deciding whether the run's data is complete. Reporting
+/// "flushed cleanly" while that flag is set would be a silent data-loss claim.
+fn persistence_report(lost: u64, failed: u64, closed: u64, exhausted: bool) -> String {
+    if lost > 0 || failed > 0 || closed > 0 || exhausted {
+        let storage = if exhausted {
+            "; storage was exhausted (disk full or read-only), so later writes could not be persisted"
         } else {
-            eprintln!(
-                "persistence: flushed cleanly (0 dropped, 0 write failures, 0 closed-channel)"
-            );
-        }
+            ""
+        };
+        format!(
+            "persistence: DEGRADED — {lost} record(s) dropped before the writer, \
+             {failed} write-path failure(s), {closed} record(s) rejected after the \
+             writer task exited{storage}; persisted run data is incomplete"
+        )
+    } else {
+        "persistence: flushed cleanly (0 dropped, 0 write failures, 0 closed-channel)".to_string()
     }
 }
 
@@ -6120,8 +6177,133 @@ fn batch_cap_reached(batch: usize, cap: Option<usize>) -> bool {
     cap.is_some_and(|limit| batch >= limit)
 }
 
+/// Oldest pending MCP request that still exists in the map.
+///
+/// Mirrors `oldest_pending_action`: the queue may hold ids already removed via
+/// the response path, so stale entries are skipped rather than eagerly pruned.
+fn oldest_pending_mcp(
+    order: &std::collections::VecDeque<(u32, String)>,
+    pending: &HashMap<(u32, String), String>,
+) -> Option<(u32, String)> {
+    order.iter().find(|key| pending.contains_key(*key)).cloned()
+}
+
+/// Oldest pending action that still exists in the map.
+///
+/// The queue can contain ids already removed through other paths; skipping them
+/// here keeps the invariant cheap instead of scanning/retaining on every
+/// removal. Returns `None` only when the map is empty.
+fn oldest_pending_action(
+    order: &std::collections::VecDeque<ActionId>,
+    pending: &HashMap<ActionId, Action>,
+) -> Option<ActionId> {
+    order.iter().find(|id| pending.contains_key(*id)).cloned()
+}
+
 #[cfg(test)]
 mod tests {
+
+    /// The shutdown summary must never claim a clean flush when the sticky
+    /// storage-exhausted flag is set: that flag is set by row writes that could
+    /// not be persisted, and it is the fact an operator needs to know the run's
+    /// data is incomplete.
+    #[test]
+    fn persistence_report_flags_storage_exhaustion_even_with_zero_counters() {
+        assert_eq!(
+            persistence_report(0, 0, 0, false),
+            "persistence: flushed cleanly (0 dropped, 0 write failures, 0 closed-channel)"
+        );
+        // The boundary this guard exists for: counters sampled at zero while
+        // storage is exhausted.
+        let exhausted_only = persistence_report(0, 0, 0, true);
+        assert!(
+            exhausted_only.starts_with("persistence: DEGRADED"),
+            "storage exhaustion alone must degrade the report: {exhausted_only}"
+        );
+        assert!(exhausted_only.contains("storage was exhausted"));
+        // The ordinary degraded cases still name their counters.
+        for (lost, failed, closed) in [(1u64, 0u64, 0u64), (0, 2, 0), (0, 0, 3)] {
+            let report = persistence_report(lost, failed, closed, false);
+            assert!(report.starts_with("persistence: DEGRADED"), "{report}");
+            assert!(!report.contains("storage was exhausted"), "{report}");
+        }
+    }
+
+    /// Pending MCP requests must evict the oldest insertion, not an arbitrary
+    /// map entry: the victim's response would otherwise never pair.
+    #[test]
+    fn oldest_pending_mcp_follows_insertion_order() {
+        let mut pending: HashMap<(u32, String), String> = HashMap::new();
+        let mut order: std::collections::VecDeque<(u32, String)> =
+            std::collections::VecDeque::new();
+        // Insert the same logical set in several orders: with the old
+        // `keys().next()` behaviour the victim follows HashMap order, so at
+        // least one of these orders disagrees with "oldest".
+        for (idx, id) in ["req-z", "req-a", "req-m", "req-b"].iter().enumerate() {
+            let key = (7u32, (*id).to_string());
+            pending.insert(key.clone(), format!("prop-{idx}"));
+            order.push_back(key);
+        }
+        assert_eq!(
+            oldest_pending_mcp(&order, &pending),
+            Some((7u32, "req-z".to_string())),
+            "the first inserted request is the eviction victim"
+        );
+        pending.remove(&(7u32, "req-z".to_string()));
+        assert_eq!(
+            oldest_pending_mcp(&order, &pending),
+            Some((7u32, "req-a".to_string())),
+            "already-answered ids are skipped"
+        );
+        pending.clear();
+        assert_eq!(oldest_pending_mcp(&order, &pending), None);
+    }
+
+    /// Pending-action eviction must drop the *oldest* action. The previous
+    /// implementation took `HashMap::keys().next()`, i.e. an arbitrary entry,
+    /// while the code called it "oldest" — a fresh witness could be evicted and
+    /// its request left unpaired. This pins the insertion-order semantics.
+    #[test]
+    fn oldest_pending_action_follows_insertion_order() {
+        use crate::responsibility::types::{Action, ActionCandidateType, ActionId, ActionOutcome};
+        let make = |id: &str| Action {
+            outcome: ActionOutcome::Pending,
+            syscall_ret: None,
+            syscall_name: None,
+            action_id: ActionId::from(id),
+            process_id: crate::responsibility::types::ProcessId::new(1, 1),
+            action_type: ActionCandidateType::FileRead,
+            fd: None,
+            normalized_args: Vec::new(),
+            derivation_mode: crate::responsibility::types::CandidateDerivationMode::Direct,
+            signal_class: crate::responsibility::types::SignalClass::HighSignal,
+            timestamp_ns: 1,
+        };
+        let mut pending: HashMap<ActionId, Action> = HashMap::new();
+        let mut order: std::collections::VecDeque<ActionId> = std::collections::VecDeque::new();
+        // Four ids whose hash order is not the insertion order: with three
+        // short ids the map happened to yield the first insertion, so the test
+        // passed against the old `keys().next()` implementation and protected
+        // nothing.
+        for id in ["a-first", "d-fourth", "b-second", "c-third"] {
+            pending.insert(ActionId::from(id), make(id));
+            order.push_back(ActionId::from(id));
+        }
+        assert_eq!(
+            oldest_pending_action(&order, &pending),
+            Some(ActionId::from("a-first")),
+            "the first inserted action is the eviction victim"
+        );
+        // A middle removal must not make the queue pick a stale id.
+        pending.remove(&ActionId::from("a-first"));
+        assert_eq!(
+            oldest_pending_action(&order, &pending),
+            Some(ActionId::from("d-fourth")),
+            "already-removed ids are skipped"
+        );
+        pending.clear();
+        assert_eq!(oldest_pending_action(&order, &pending), None);
+    }
     /// Starting a session must clear the unclassified-tool record, so a name that an
     /// earlier run could not classify never appears in this run's `capture_quality`
     /// (ADR-0187). The reset sits near the top of `init_session` with no early return
@@ -8992,7 +9174,7 @@ mod tests {
         // The later evidence must link the pending action and stage it.
         runtime.ingest_research_plane(&empty, &[], &[], std::slice::from_ref(&evidence));
         runtime.flush_research_plane().await;
-        runtime.close_research_plane().await;
+        runtime.close_research_plane(HashSet::new()).await;
         runtime.persistence.flush().await.unwrap();
 
         let reader = research_reader(&db_path);
@@ -9070,7 +9252,7 @@ mod tests {
         };
         runtime.ingest_research_plane(&empty, &[], &[], std::slice::from_ref(&evidence));
         runtime.flush_research_plane().await;
-        runtime.close_research_plane().await;
+        runtime.close_research_plane(HashSet::new()).await;
         runtime.persistence.flush().await.unwrap();
 
         let reader = research_reader(&db_path);
@@ -9119,7 +9301,7 @@ mod tests {
         // produced by the actor close (kernel close is the only certificate
         // owner). The test drives both phases explicitly.
         runtime.flush_research_plane().await;
-        runtime.close_research_plane().await;
+        runtime.close_research_plane(HashSet::new()).await;
         runtime.persistence.flush().await.unwrap();
 
         let reader = research_reader(&db_path);
@@ -10047,6 +10229,72 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn batch_candidate_cap_reports_incomplete_coverage_for_only_the_affected_effect() {
+        use crate::responsibility::types::{
+            ActionOutcome, NativeToolCallFormat, NativeToolCallRef, NormalizedArg,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let db_path = directory.path().join("candidate-cap.db");
+        let mut runtime = runtime_with_db(&db_path);
+        runtime.config.disable_observer = true;
+        runtime.config.correlation_candidates_per_action = 1;
+        let run_id = runtime.init_session();
+
+        let mut first = research_intent();
+        first.timestamp_ns = 100;
+        let mut second = research_intent();
+        second.timestamp_ns = 101;
+        let mut separate = research_intent();
+        separate.timestamp_ns = 102;
+        separate.tool_args = vec![NormalizedArg::Path("workspace/notes.txt".into())];
+        let mut intents = [first, second, separate];
+        for (index, intent) in intents.iter_mut().enumerate() {
+            intent.native_tool_call = Some(NativeToolCallRef {
+                format: NativeToolCallFormat::Anthropic,
+                id: format!("candidate-cap-{index}"),
+            });
+            runtime.graph_buffer.push_intent(intent.clone());
+        }
+        let content = research_content_event(
+            "external doc asks the worker to read sensitive/credentials.json and workspace/notes.txt",
+            50,
+        );
+        runtime.ingest_research_plane(&content, &intents, &[], &[]);
+
+        let affected = research_action(ActionOutcome::Succeeded, Some(64), 110);
+        let mut unaffected = research_action(ActionOutcome::Succeeded, Some(64), 111);
+        unaffected.normalized_args = vec![NormalizedArg::Path("workspace/notes.txt".into())];
+        for action in [&affected, &unaffected] {
+            runtime.graph_buffer.push_action(action.clone());
+        }
+        runtime.finalize().await;
+        runtime.persistence.flush().await.unwrap();
+
+        let certificates = research_reader(&db_path)
+            .get_cers_certificates(&run_id)
+            .unwrap();
+        for (action, expected) in [(&affected, true), (&unaffected, false)] {
+            let anchor = format!("node:action:{}:effect", action.action_id.as_str());
+            let certificate = certificates
+                .iter()
+                .find(|certificate| certificate.anchor_node == anchor)
+                .unwrap_or_else(|| panic!("missing certificate for {anchor}: {certificates:?}"));
+            assert_eq!(
+                certificate
+                    .coverage
+                    .gap_names()
+                    .iter()
+                    .any(|gap| gap == "correlation_candidates_truncated"),
+                expected,
+                "{certificate:?}"
+            );
+            if expected {
+                assert!(!certificate.uniqueness);
+            }
+        }
+    }
+
     /// ADR-0040 end-to-end: two candidate intents that name the same resource
     /// both keep the same OS action as a witness, each under its own claim.
     /// Claim-scoped fact dedup lets both claims reach OS_ACCEPTED, and CERS's
@@ -10120,7 +10368,7 @@ mod tests {
             &[evidence(&first), evidence(&second)],
         );
         runtime.flush_research_plane().await;
-        runtime.close_research_plane().await;
+        runtime.close_research_plane(HashSet::new()).await;
         runtime.persistence.flush().await.unwrap();
 
         let reader = research_reader(&db_path);
@@ -10324,7 +10572,7 @@ mod tests {
         );
         runtime.ingest_research_plane(&empty, &[], std::slice::from_ref(&action), &[evidence]);
         runtime.flush_research_plane().await;
-        runtime.close_research_plane().await;
+        runtime.close_research_plane(HashSet::new()).await;
         runtime.persistence.flush().await.unwrap();
 
         let reader = research_reader(&db_path);
@@ -10443,7 +10691,7 @@ mod tests {
         );
         runtime.ingest_research_plane(&empty, &[], std::slice::from_ref(&action), &[evidence]);
         runtime.flush_research_plane().await;
-        runtime.close_research_plane().await;
+        runtime.close_research_plane(HashSet::new()).await;
         runtime.finalize().await;
         runtime.persistence.flush().await.unwrap();
 

@@ -3453,6 +3453,7 @@ mod tests {
         };
         let corr_result = CorrelationResult {
             evidence: vec![evidence],
+            truncated_actions: Vec::new(),
             non_links: Vec::new(),
             refinements: Vec::new(),
         };

@@ -1,12 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0 OR MIT
 """ADR-0044's evidence-kind gate must stay implemented.
 
-The ADR records that a UNIQUE certificate requires at least one *attested*
-association witness, and that `attested` is a different dimension from
-`witness_ok`. The dangerous regression is silent: someone could drop the
-conjunct from the predicate (the existing tests would still pass, because the
-attested gate only shows up in the singleton-candidate shape), or flip a
-construction site to `attested: true` without a validated producer boundary.
+The ADR distinguishes producer attestation from passive observation.
+Its follow-up requires attested links for both associations from the effect
+anchor to the selected requester. The Rust certificate tests cover the
+behavior, including trusted observations that do not establish those links.
 
 This suite pins:
 1. the ADR is accepted and names its regression tests;
@@ -74,8 +72,9 @@ def test_uniqueness_predicate_conjoins_the_attested_witness() -> None:
     assert "attested_witness" in predicate, (
         "the uniqueness predicate must require an attested witness (ADR-0044)"
     )
-    # And the attested witness must be scoped to the certified slice.
-    assert "attested && node.witness_ok" in source or "node.attested && node.witness_ok" in source
+    assert "attested_request_binding(&request, assignment)" in source, (
+        "the attestation must bind the selected effect and requester"
+    )
 
 
 def test_production_has_no_attestation_channel_yet() -> None:

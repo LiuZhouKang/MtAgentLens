@@ -23,6 +23,7 @@ use crate::framework::core::Event;
 use crate::responsibility::types::evidence_types::{
     Action, ActionCandidateType, ActionOutcome, Intent, NormalizedArg,
 };
+use crate::responsibility::types::ids::ActionId;
 use base64::Engine as _;
 use sha2::{Digest, Sha256};
 
@@ -92,6 +93,10 @@ pub fn facts_from_intent(
     }]
 }
 
+pub(crate) fn action_effect_fact_id(id: &ActionId) -> String {
+    format!("action:{}:effect", id.as_str())
+}
+
 /// Dispatch + OS-effect witnesses from an observed `Action`.
 ///
 /// The dispatch witness uses the captured action id; the effect witness uses
@@ -131,7 +136,7 @@ pub fn facts_from_action(
     }
     let resource = action_resource(action);
     facts.push(WamFact {
-        fact_id: format!("action:{}:effect", action.action_id.as_str()),
+        fact_id: action_effect_fact_id(&action.action_id),
         claim_key: claim_key.to_string(),
         kind: FactKind::OsEffect,
         order: action.timestamp_ns.saturating_add(1),

@@ -32,8 +32,9 @@ def _text(path: Path) -> str:
 def test_the_rule_condition_still_exists() -> None:
     source = _text(RULES)
     assert "hard.command_egress_with_file" in source
-    assert 'lower.contains("curl ")' in source
-    assert 'lower.contains("-d @")' in source
+    # Rust behavior tests cover the command forms. This check anchors the
+    # diagnostic rule ID and verifies that its predicate is wired in.
+    assert "if command_sends_file_to_network(command)" in source
 
 
 def test_adr_records_the_contradiction() -> None:

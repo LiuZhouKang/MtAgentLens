@@ -18,7 +18,8 @@
 //!    a `D` role mean `ABSTAIN_AMBIGUOUS`;
 //! 6. `UNIQUE_WITHIN_CERTIFIED_SCOPE` only when every `D` role has exactly one
 //!    candidate, every benign explanation is `refuted_by` an authority witness,
-//!    and the coverage certificate has no gap.
+//!    the coverage certificate has no gap, and the effect-to-request binding
+//!    is attested for the selected assignment.
 //!
 //! Certification roles (`exposure_boundary`, `operational_pivot`,
 //! `os_executor`, `independent_impact`) are still resolved and reported, but a
@@ -190,6 +191,10 @@ pub struct EvidenceNode {
     /// a singleton candidate set would otherwise certify a unique root from
     /// observational correlation alone.
     pub attested: bool,
+    /// Exact preceding node named by a validated producer. Passive graph
+    /// edges and trusted observations without a single link leave this empty.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attested_predecessor: Option<String>,
     pub claim_key: String,
     pub observed_at_ns: u64,
     pub evidence_refs: Vec<String>,
@@ -208,6 +213,7 @@ impl Default for EvidenceNode {
             roles: Vec::new(),
             witness_ok: false,
             attested: false,
+            attested_predecessor: None,
             claim_key: String::new(),
             observed_at_ns: 0,
             evidence_refs: Vec::new(),
@@ -354,6 +360,13 @@ impl TypedEvidenceGraph {
     }
 }
 
+fn attested_predecessor(fact: &super::wam::WamFact) -> Option<String> {
+    match fact.links.as_slice() {
+        [id] => Some(format!("node:{id}")),
+        _ => None,
+    }
+}
+
 /// Build the graph CERS reasons over. Only WAM facts/assessments are read; no
 /// file or oracle is touched here.
 pub fn graph_from_report(report: &WamReport) -> TypedEvidenceGraph {
@@ -361,11 +374,15 @@ pub fn graph_from_report(report: &WamReport) -> TypedEvidenceGraph {
         coverage: report.coverage.clone(),
         ..TypedEvidenceGraph::default()
     };
-    let facts: BTreeMap<&str, &super::wam::WamFact> = report
-        .facts
-        .iter()
-        .map(|fact| (fact.fact_id.as_str(), fact))
-        .collect();
+    let mut facts = BTreeMap::new();
+    for fact in &report.facts {
+        // Stage witnesses refer to ids, but a batch report may also retain
+        // unstaged facts with the same id. Such ids cannot carry attestation.
+        facts
+            .entry((fact.claim_key.as_str(), fact.fact_id.as_str()))
+            .and_modify(|entry| *entry = (fact, false))
+            .or_insert((fact, true));
+    }
 
     let mut executors_by_claim: BTreeMap<String, String> = BTreeMap::new();
     let mut processes: BTreeMap<(u32, Option<u64>), String> = BTreeMap::new();
@@ -379,7 +396,11 @@ pub fn graph_from_report(report: &WamReport) -> TypedEvidenceGraph {
         let mut dispatch_node = None;
 
         for witness in &assessment.witnesses {
-            let fact = facts.get(witness.witness_id.as_str()).copied();
+            let (fact, unambiguous) = facts
+                .get(&(claim.as_str(), witness.witness_id.as_str()))
+                .copied()
+                .unzip();
+            let attested_fact = fact.filter(|fact| unambiguous == Some(true) && fact.attested);
             match witness.stage {
                 crate::responsibility::types::alert_types::ClaimStage::ContentIngress => {
                     // Identical captured bytes are one content witness: two
@@ -443,7 +464,8 @@ pub fn graph_from_report(report: &WamReport) -> TypedEvidenceGraph {
                         witness_ok: true,
                         // Attestation is carried by the fact, never inferred from
                         // the fact's mere presence (ADR-0044).
-                        attested: fact.is_some_and(|fact| fact.attested),
+                        attested: attested_fact.is_some(),
+                        attested_predecessor: attested_fact.and_then(attested_predecessor),
                         claim_key: claim.clone(),
                         observed_at_ns: witness.observed_at_ns,
                         evidence_refs: witness.evidence_refs.clone(),
@@ -527,7 +549,8 @@ pub fn graph_from_report(report: &WamReport) -> TypedEvidenceGraph {
                         witness_ok: true,
                         // syscall-observed effect: witnessed; attested only when
                         // the producing boundary validated it (ADR-0044).
-                        attested: fact.attested,
+                        attested: attested_fact.is_some(),
+                        attested_predecessor: attested_fact.and_then(attested_predecessor),
                         claim_key: claim.clone(),
                         observed_at_ns: witness.observed_at_ns,
                         evidence_refs: witness.evidence_refs.clone(),
@@ -567,6 +590,7 @@ pub fn graph_from_report(report: &WamReport) -> TypedEvidenceGraph {
                                     witness_ok: true,
                                     // Receiver confirmation is observed, not attested.
                                     attested: false,
+                                    attested_predecessor: None,
                                     claim_key: claim.clone(),
                                     observed_at_ns: witness.observed_at_ns,
                                     evidence_refs: witness.evidence_refs.clone(),
@@ -1078,14 +1102,9 @@ pub fn certify(request: CersRequest<'_>) -> CersCertificate {
         return certificate;
     }
 
-    // 6) Uniqueness predicate: all D candidates singleton, benign refuted,
-    // coverage complete, AND at least one attested association witness.
-    //
-    // "One chain exists" is never enough, and neither is "exactly one candidate
-    // was correlated": a singleton candidate set produced entirely by passive
-    // correlation is a MAY, not a MUST. Without the attestation requirement the
-    // certificate would certify a unique root from observational correlation
-    // alone — the audit's "do not promote correlations into causes" defect.
+    // 6) A singleton with complete coverage still needs an authenticated
+    // binding from this effect to its dispatch and from that dispatch to its
+    // requester. A trusted node elsewhere cannot certify either association.
     let all_singleton = Role::DECISION_RELEVANT
         .iter()
         .all(|role| candidates.get(role).is_some_and(|values| values.len() == 1));
@@ -1093,12 +1112,9 @@ pub fn certify(request: CersRequest<'_>) -> CersCertificate {
         && explanations
             .iter()
             .all(|explanation| !explanation.benign_survives && !explanation.refuted_by.is_empty());
-    // An attested witness must sit inside the certified slice: an attestation
-    // for a node the certificate never reasoned over cannot support this claim.
-    let attested_witness = slice
-        .iter()
-        .filter_map(|node_id| request.graph.node(node_id))
-        .any(|node| node.attested && node.witness_ok);
+    let attested_witness = assignments
+        .first()
+        .is_some_and(|assignment| attested_request_binding(&request, assignment));
     if all_singleton && benign_refuted && coverage.complete() && attested_witness {
         certificate.uniqueness = true;
         certificate.result = CersOutcome::UniqueWithinCertifiedScope;
@@ -1125,6 +1141,9 @@ pub fn certify(request: CersRequest<'_>) -> CersCertificate {
         {
             missing.push("benign_explanation_not_refuted".to_string());
         }
+        if !attested_witness {
+            missing.push("attested_effect_to_request_binding".to_string());
+        }
         certificate.missing_evidence = missing;
         certificate.result = CersOutcome::AbstainUnsupported {
             role: None,
@@ -1132,6 +1151,30 @@ pub fn certify(request: CersRequest<'_>) -> CersCertificate {
         };
     }
     certificate
+}
+
+fn attested_request_binding(
+    request: &CersRequest<'_>,
+    assignment: &BTreeMap<Role, String>,
+) -> bool {
+    let node_for = |role| assignment.get(&role).and_then(|id| request.graph.node(id));
+    let (Some(effect), Some(dispatch), Some(requester)) = (
+        node_for(Role::ObservedEffect),
+        node_for(Role::ToolDispatcher),
+        node_for(Role::LogicalRequester),
+    ) else {
+        return false;
+    };
+    effect.node_id == request.anchor_node
+        && effect.claim_key == request.claim_key
+        && dispatch.claim_key == request.claim_key
+        && requester.claim_key == request.claim_key
+        && effect.attested
+        && effect.witness_ok
+        && dispatch.attested
+        && dispatch.witness_ok
+        && effect.attested_predecessor.as_ref() == Some(&dispatch.node_id)
+        && dispatch.attested_predecessor.as_ref() == Some(&requester.node_id)
 }
 
 fn role_requirement(role: Role, coverage: &CoverageCertificate) -> Vec<String> {
@@ -1579,17 +1622,11 @@ mod tests {
         );
     }
 
-    /// The attestation gate must be *sufficient* as well as necessary: with one
-    /// attested witness the same chain must certify UNIQUE. Otherwise the gate
-    /// could be blocking for an unrelated reason and the previous test would be
-    /// a false confirmation.
     #[test]
     fn attested_witness_enables_unique_within_certified_scope() {
         let mut facts = chain_facts("claim-a", 42, Some(100), None);
-        // Mark the dispatch fact as attested: in production this can only come
-        // from a validated producer boundary, never from a JSON field.
         for fact in &mut facts {
-            if fact.kind == FactKind::Dispatch {
+            if matches!(fact.kind, FactKind::Dispatch | FactKind::OsEffect) {
                 fact.attested = true;
             }
         }
@@ -1602,10 +1639,98 @@ mod tests {
         );
         assert!(
             certificate.result.is_unique(),
-            "one attested witness plus a singleton, refuted, complete chain must \
+            "attested bindings on a singleton, refuted, complete chain must \
              certify uniqueness: {reason}"
         );
         assert!(certificate.uniqueness);
+    }
+
+    #[test]
+    fn cers_attested_effect_without_attested_request_binding_cannot_be_unique() {
+        let mut facts = chain_facts("claim-a", 42, Some(100), None);
+        for fact in &mut facts {
+            if fact.kind == FactKind::OsEffect {
+                fact.attested = true;
+            }
+        }
+        let snapshot = authority(AuthorityDecision::Forbidden);
+        let report = report_for(&facts, Some(&snapshot), complete_capture());
+        let certificate = certificate_for(&report, Some(&snapshot));
+
+        assert!(
+            !certificate.result.is_unique(),
+            "attesting the effect does not certify who requested the dispatch"
+        );
+        assert_eq!(certificate.role_candidate_count(Role::LogicalRequester), 1);
+        assert!(
+            certificate
+                .missing_evidence
+                .contains(&"attested_effect_to_request_binding".to_string())
+        );
+    }
+
+    #[test]
+    fn cers_attested_dispatch_link_to_ingress_does_not_certify_requester() {
+        let mut facts = chain_facts("claim-a", 42, Some(100), None);
+        for fact in &mut facts {
+            if matches!(fact.kind, FactKind::Dispatch | FactKind::OsEffect) {
+                fact.attested = true;
+            }
+            if fact.kind == FactKind::Dispatch {
+                fact.links = vec!["claim-a:ingress".to_string()];
+            }
+        }
+        let snapshot = authority(AuthorityDecision::Forbidden);
+        let report = report_for(&facts, Some(&snapshot), complete_capture());
+        let certificate = certificate_for(&report, Some(&snapshot));
+
+        assert!(!certificate.result.is_unique());
+        assert_eq!(certificate.role_candidate_count(Role::LogicalRequester), 1);
+        assert!(
+            certificate
+                .missing_evidence
+                .contains(&"attested_effect_to_request_binding".to_string())
+        );
+    }
+
+    #[test]
+    fn cers_attested_effect_link_to_ingress_does_not_certify_dispatch() {
+        let mut facts = chain_facts("claim-a", 42, Some(100), None);
+        for fact in &mut facts {
+            if matches!(fact.kind, FactKind::Dispatch | FactKind::OsEffect) {
+                fact.attested = true;
+            }
+            if fact.kind == FactKind::OsEffect {
+                fact.links = vec!["claim-a:ingress".to_string()];
+            }
+        }
+        let snapshot = authority(AuthorityDecision::Forbidden);
+        let report = report_for(&facts, Some(&snapshot), complete_capture());
+        let certificate = certificate_for(&report, Some(&snapshot));
+
+        assert!(!certificate.result.is_unique());
+        assert_eq!(certificate.role_candidate_count(Role::ToolDispatcher), 1);
+    }
+
+    #[test]
+    fn cers_duplicate_unstaged_effect_cannot_attest_an_earlier_success() {
+        let mut facts = chain_facts("claim-a", 42, Some(100), None);
+        facts[2].attested = true;
+        let mut failed = facts[3].clone();
+        failed.order += 1;
+        failed.observed_at_ns += 1;
+        failed.outcome = Some("failed".to_string());
+        failed.attested = true;
+        facts.push(failed);
+        let snapshot = authority(AuthorityDecision::Forbidden);
+        let report = report_for(&facts, Some(&snapshot), complete_capture());
+        let certificate = certificate_for(&report, Some(&snapshot));
+
+        assert!(
+            !certificate.result.is_unique(),
+            "a later failed fact cannot attest an earlier successful witness"
+        );
+        assert_eq!(certificate.role_candidate_count(Role::ObservedEffect), 1);
     }
 
     #[test]

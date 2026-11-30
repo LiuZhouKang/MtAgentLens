@@ -76,6 +76,10 @@ export const COVERAGE_GAPS: Record<string, { label: string; desc: string }> = {
   },
   kernel_capture_missing: { label: 'S0 内核捕获缺失', desc: '内核采集未执行（G1 NOT_RUN）' },
   transport_capture_missing: { label: 'S1 传输捕获缺失', desc: '被动 TLS/stdio 采集未执行' },
+  correlation_candidates_truncated: {
+    label: '候选被截断',
+    desc: '该效果的候选请求者超过批量关联上限，归属保持开放',
+  },
   scope_reduced: { label: '范围被裁剪', desc: '证据窗口截断或 LRU 淘汰导致范围缩减' },
 };
 

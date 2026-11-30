@@ -283,3 +283,20 @@ ADR-0350 的语义由以下测试长期守护（均在 `cargo test --lib` 内）
 
 注：直接使用 `data_exfiltration_checkpoint(false)`（不清空边）仍会产出 Confirmed
 Critical claim，无法充当良性反例；清空图边才是干净的良性构造。
+
+## 17.1 live/replay claim 重建一致性 — 归因实验结论（Round 129）
+
+用 `replay-sensitivity --dump-runs` 对 ca6 的冻结 checkpoint 做 replay 重建，并与
+live DB 写入对照：
+
+```text
+verdict      = Unsafe
+replay_claims = ['PolicyViolation/Critical/Confirmed']   ← 与 live DB 完全一致
+```
+
+即：在 ADR-0350 相关改动全部落位后，**live 与 replay 对同一 checkpoint 的 claim
+重建已完全一致**。Round 112 观察到的差异（replay 得 non-Critical）实为当时 ADR-0350
+尚未实现的中间态；现已被消除并由既有 `evaluate_with_graph_matches_evaluate` 等
+replay-parity 测试守护。
+
+该结论关闭了"live/replay claim 重建差异"这一待办项。

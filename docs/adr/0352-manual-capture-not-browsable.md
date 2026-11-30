@@ -199,3 +199,19 @@ telemetry runtime** 生成，其 tailer 只读取该**单一路径**。
 
 这是**实时路径的实质重构**，不是加一个 fallback 能解决的；需要专门一轮做
 设计 + TDD + 全量回归（含 live tailing 的既有测试）。
+
+### 11.3 实现：sessions/spans tailer 跨段（Round 128）
+
+`TelemetryRuntime::start_with_config` 用共享的 `rotated_segments(path)`（从
+`calls.rs` 提升为 `pub(crate)`）计算段列表（最老→最新）；`tailer_loop` 携带
+`segment_index`，逐段推进：当前段 `offset` 读尽（`offset >= last_len` 且无
+`pending_partial`）后进入下一段并从 byte 0 继续，`TailWindow` 跨段保留实现连续性。
+live 写入只有单段，`segment_index` 恒 0，行为不变（既有 live 测试全部通过）。
+
+单测 `archived_rotated_segments_are_projected_oldest_first`：`.1` 旧段 + 当前文件
+各 1 事件 → `events=2`、`sessions.len()=2`。
+
+门禁：verify 2289 / pytest 3621 / audit 9 / lib 1955 全绿。
+
+**至此 ADR-0352 全部四层闭合**：列表（R118）、裁决（R118）、calls 轮转（R123）、
+sessions/spans 轮转（R128）。任意长度的手工 `record` 捕获都可在 workbench 完整回看。

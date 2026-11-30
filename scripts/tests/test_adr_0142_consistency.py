@@ -31,7 +31,7 @@ def test_the_actor_owns_the_close_sequence() -> None:
     source = _text(RUNTIME)
     start = source.index("async fn close_research_plane")
     body = source[start : start + 2000]
-    assert "actor.close()" in body
+    assert "actor.close" in body
     assert "wait_closed" in body
 
 
@@ -39,7 +39,7 @@ def test_the_ordering_is_unchanged() -> None:
     """The defect is still open; this ADR explains why, it does not fix it."""
     source = _text(RUNTIME)
     checkpoint_line = source.index("wam_assessments: self.frozen_wam_assessments.clone()")
-    close_call = source.index("self.close_research_plane().await;")
+    close_call = source.index("self.close_research_plane(")
     assert checkpoint_line < close_call
 
 

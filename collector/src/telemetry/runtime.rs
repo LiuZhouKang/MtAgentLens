@@ -197,12 +197,17 @@ impl TelemetryRuntime {
         let counters = Arc::clone(&runtime.counters);
         let run_id_owned = runtime.run_id.clone();
         let path_owned = runtime.path.clone();
+        // Archived captures rotate: the observations may already sit in
+        // `<artifact>.1..N`. Read oldest first, then the current file, so the
+        // sessions/spans projection sees the whole run (ADR-0352).
+        let segments = crate::server::calls::rotated_segments(path);
         let thread = std::thread::Builder::new()
             .name(format!("mtl-telemetry-{}", sanitize_thread_name(run_id)))
             .spawn(move || {
                 tailer_loop(
                     &run_id_owned,
                     &path_owned,
+                    segments,
                     config,
                     stop,
                     snapshot,
@@ -330,6 +335,9 @@ struct TailerState {
     pending_partial: bool,
     version: u64,
     started: bool,
+    /// Which rotated segment the incremental offset refers to. Live writers
+    /// have a single segment, so this stays 0 and behaviour is unchanged.
+    segment_index: usize,
 }
 
 impl TailerState {
@@ -353,6 +361,7 @@ impl TailerState {
             pending_partial: false,
             version: 0,
             started: false,
+            segment_index: 0,
         }
     }
 
@@ -404,6 +413,7 @@ impl TailerState {
         // snapshot is never warming, so clear it before the projection is
         // materialized (the batch oracle always has warming=false).
         self.diagnostics.warming = false;
+        finish_window_diagnostics(&mut self.diagnostics, &self.window);
         let events = self.window.slice();
         // `window` is the same retained tail window the batch oracle reads, so
         // the materialized projection is field-identical to `project_events`.
@@ -448,6 +458,7 @@ impl TailerState {
 fn tailer_loop(
     run_id: &str,
     path: &Path,
+    segments: Vec<std::path::PathBuf>,
     config: RuntimeConfig,
     stop: Arc<AtomicBool>,
     snapshot: Arc<RwLock<Option<Arc<ProjectionSnapshot>>>>,
@@ -459,7 +470,31 @@ fn tailer_loop(
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        let added = pump_once(path, &mut state, &config, &counters);
+        // Drain the segments discovered at startup in order, then keep
+        // following the current artifact.
+        let current = if segments.is_empty() {
+            path.to_path_buf()
+        } else {
+            segments[state.segment_index.min(segments.len() - 1)].clone()
+        };
+        let added = pump_once(&current, &mut state, &config, &counters);
+        if state.segment_index + 1 < segments.len()
+            && state.offset >= state.last_len
+            && !state.pending_partial
+        {
+            // This segment is fully consumed: continue with the next one from
+            // byte 0, keeping the retained window for continuity.
+            state.segment_index += 1;
+            state.offset = 0;
+            state.started = false;
+            state.fingerprint = None;
+            state.last_len = 0;
+            state.trailing_committed = false;
+            state.dirty = true;
+            // Drain pre-existing segments before publishing the first view.
+            // A finished segment needs no poll delay before reading the next.
+            continue;
+        }
         let has_snapshot = snapshot
             .read()
             .map(|guard| guard.is_some())
@@ -470,7 +505,10 @@ fn tailer_loop(
         // First snapshot: publish once there is nothing mid-write, or once at
         // least one complete event is available. A file that ends in a partial
         // first line stays warming instead of reporting an empty run.
-        let first_ready = !has_snapshot && (!state.pending_partial || state.window.len() > 0);
+        let caught_up_to_current = state.segment_index + 1 >= segments.len();
+        let first_ready = !has_snapshot
+            && caught_up_to_current
+            && (!state.pending_partial || state.window.len() > 0);
         if state.dirty && (due || first_ready) {
             state.dirty = false;
             state.last_materialize = Some(Instant::now());
@@ -500,7 +538,7 @@ fn tailer_loop(
             .tail_events
             .store(state.window.len() as u64, Ordering::Relaxed);
         counters.window_truncated.store(
-            u64::from(state.diagnostics.window_truncated),
+            u64::from(state.diagnostics.window_truncated || state.window.truncated),
             Ordering::Relaxed,
         );
         let _ = added;
@@ -635,7 +673,6 @@ fn pump_once(
         }
     }
     if added > 0 || state.window.len() > 0 && state.last_materialize.is_none() || rotated {
-        finish_window_diagnostics(&mut state.diagnostics, &state.window);
         state.dirty = true;
     }
     counters
@@ -681,6 +718,21 @@ fn lock_registry() -> std::sync::MutexGuard<'static, Registry> {
     }
 }
 
+/// Pick the least-recently-touched *archived* slot to evict.
+///
+/// The live runtime is never a candidate: it is the artifact being recorded
+/// right now, and evicting it would silently stop a capture mid-run. When the
+/// only slot is `live`, `None` means "grow instead of evicting".
+fn select_eviction_candidate(
+    entries: &std::collections::HashMap<(PathBuf, String), u64>,
+) -> Option<(PathBuf, String)> {
+    entries
+        .iter()
+        .filter(|((_, run_id), _)| run_id != "live")
+        .min_by_key(|(key, touched)| (**touched, *key))
+        .map(|(key, _)| key.clone())
+}
+
 /// Get or start the runtime for `(path, run_id)`.
 pub(crate) fn runtime_for(run_id: &str, path: &Path) -> Arc<TelemetryRuntime> {
     let key = (path.to_path_buf(), run_id.to_string());
@@ -696,13 +748,12 @@ pub(crate) fn runtime_for(run_id: &str, path: &Path) -> Arc<TelemetryRuntime> {
         if guard.entries.len() >= REGISTRY_CAPACITY {
             // Never evict the live runtime: it is the artifact being recorded
             // right now. Archived runs are cheap to restart.
-            let candidate = guard
+            let touched: std::collections::HashMap<(PathBuf, String), u64> = guard
                 .entries
                 .iter()
-                .filter(|((_, run_id), _)| run_id != "live")
-                .min_by_key(|(_, entry)| entry.touched)
-                .map(|(key, _)| key.clone());
-            if let Some(candidate) = candidate
+                .map(|(key, entry)| (key.clone(), entry.touched))
+                .collect();
+            if let Some(candidate) = select_eviction_candidate(&touched)
                 && let Some(entry) = guard.entries.remove(&candidate)
             {
                 evicted = Some(entry.runtime);
@@ -795,6 +846,19 @@ fn lock_imports() -> std::sync::MutexGuard<'static, ImportRegistry> {
     }
 }
 
+/// Pick the least-recently-touched import slot to evict.
+///
+/// `touched` ties break on run id so the victim is deterministic across
+/// processes: `HashMap` iteration order is seed-randomised, and an import
+/// registry whose eviction target changes per process is untestable and
+/// unreproducible.
+fn select_import_victim(entries: &std::collections::HashMap<String, u64>) -> Option<String> {
+    entries
+        .iter()
+        .min_by_key(|(run_id, touched)| (**touched, *run_id))
+        .map(|(run_id, _)| run_id.clone())
+}
+
 /// Install an imported projection for `run_id`, replacing any previous import
 /// for the same run and evicting the least-recently-used slot when full.
 pub(crate) fn install_import(run_id: &str, projected: ProjectedRun) -> Arc<ProjectedRun> {
@@ -803,12 +867,12 @@ pub(crate) fn install_import(run_id: &str, projected: ProjectedRun) -> Arc<Proje
     guard.clock += 1;
     let clock = guard.clock;
     if guard.entries.len() >= IMPORT_CAPACITY && !guard.entries.contains_key(run_id) {
-        if let Some(oldest) = guard
+        let touched: std::collections::HashMap<String, u64> = guard
             .entries
             .iter()
-            .min_by_key(|(_, entry)| entry.touched)
-            .map(|(key, _)| key.clone())
-        {
+            .map(|(run_id, entry)| (run_id.clone(), entry.touched))
+            .collect();
+        if let Some(oldest) = select_import_victim(&touched) {
             guard.entries.remove(&oldest);
         }
     }
@@ -847,6 +911,67 @@ mod tests {
     use super::*;
     use crate::telemetry::projection::project_events;
     use std::io::Write;
+
+    /// Import-slot eviction has the same contract as the runtime registry: pick the
+    /// least-recently-touched slot, and break `touched` ties by run id so the
+    /// victim never depends on HashMap iteration order (which is seed-randomised
+    /// per process). Two runs installed in the same clock tick must evict the
+    /// same one on every machine.
+    #[test]
+    fn import_eviction_is_lru_with_a_deterministic_tie_break() {
+        // Several tied slots, none of which is hash-adjacent to the expected
+        // answer: with only two tied keys the map happened to yield the smaller
+        // id first, so this test passed against the old `min_by_key(touched)`
+        // implementation and protected nothing.
+        let mut slots: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+        slots.insert("run-m".into(), 5);
+        slots.insert("run-b".into(), 5);
+        slots.insert("run-a".into(), 5);
+        slots.insert("run-z".into(), 5);
+        slots.insert("run-c".into(), 9);
+        assert_eq!(
+            select_import_victim(&slots),
+            Some("run-a".to_string()),
+            "tied touched values resolve to the smallest run id, not hash order"
+        );
+
+        slots.insert("run-z".into(), 1);
+        assert_eq!(
+            select_import_victim(&slots),
+            Some("run-z".to_string()),
+            "an older touch always outranks the tie-break"
+        );
+    }
+
+    /// LRU eviction must never drop the live runtime (it is the artifact being
+    /// recorded right now) and must always pick the least-recently-touched
+    /// archived slot. Without this, a long-running server either grows without
+    /// bound or evicts the recording it is serving.
+    #[test]
+    fn registry_eviction_picks_the_oldest_archived_slot_and_spares_live() {
+        let mut entries: std::collections::HashMap<(PathBuf, String), u64> =
+            std::collections::HashMap::new();
+        entries.insert((PathBuf::from("/a"), "live".into()), 1);
+        entries.insert((PathBuf::from("/b"), "run-old".into()), 2);
+        entries.insert((PathBuf::from("/c"), "run-new".into()), 9);
+        let victim = select_eviction_candidate(&entries).expect("a candidate exists");
+        assert_eq!(
+            victim,
+            (PathBuf::from("/b"), "run-old".to_string()),
+            "least recently touched archived run is evicted"
+        );
+
+        // Only the live slot remains: nothing may be evicted, so the caller
+        // must grow rather than kill the recording.
+        let mut live_only: std::collections::HashMap<(PathBuf, String), u64> =
+            std::collections::HashMap::new();
+        live_only.insert((PathBuf::from("/a"), "live".into()), 1);
+        assert_eq!(
+            select_eviction_candidate(&live_only),
+            None,
+            "the live runtime must never be evicted"
+        );
+    }
 
     fn temp_path(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
@@ -940,6 +1065,94 @@ mod tests {
             }
         })
         .to_string()
+    }
+
+    /// An archived capture may already have rolled its events into `<file>.1..N`.
+    /// The projection must read those segments (oldest first) and then the
+    /// current file, or sessions/spans come back empty for every long run
+    /// (ADR-0352).
+    #[test]
+    fn archived_rotated_segments_final_state_equals_concatenated_batch() {
+        // The tailer drains all discovered segments and then keeps following the
+        // current file. Its *final* projection must be field-identical to the
+        // batch oracle over the exact same event stream (segments concatenated
+        // oldest-first + current). Strongest correctness statement for
+        // multi-segment ingestion.
+        let path = temp_path("archived-equiv");
+        let segment = std::path::PathBuf::from(format!("{}.1", path.display()));
+        std::fs::write(&segment, format!("{}\n", process_exec(2_000, 4_201))).unwrap();
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n{}\n",
+                process_exec(3_000, 4_202),
+                process_exec(4_000, 4_203)
+            ),
+        )
+        .unwrap();
+
+        let config = RuntimeConfig {
+            project_interval: Duration::from_secs(60),
+            ..fast_config()
+        };
+        let runtime = TelemetryRuntime::start_with_config("archived", &path, config);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let projected = loop {
+            if let Some(snapshot) = runtime.snapshot()
+                && snapshot.events == 3
+            {
+                break Arc::clone(&snapshot.projected);
+            }
+            assert!(Instant::now() < deadline, "multi-segment catch-up timeout");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        drop(runtime);
+
+        let concatenated = temp_path("archived-equiv-batch");
+        std::fs::write(
+            &concatenated,
+            format!(
+                "{}\n{}\n{}\n",
+                process_exec(2_000, 4_201),
+                process_exec(3_000, 4_202),
+                process_exec(4_000, 4_203)
+            ),
+        )
+        .unwrap();
+        let batch = project_events("archived", &concatenated);
+        assert_eq!(
+            *projected, batch,
+            "multi-segment tail equals concatenated batch"
+        );
+        let _ = std::fs::remove_file(&concatenated);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&segment);
+    }
+
+    #[test]
+    fn archived_rotated_segments_are_projected_oldest_first() {
+        let path = temp_path("archived-segments");
+        let segment = std::path::PathBuf::from(format!("{}.1", path.display()));
+        std::fs::write(&segment, format!("{}\n", process_exec(2_000, 4_201))).unwrap();
+        std::fs::write(&path, format!("{}\n", process_exec(1_000, 4_202))).unwrap();
+
+        let config = RuntimeConfig {
+            project_interval: Duration::from_secs(60),
+            ..fast_config()
+        };
+        let runtime = TelemetryRuntime::start_with_config("archived", &path, config);
+        let first = wait_for_snapshot(&runtime, 1);
+        assert_eq!(first.version, 1, "check the first published snapshot");
+        assert_eq!(
+            first.events, 2,
+            "the first snapshot must include both the rotated and current segments"
+        );
+        assert_eq!(first.projected.sessions.len(), 2);
+        assert_eq!(first.projected.diagnostics.window_start_ns, Some(1_000));
+        assert_eq!(first.projected.diagnostics.window_end_ns, Some(2_000));
+        drop(runtime);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&segment);
     }
 
     #[test]
@@ -1193,6 +1406,23 @@ mod tests {
                 .expect("spans serialize")
             })
             .unwrap_or_default();
+        // Timed projection of the retained window itself: the incremental
+        // runtime re-runs `project_records` on every materialization, so this
+        // is the true hot path. Reuses one cold read so measurement is stable.
+        let read = crate::telemetry::ingest::read_artifact_tail(&path);
+        let window_events = read.events.len();
+        let mut projection_samples: Vec<u128> = Vec::with_capacity(iterations);
+        for _ in 0..iterations {
+            let started = Instant::now();
+            let projected = crate::telemetry::projection::project_records(
+                "live",
+                &read.events,
+                read.diagnostics.clone(),
+            );
+            std::hint::black_box(&projected.sessions.len());
+            projection_samples.push(started.elapsed().as_nanos());
+        }
+        projection_samples.sort_unstable();
         let result = serde_json::json!({
             "artifact_bytes": artifact_bytes,
             "artifact_mb": artifact_bytes as f64 / (1024.0 * 1024.0),
@@ -1201,6 +1431,9 @@ mod tests {
             "warm_p50_us": benchmark_percentile(&samples, 0.50) as f64 / 1_000.0,
             "warm_p95_us": benchmark_percentile(&samples, 0.95) as f64 / 1_000.0,
             "warm_p99_us": benchmark_percentile(&samples, 0.99) as f64 / 1_000.0,
+            "projection_events": window_events,
+            "projection_p50_ms": benchmark_percentile(&projection_samples, 0.50) as f64 / 1_000_000.0,
+            "projection_p95_ms": benchmark_percentile(&projection_samples, 0.95) as f64 / 1_000_000.0,
             "rss_mb": rss_after_warm_kb as f64 / 1024.0,
             "peak_rss_mb": rss_after_warm_kb.max(peak_rss_kb) as f64 / 1024.0,
             "sessions": projected.sessions.len(),
@@ -1215,5 +1448,71 @@ mod tests {
         });
         println!("BENCH_RESULT {result}");
         drop(runtime);
+    }
+
+    /// Verify on a real capture that the incremental tailer's final projection
+    /// equals the batch oracle `project_events` on the same retained window.
+    ///
+    /// The demo-fixture equivalence test covers a small checked-in corpus; this
+    /// one is a reusable product verification for arbitrary real artifacts
+    /// (Claude Code / Codex + magpie captures), gated by `MTL_EQUIV_ARTIFACT`
+    /// exactly like `bench_projection_artifact`. It asserts full structural
+    /// equality (sessions, trajectories, spans, stats, inspectors), so it
+    /// disproves any regression in the PID-reuse / session-splitting logic
+    /// against real multi-session, out-of-order artifacts.
+    #[test]
+    fn real_capture_incremental_equals_batch() {
+        use crate::telemetry::projection::ProjectedRun;
+        use std::path::Path as FsPath;
+
+        let Ok(artifact) = std::env::var("MTL_EQUIV_ARTIFACT") else {
+            return;
+        };
+        let path = FsPath::new(&artifact);
+        assert!(
+            path.is_file(),
+            "MTL_EQUIV_ARTIFACT must point at a JSONL artifact"
+        );
+        // Read the artifact bytes once and split at the midpoint, exactly like
+        // the demo-fixture test, so the tailer projects a growing window while
+        // the batch oracle reads the final file.
+        let content = std::fs::read_to_string(path).unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        assert!(lines.len() > 2, "artifact too small for a meaningful split");
+        let copy = temp_path("equiv-real");
+        std::fs::write(&copy, "").unwrap();
+        let midpoint = lines.len() / 2;
+        for line in &lines[..midpoint] {
+            append_line(&copy, line);
+        }
+        let runtime = TelemetryRuntime::start_with_config("live", &copy, fast_config());
+        let _first = wait_for_snapshot(&runtime, 1);
+        for line in &lines[midpoint..] {
+            append_line(&copy, line);
+        }
+        // The batch oracle reads the same final file the tailer now watches.
+        let batch: ProjectedRun = project_events("live", &copy);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(snapshot) = runtime.snapshot() {
+                let incremental = &*snapshot.projected;
+                if incremental == &batch {
+                    break;
+                }
+                println!(
+                    "incremental != batch yet: events={} batch_sessions={} incr_sessions={}",
+                    snapshot.events,
+                    batch.sessions.len(),
+                    incremental.sessions.len()
+                );
+            }
+            assert!(
+                Instant::now() < deadline,
+                "real-capture incremental != batch before timeout"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(runtime);
+        let _ = std::fs::remove_file(&copy);
     }
 }

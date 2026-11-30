@@ -191,12 +191,12 @@ impl TailWindow {
         self.events.len()
     }
 
-    pub(crate) fn first_timestamp_ns(&self) -> Option<u64> {
-        self.events.front().map(|event| event.timestamp_ns)
-    }
-
-    pub(crate) fn last_timestamp_ns(&self) -> Option<u64> {
-        self.events.back().map(|event| event.timestamp_ns)
+    fn timestamp_bounds(&self) -> Option<(u64, u64)> {
+        let mut timestamps = self.events.iter().map(|event| event.timestamp_ns);
+        let first = timestamps.next()?;
+        Some(timestamps.fold((first, first), |(start, end), ts| {
+            (start.min(ts), end.max(ts))
+        }))
     }
 
     /// Contiguous slice of the window. Mutably borrows so `VecDeque` can be
@@ -292,6 +292,7 @@ pub(crate) fn read_artifact_tail(path: &Path) -> ArtifactRead {
 pub(crate) fn finish_window_diagnostics(diagnostics: &mut Diagnostics, window: &TailWindow) {
     diagnostics.window_truncated |= window.truncated;
     diagnostics.truncated = diagnostics.window_truncated;
-    diagnostics.window_start_ns = window.first_timestamp_ns();
-    diagnostics.window_end_ns = window.last_timestamp_ns();
+    let bounds = window.timestamp_bounds();
+    diagnostics.window_start_ns = bounds.map(|(start, _)| start);
+    diagnostics.window_end_ns = bounds.map(|(_, end)| end);
 }

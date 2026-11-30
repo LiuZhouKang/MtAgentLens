@@ -26,6 +26,9 @@ NON_DECISION_ENV = {
     "MTL_RUNTIME_TRIGGER_PROFILE",
     "MTAGENTLENS_REANALYZE_RECORDED",  # explicit opt-in, recorded in the output
     "MTL_RUNTIME_IDENTITY_COVERAGE_UNIT_LIMIT",
+    # env-gated verification tests: presence only decides whether the test runs,
+    # never what a verdict is (same class as MTL_BENCH_ARTIFACT / MTL_EQUIV_ARTIFACT).
+    "MTL_REPLAY_DETERMINISM_DB",
 }
 
 

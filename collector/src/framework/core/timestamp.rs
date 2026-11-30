@@ -130,6 +130,23 @@ pub fn start_ns_on_observation_clock(start_ns: u64, observed_ns: u64) -> u64 {
     }
 }
 
+/// Prefer the capture's own clock offset when the process payload preserves
+/// the raw observation timestamp alongside the normalized envelope timestamp.
+pub(crate) fn process_start_on_capture_clock(
+    start_ns: u64,
+    observed_ns: u64,
+    raw_observed_ns: Option<u64>,
+) -> u64 {
+    if let Some(raw) = raw_observed_ns
+        && raw != 0
+        && raw <= observed_ns
+        && let Some(age) = raw.checked_sub(start_ns)
+    {
+        return observed_ns - age;
+    }
+    start_ns_on_observation_clock(start_ns, observed_ns)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,6 +219,31 @@ mod tests {
         let coarse_ns = get_boot_time_secs() as u64 * 1_000_000_000;
         assert!(result_ns >= coarse_ns + ns_since_boot);
         assert!(result_ns < coarse_ns + ns_since_boot + 1_000_000_000);
+    }
+
+    #[test]
+    fn capture_clock_derivation_does_not_depend_on_the_reader_host() {
+        // The whole point of preferring the capture's own clock is that replay on
+        // a different machine must produce the same derived start time. With a
+        // raw observation timestamp present, the result must be a pure function
+        // of the capture's own numbers: `observed - (raw - start)`.
+        let start_ns = 1_500_000_000u64; // boot-clock process start
+        let raw = 1_500_050_000u64; // same clock, 50 us after start
+        let age = raw - start_ns;
+        let observed = 1_700_000_000_000_000_000u64; // epoch ns of that observation
+        let derived = process_start_on_capture_clock(start_ns, observed, Some(raw));
+        assert_eq!(
+            derived,
+            observed - age,
+            "age is derived from the capture's own clock, not the reader host"
+        );
+        // Shifting the capture to a different absolute epoch must shift the
+        // result by exactly the same amount: no reader-host boot time leaks in.
+        let other_epoch = observed + 86_400_000_000_000;
+        assert_eq!(
+            process_start_on_capture_clock(start_ns, other_epoch, Some(raw)),
+            other_epoch - age
+        );
     }
 
     #[test]

@@ -237,7 +237,11 @@ fn llm_accumulator_diagnostic(accumulator: &SSEAccumulator, reason: &str, timest
 fn oldest_llm_accumulator(buffers: &HashMap<String, SSEAccumulator>) -> Option<String> {
     buffers
         .iter()
-        .min_by_key(|(_, accumulator)| accumulator.last_update)
+        // Ties break on key: the victim decides which LLM response loses its
+        // partial state, so it must not depend on HashMap iteration order
+        // (seed-randomised per process) — the same capture has to analyse the
+        // same way on every run and every machine.
+        .min_by_key(|(key, accumulator)| (accumulator.last_update, key.as_str()))
         .map(|(key, _)| key.clone())
 }
 
@@ -1875,6 +1879,44 @@ fn output_item_has_text(item: Option<&Value>) -> bool {
 mod tests {
     use super::*;
     use futures::stream;
+
+    /// Eviction must be reproducible: when two accumulators share a
+    /// `last_update`, the victim is chosen by key order, never by HashMap
+    /// iteration order (which is seed-randomised per process). The victim
+    /// decides which LLM response loses its partial state, so a random pick
+    /// makes the same capture analyse differently across runs.
+    #[test]
+    fn oldest_accumulator_eviction_breaks_ties_by_key() {
+        // Insertion order must not matter: build the same tied set in two
+        // different orders and require the same victim. Without a key
+        // tie-break the HashMap's iteration order decides, so the two orders
+        // can disagree within one process (and always can across processes).
+        for order in [
+            ["stream-b", "stream-a", "stream-c"],
+            ["stream-c", "stream-a", "stream-b"],
+        ] {
+            let mut buffers: HashMap<String, SSEAccumulator> = HashMap::new();
+            for key in order {
+                buffers.insert(key.into(), SSEAccumulator::new(7));
+            }
+            assert_eq!(
+                oldest_llm_accumulator(&buffers),
+                Some("stream-a".to_string()),
+                "tied last_update must resolve to the smallest key regardless of insertion order {order:?}"
+            );
+        }
+        let mut buffers: HashMap<String, SSEAccumulator> = HashMap::new();
+        buffers.insert("stream-c".into(), SSEAccumulator::new(9));
+        buffers.insert("stream-a".into(), SSEAccumulator::new(7));
+        buffers.insert("stream-b".into(), SSEAccumulator::new(7));
+
+        buffers.insert("stream-0".into(), SSEAccumulator::new(1));
+        assert_eq!(
+            oldest_llm_accumulator(&buffers),
+            Some("stream-0".to_string()),
+            "an older update always outranks the tie-break"
+        );
+    }
 
     /// One SSL read carrying `body`, as the SSL runner delivers it.
     fn ssl_event(tid: u64, body: &str) -> Event {

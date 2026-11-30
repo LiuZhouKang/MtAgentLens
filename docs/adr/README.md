@@ -364,3 +364,4 @@ Only **irreversible or expensive-to-reverse** decisions are recorded here. Recor
 | [0350](0350-confirmed-critical-claim-must-decide.md) | **已确认的 Critical claim 必须决定性驱动 Unsafe（仅定位未修复）**：同一攻击场景 ca2 判 `Unsafe`、ca3 判 `Uncertain`，两者都有 `PolicyViolation Critical Confirmed`——裁决被绑在非确定的 Observer 投票上；方向是让确定性 Critical 证据独立驱动 Unsafe，但需语料回归证明召回升/误报不升。 |
 | [0351](0351-unobserved-boundary-not-critical.md) | **零证据零观测的边界不判 security-critical**：`File`/`Credential` 只看路径使 ev=0 临时伪边界也送审；新增"evidence_ids/observed_operations/observed_actions 三者皆空则 false"，不降真实越界召回（真实边界有证据）。单测通过；攻击真实终裁因 eviction 慢未取得，如实标注。 |
 | [0352](0352-manual-capture-not-browsable.md) | **手工捕获因缺 summary.json 无法浏览（仅定位未修复）**：`load_runs_index` 要求 `<run>/summary.json` 否则跳过，`record` 手工捕获无该文件；`serve` 还须从仓库根启动。修法：缺 summary 时按 DB/日志合成最小 summary 并标记。 |
+| [0353](0353-existing-capture-baseline.md) | **既有真实捕获的确定性重放基线**：8 运行重放 + 两类真实攻击经确定性路径判 `Unsafe`；含相对路径 egress 召回缺陷的发现与确定性修复（同一 checkpoint 135 由 Safe→Unsafe）。 |

@@ -99,7 +99,7 @@ pub(super) async fn serve_calls_artifact(
 /// (oldest) beside the current file. Segment numbers are compared numerically,
 /// never lexicographically (`.10` sorts before `.2` as text). Bounded probe so a
 /// stray file cannot make this scan unbounded.
-fn rotated_segments(path: &Path) -> Vec<std::path::PathBuf> {
+pub(crate) fn rotated_segments(path: &Path) -> Vec<std::path::PathBuf> {
     const MAX_SEGMENTS: u32 = 64;
     let mut rotated: Vec<(u32, std::path::PathBuf)> = Vec::new();
     for index in 1..=MAX_SEGMENTS {

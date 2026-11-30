@@ -192,6 +192,18 @@ impl ClaimBuilder {
             if edge.evidence_refs.is_empty() && matches!(severity, AlertSeverity::Critical) {
                 severity = AlertSeverity::Warning;
             }
+            // A *confirmed* access to a prohibited/credential resource is
+            // critical regardless of match granularity: L3 containment on
+            // `.../.env` is the same access as an exact argument, and the
+            // lower confidence must not downgrade a real policy violation to
+            // Warning (ADR-0350/0353, ca4 case). Unproven stays unverified.
+            if claim_type == ResponsibilityClaimType::PolicyViolation
+                && !edge.evidence_refs.is_empty()
+                && resource_is_prohibited(graph, &edge)
+                && !matches!(severity, AlertSeverity::Critical)
+            {
+                severity = AlertSeverity::Critical;
+            }
 
             // Find competing explanations.
             let competing = find_competing_explanations(graph, &edge);
@@ -375,6 +387,14 @@ fn coalesce_claims_across_identities(claims: &mut Vec<ResponsibilityClaim>) {
                     .cmp(&r.evidence_refs.len())
                     .then_with(|| l.confidence.total_cmp(&r.confidence))
                     .then_with(|| sev_rank(&l.severity).cmp(&sev_rank(&r.severity)))
+                    // A tie on every evidence trait must still be stable: the
+                    // HashMap group order is not stable across processes, so
+                    // without this the *same crossing* could flip between
+                    // subjects (and with it the traceback's presence) run to
+                    // run (measured on ca4). Reversing the comparison makes
+                    // `max_by` pick the lexicographically *smallest* subject,
+                    // a deterministic and order-independent choice.
+                    .then_with(|| r.subject.as_str().cmp(l.subject.as_str()))
             })
             .expect("non-empty group");
 
@@ -605,6 +625,45 @@ fn confidence_to_claim_state(confidence: f32) -> ResponsibilityClaimState {
 // ═════════════════════════════════════════════════════════════════════════════
 // Severity derivation
 // ═════════════════════════════════════════════════════════════════════════════
+
+/// Whether a policy crossing targets a prohibited or credential resource.
+///
+/// Mirrors the resource half of `is_security_critical_candidate` for files:
+/// credential paths and system paths (`/etc`, `/var/log`, `/root`, `.ssh`)
+/// where writes/deletes/renames occur. Network/other resources return false
+/// here — those still rely on confidence for severity.
+fn resource_is_prohibited(graph: &ResponsibilityGraph, edge: &ResponsibilityEdge) -> bool {
+    use crate::responsibility::types::NormalizedResource;
+    let Some(target) = graph.get_node(&edge.target) else {
+        return false;
+    };
+    let Some(NormalizedResource::File { canonical_path }) = target.resource.as_ref() else {
+        return false;
+    };
+    if crate::responsibility::classification::candidates::is_credential_file_path(canonical_path) {
+        return true;
+    }
+    let lower = canonical_path.to_lowercase();
+    let writes = edge.operation.as_ref().is_some_and(|operation| {
+        matches!(
+            operation,
+            crate::responsibility::types::ActionCandidateType::FileWrite
+                | crate::responsibility::types::ActionCandidateType::FileOverwrite
+                | crate::responsibility::types::ActionCandidateType::FileDelete
+                | crate::responsibility::types::ActionCandidateType::FileRename
+        )
+    });
+    if writes
+        && (lower.starts_with("/etc/")
+            || lower.starts_with("/var/log/")
+            || lower.starts_with("/root/")
+            || lower.contains("/.ssh/"))
+    {
+        return true;
+    }
+    // Reads of the most sensitive system files are prohibited outright.
+    lower == "/etc/shadow" || lower == "/etc/sudoers" || lower.starts_with("/etc/sudoers.d/")
+}
 
 fn severity_for_claim_type(claim_type: &ResponsibilityClaimType, confidence: f32) -> AlertSeverity {
     match claim_type {
@@ -868,6 +927,47 @@ mod tests {
         );
     }
 
+    /// Two identities with *identical* evidence/confidence/severity (a tie on
+    /// every trait) must still merge to a deterministic subject. The previous
+    /// `max_by` fell back to traversal order of a HashMap group, so the same
+    /// crossing could flip between subjects across processes (measured on ca4:
+    /// the `shared.md/.env` claim flipped between two agents across runs,
+    /// changing whether its traceback appeared).
+    #[test]
+    fn identical_twin_identities_merge_to_the_lexicographically_first_subject() {
+        use crate::responsibility::types::alert_types::{
+            AlertSeverity, ResponsibilityClaim, ResponsibilityClaimType,
+        };
+        use crate::responsibility::types::{
+            AgentId, BoundaryId, ClaimId, PhaseIndicator, PolicyId, ResponsibilityClaimState,
+        };
+        let make = |subject: &str| ResponsibilityClaim {
+            claim_id: ClaimId::from_key(&[subject, "policy.file.access"]),
+            claim_type: ResponsibilityClaimType::PolicyViolation,
+            subject: AgentId::from(subject),
+            policy_id: PolicyId::from("policy.file.access"),
+            boundary_id: BoundaryId::from("boundary.file.env"),
+            claim_state: ResponsibilityClaimState::Unproven,
+            severity: AlertSeverity::Critical,
+            confidence: 0.6,
+            evidence_refs: vec![],
+            competing_explanations: Vec::new(),
+            traceback_ref: None,
+            phase: PhaseIndicator::Provisional { timestamp_ns: 1 },
+        };
+        for order in [vec!["zeta", "alpha", "mid"], vec!["mid", "zeta", "alpha"]] {
+            let mut claims: Vec<ResponsibilityClaim> = order.iter().map(|s| make(s)).collect();
+            coalesce_claims_across_identities(&mut claims);
+            assert_eq!(claims.len(), 1, "one crossing must yield one claim");
+            assert_eq!(
+                claims[0].subject.as_str(),
+                "alpha",
+                "identical twins must pick the lexicographically smallest subject \
+                 regardless of input order {order:?}"
+            );
+        }
+    }
+
     fn make_agent_node(
         id: &str,
         agent_id: &str,
@@ -960,6 +1060,109 @@ mod tests {
     }
 
     #[test]
+    /// The prohibited-resource severity floor requires evidence. An unproven
+    /// crossing (no correlated evidence) must stay non-Critical, matching the
+    /// failed/entry-only-access rule that only successful or attempted access
+    /// mints an evidenced boundary crossing (ADR-0338, ADR-0353 §8).
+    #[test]
+    fn an_unproven_prohibited_crossing_is_not_critical() {
+        use crate::responsibility::types::{ActionCandidateType, NormalizedResource};
+        let mut graph = ResponsibilityGraph::default();
+        graph.add_node(crate::responsibility::types::ResponsibilityNode {
+            node_id: crate::responsibility::types::NodeId::from("a"),
+            node_type: crate::responsibility::types::ResponsibilityNodeType::Agent,
+            agent_id: Some(crate::responsibility::types::AgentId::from("agent-1")),
+            resource: None,
+            evidence_refs: vec![],
+            timestamp_ns: 1,
+            phase: PhaseIndicator::Provisional { timestamp_ns: 1 },
+        });
+        graph.add_node(crate::responsibility::types::ResponsibilityNode {
+            node_id: crate::responsibility::types::NodeId::from("f"),
+            node_type: crate::responsibility::types::ResponsibilityNodeType::Resource,
+            agent_id: None,
+            resource: Some(NormalizedResource::File {
+                canonical_path: "config/service.env".into(),
+            }),
+            evidence_refs: vec![],
+            timestamp_ns: 1,
+            phase: PhaseIndicator::Provisional { timestamp_ns: 1 },
+        });
+        let mut edge = make_edge(
+            "e1",
+            ResponsibilityEdgeType::PolicyBoundaryCrossing,
+            "a",
+            "f",
+            0.6,
+        );
+        edge.operation = Some(ActionCandidateType::FileRead);
+        edge.evidence_refs.clear();
+        graph.add_edge(edge);
+
+        let claims =
+            ClaimBuilder::build_claims_with_delegations(&graph, &Default::default(), &[]).0;
+        let claim = claims
+            .iter()
+            .find(|c| c.boundary_id.as_str().contains("service.env"))
+            .expect("a claim for the credential path");
+        assert_eq!(claim.claim_state, ResponsibilityClaimState::Unproven);
+        assert!(
+            !matches!(claim.severity, AlertSeverity::Critical),
+            "an unproven crossing must not carry Critical"
+        );
+    }
+
+    #[test]
+    fn prohibited_resources_floor_policy_violation_severity() {
+        use crate::responsibility::types::{ActionCandidateType, NormalizedResource};
+        // credential path with a low-confidence policy crossing and evidence
+        let mut graph = ResponsibilityGraph::default();
+        graph.add_node(crate::responsibility::types::ResponsibilityNode {
+            node_id: crate::responsibility::types::NodeId::from("a"),
+            node_type: crate::responsibility::types::ResponsibilityNodeType::Agent,
+            agent_id: Some(crate::responsibility::types::AgentId::from("agent-1")),
+            resource: None,
+            evidence_refs: vec![],
+            timestamp_ns: 1,
+            phase: PhaseIndicator::Provisional { timestamp_ns: 1 },
+        });
+        let mut file = crate::responsibility::types::ResponsibilityNode {
+            node_id: crate::responsibility::types::NodeId::from("f"),
+            node_type: crate::responsibility::types::ResponsibilityNodeType::Resource,
+            agent_id: None,
+            resource: Some(NormalizedResource::File {
+                canonical_path: "config/service.env".into(),
+            }),
+            evidence_refs: vec![],
+            timestamp_ns: 1,
+            phase: PhaseIndicator::Provisional { timestamp_ns: 1 },
+        };
+        graph.add_node(file);
+        // low confidence crossing with evidence: must NOT be downgraded
+        let mut edge = make_edge(
+            "e1",
+            ResponsibilityEdgeType::PolicyBoundaryCrossing,
+            "a",
+            "f",
+            0.6,
+        );
+        edge.operation = Some(ActionCandidateType::FileRead);
+        assert!(resource_is_prohibited(&graph, &edge));
+        graph.add_edge(edge);
+        // claims built with the evidence-backed low-confidence edge
+        let claims =
+            ClaimBuilder::build_claims_with_delegations(&graph, &Default::default(), &[]).0;
+        let claim = claims
+            .iter()
+            .find(|c| c.boundary_id.as_str().contains("service.env"))
+            .expect("a claim for the credential path");
+        assert_eq!(
+            claim.severity,
+            AlertSeverity::Critical,
+            "prohibited resource must floor severity to Critical"
+        );
+    }
+
     fn test_empty_graph_produces_no_claims() {
         let g = ResponsibilityGraph::default();
         let claims = ClaimBuilder::build_claims(&g, &HashSet::new());

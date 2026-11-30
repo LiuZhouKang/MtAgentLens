@@ -70,6 +70,7 @@ pub struct ProcessRecord {
     /// lower bound when an older producer omitted `start_time_ns`; a fact
     /// observed after a row can never explain that row.
     pub observed_at_ns: u64,
+    effective_start_ns: u64,
 }
 
 impl ProcessRecord {
@@ -82,10 +83,7 @@ impl ProcessRecord {
     /// than any epoch ns, so comparing them unmodified made every generation
     /// look infinitely old and silently disabled PID-reuse filtering.
     fn effective_start(&self) -> u64 {
-        match self.start_time_ns {
-            Some(start) => crate::framework::core::timestamp::boot_ns_to_epoch_ns(start),
-            None => self.observed_at_ns,
-        }
+        self.effective_start_ns
     }
 }
 
@@ -157,6 +155,13 @@ impl ProcessTable {
             argv,
             start_time_ns,
             observed_at_ns,
+            effective_start_ns: start_time_ns.map_or(observed_at_ns, |start| {
+                crate::framework::core::timestamp::process_start_on_capture_clock(
+                    start,
+                    observed_at_ns,
+                    data.get("timestamp").and_then(Value::as_u64),
+                )
+            }),
         };
 
         let bucket = self.by_pid.entry(pid).or_default();

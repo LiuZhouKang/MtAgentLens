@@ -38,7 +38,7 @@ def test_the_ordering_defect_is_still_visible_in_code() -> None:
     source = _text(RUNTIME)
     assert "wam_assessments: self.frozen_wam_assessments.clone()" in source
     checkpoint_line = source.index("wam_assessments: self.frozen_wam_assessments.clone()")
-    freeze_call = source.index("self.close_research_plane().await;")
+    freeze_call = source.index("self.close_research_plane(")
     assert checkpoint_line < freeze_call, (
         "the checkpoint is written before close_research_plane freezes assessments"
     )

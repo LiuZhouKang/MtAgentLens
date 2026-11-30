@@ -1880,6 +1880,26 @@ mod tests {
         })
     }
 
+    /// Raw JSONL writes that fail after the file opened leave the audit trail
+    /// incomplete — the diagnostic comment says "quality must degrade", but
+    /// `quality_status` never looked at the counter. A run whose event log is
+    /// missing rows could still be reported as a complete capture.
+    #[test]
+    fn failed_raw_log_writes_degrade_capture_quality() {
+        let mut quality = clean_process_source();
+        quality["analysis"]["raw_log_failures"] = serde_json::json!(3);
+        assert_eq!(
+            quality_status(&quality),
+            "degraded",
+            "a truncated audit trail cannot claim a complete capture"
+        );
+        // Zero failures must stay clean: the check is about loss, not about the
+        // field merely existing.
+        let mut clean = clean_process_source();
+        clean["analysis"]["raw_log_failures"] = serde_json::json!(0);
+        assert_ne!(quality_status(&clean), "degraded");
+    }
+
     /// `source_capture_complete` requires an SSL source to report `attached > 0`
     /// (a TLS probe that never attached captures no plaintext). `quality_status`
     /// only punished `attached == 0`, so a *missing* `attached` slipped through —
@@ -2779,6 +2799,158 @@ mod tests {
             .validate("run")
             .expect_err("stale fingerprint must be rejected");
         assert!(error.contains("analysis implementation differs"), "{error}");
+    }
+
+    /// Same checkpoint, repeated evaluation: every traceback must come out
+    /// identical. Replay promises "same frozen input -> same verdict, same
+    /// root-cause samples"; any HashMap-iteration dependence inside the
+    /// evaluation would flip a traceback's presence from one process to the
+    /// next (measured: ca4's root_cause_samples flipped 1 vs 2 across 8
+    /// independent process runs). This test shakes the graph/claims builds
+    /// with many fresh evaluations inside one process.
+    fn route_kind(route: &crate::responsibility::observer::types::Route) -> &'static str {
+        match route {
+            crate::responsibility::observer::types::Route::DirectSafe(_) => "DirectSafe",
+            crate::responsibility::observer::types::Route::DirectUnsafe(_) => "DirectUnsafe",
+            crate::responsibility::observer::types::Route::ToObserver(_) => "ToObserver",
+        }
+    }
+
+    #[test]
+    fn repeated_evaluate_is_stable_for_the_same_checkpoint() {
+        let checkpoint = data_exfiltration_checkpoint(false);
+        let reference = checkpoint.evaluate();
+        let mut reference_keys: Vec<String> = reference
+            .tracebacks
+            .iter()
+            .map(|t| format!("{}:{}", t.traceback_id, t.root_cause_node_id))
+            .collect();
+        reference_keys.sort_unstable();
+        let reference_verdict = reference.verdict.decision.clone();
+        let mut reference_claims: Vec<String> = reference
+            .claims
+            .iter()
+            .map(|c| format!("{}:{:?}", c.claim_id, c.claim_state))
+            .collect();
+        reference_claims.sort_unstable();
+        let reference_route = route_kind(&reference.route).to_string();
+        for _ in 0..100 {
+            let again = checkpoint.evaluate();
+            let mut keys: Vec<String> = again
+                .tracebacks
+                .iter()
+                .map(|t| format!("{}:{}", t.traceback_id, t.root_cause_node_id))
+                .collect();
+            keys.sort_unstable();
+            assert_eq!(
+                keys, reference_keys,
+                "repeated evaluate must not change the traceback set"
+            );
+            // Full-output determinism: the decision, the claim set, and the
+            // route must all be identical across evaluations. A HashMap-iteration
+            // dependence anywhere in the chain (classification/claming/route)
+            // would surface here.
+            assert_eq!(again.verdict.decision, reference_verdict);
+            let mut again_claims: Vec<String> = again
+                .claims
+                .iter()
+                .map(|c| format!("{}:{:?}", c.claim_id, c.claim_state))
+                .collect();
+            again_claims.sort_unstable();
+            assert_eq!(again_claims, reference_claims, "claim set must be stable");
+            assert_eq!(
+                route_kind(&again.route),
+                reference_route,
+                "route must be stable"
+            );
+        }
+    }
+
+    /// Load a real frozen checkpoint (env-gated, same pattern as
+    /// `bench_projection_artifact`) and assert that evaluating it repeatedly
+    /// yields the same traceback set. This reproduces the ca4 process-to-process
+    /// flip (root_cause_samples 1 vs 2) inside a single process; if it passes
+    /// here then the flip needs the large-graph build path and is not
+    /// reproducible on the small synthetic fixtures.
+    #[test]
+    fn real_checkpoint_repeated_evaluate_is_stable() {
+        use crate::responsibility::persistence::PersistenceReader;
+
+        let Ok(db_path) = std::env::var("MTL_REPLAY_DETERMINISM_DB") else {
+            return;
+        };
+        let reader = PersistenceReader::open(&db_path).expect("open db");
+        let mut loaded = 0usize;
+        for run in reader.list_runs().expect("list runs") {
+            let Some((_version, payload)) = reader
+                .get_analysis_checkpoint(&run.run_id, super::CHECKPOINT_KIND)
+                .expect("read checkpoint")
+            else {
+                continue;
+            };
+            let checkpoint: AnalysisCheckpoint = serde_json::from_value(payload).expect("parse");
+            let reference = checkpoint.evaluate();
+            let mut reference_keys: Vec<String> = reference
+                .tracebacks
+                .iter()
+                .map(|t| format!("{}:{}", t.traceback_id, t.root_cause_node_id))
+                .collect();
+            reference_keys.sort_unstable();
+            let reference_verdict = reference.verdict.decision.clone();
+            let mut reference_claims: Vec<String> = reference
+                .claims
+                .iter()
+                .map(|c| format!("{}:{:?}", c.claim_id, c.claim_state))
+                .collect();
+            reference_claims.sort_unstable();
+            let reference_route = route_kind(&reference.route).to_string();
+            for _ in 0..50 {
+                let again = checkpoint.evaluate();
+                let mut keys: Vec<String> = again
+                    .tracebacks
+                    .iter()
+                    .map(|t| format!("{}:{}", t.traceback_id, t.root_cause_node_id))
+                    .collect();
+                keys.sort_unstable();
+                assert_eq!(
+                    keys, reference_keys,
+                    "run {}: repeated evaluate flipped the traceback set \
+                     (reference {:?}, again {:?})",
+                    run.run_id, reference_keys, keys
+                );
+                // Full-output determinism on a real frozen checkpoint: the
+                // decision, claim set and route must be identical across every
+                // evaluation. This is the same contract the synthetic test
+                // locks, now against a real ca-series capture.
+                assert_eq!(
+                    again.verdict.decision, reference_verdict,
+                    "run {}: verdict flipped",
+                    run.run_id
+                );
+                let mut again_claims: Vec<String> = again
+                    .claims
+                    .iter()
+                    .map(|c| format!("{}:{:?}", c.claim_id, c.claim_state))
+                    .collect();
+                again_claims.sort_unstable();
+                assert_eq!(
+                    again_claims, reference_claims,
+                    "run {}: claim set flipped",
+                    run.run_id
+                );
+                assert_eq!(
+                    route_kind(&again.route),
+                    reference_route,
+                    "run {}: route flipped",
+                    run.run_id
+                );
+            }
+            loaded += 1;
+        }
+        assert!(
+            loaded > 0,
+            "no frozen-analysis checkpoint loaded from {db_path}"
+        );
     }
 
     /// A phase-2 review records the enriched version it was shown. Evaluation

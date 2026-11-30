@@ -404,6 +404,8 @@ pub enum CoverageGap {
     /// The passive transport/kernel profile did not run (S0/S1 NOT_RUN).
     KernelCaptureMissing,
     TransportCaptureMissing,
+    /// The effect's candidate list exceeded the batch correlation cap.
+    CorrelationCandidatesTruncated,
     /// Evidence window was truncated or an LRU scope reduction happened.
     ScopeReduced,
 }
@@ -418,6 +420,7 @@ impl CoverageGap {
             CoverageGap::ProposalCaptureMissing => "proposal_capture_missing",
             CoverageGap::KernelCaptureMissing => "kernel_capture_missing",
             CoverageGap::TransportCaptureMissing => "transport_capture_missing",
+            CoverageGap::CorrelationCandidatesTruncated => "correlation_candidates_truncated",
             CoverageGap::ScopeReduced => "scope_reduced",
         }
     }

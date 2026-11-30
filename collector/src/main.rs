@@ -1107,6 +1107,11 @@ fn run_replay_sensitivity(
                 "intents": checkpoint.intents.len(),
                 "actions": checkpoint.actions.len(),
                 "observations": checkpoint.observations.len(),
+                "replay_claims": result
+                    .claims
+                    .iter()
+                    .map(|claim| format!("{:?}/{:?}/{:?}", claim.claim_type, claim.severity, claim.claim_state))
+                    .collect::<Vec<_>>(),
                 "capture_quality_status": checkpoint
                     .capture_quality
                     .get("status")
@@ -2445,7 +2450,7 @@ async fn start_web_server_if_enabled(
             "! Web server binding to {host} (set MTAGENTLENS_BIND=127.0.0.1 to keep it local)"
         );
     }
-    let addr = format!("{host}:{port}")
+    let addr: std::net::SocketAddr = format!("{host}:{port}")
         .parse()
         .map_err(|e| format!("Invalid server address: {}", e))?;
 
@@ -2453,11 +2458,23 @@ async fn start_web_server_if_enabled(
     let web_server = WebServer::with_channels(event_sender, log_file, alert_tx, health_state)
         .map_err(|e| format!("Failed to create web server: {}", e))?;
 
+    // Bind before spawning. `WebServer::start` binds inside the spawned task,
+    // so a port collision ("Address already in use") used to be printed from a
+    // detached task while the capture kept running: the operator saw a healthy
+    // process with no UI, and the failure never reached the exit path. Binding
+    // here turns that into a startup error the caller can act on.
+    let listener = tokio::net::TcpListener::bind(addr).await.map_err(|e| {
+        format!(
+            "cannot serve the web UI on {addr}: {e}. Another collector may be running; \
+             stop it or pass a different --server-port."
+        )
+    })?;
+
     println!("🌐 Starting web server on http://{}", addr);
     println!("   Frontend will be available once the server starts");
 
     let server_handle = tokio::spawn(async move {
-        if let Err(e) = web_server.start(addr).await {
+        if let Err(e) = web_server.start_with_listener(listener).await {
             eprintln!("❌ Web server error: {}", e);
         }
     });

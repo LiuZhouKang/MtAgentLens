@@ -200,8 +200,10 @@ const MAX_TREE_DISTANCE: usize = 10;
 /// Phase 2 batch correlation result.
 #[derive(Debug, Clone)]
 pub struct CorrelationResult {
-    /// All evidence links found.
+    /// Retained evidence links, after the per-action candidate cap.
     pub evidence: Vec<CorrelationEvidence>,
+    /// Effects for which the cap discarded at least one eligible candidate.
+    pub truncated_actions: Vec<ActionId>,
     /// Diagnostics for intents/actions that could not be linked.
     pub non_links: Vec<NonLinkDiagnostic>,
     /// Refinements linking Phase 1 provisional evidence to Phase 2 results.
@@ -770,6 +772,7 @@ impl EvidenceCorrelator {
 
         let mut best_per_action: Vec<Vec<BestCandidate>> =
             (0..actions.len()).map(|_| Vec::new()).collect();
+        let mut truncated = vec![false; actions.len()];
         let mut accepted = 0u64;
 
         // Group actions by owning process. Phase-2 correlation used to call
@@ -861,7 +864,10 @@ impl EvidenceCorrelator {
                 let bucket = &mut best_per_action[a_idx];
                 bucket.push(candidate);
                 bucket.sort_unstable_by(|left, right| right.rank.cmp(&left.rank));
-                bucket.truncate(max_candidates_per_action);
+                if bucket.len() > max_candidates_per_action {
+                    truncated[a_idx] = true;
+                    bucket.truncate(max_candidates_per_action);
+                }
                 accepted += 1;
             }
         }
@@ -942,8 +948,15 @@ impl EvidenceCorrelator {
 
         evidence_list.extend(final_matches);
 
+        let truncated_actions = actions
+            .iter()
+            .zip(truncated)
+            .filter(|(_, truncated)| *truncated)
+            .map(|(action, _)| action.action_id.clone())
+            .collect();
         CorrelationResult {
             evidence: evidence_list,
+            truncated_actions,
             non_links,
             refinements,
         }

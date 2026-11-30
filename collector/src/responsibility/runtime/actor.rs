@@ -57,7 +57,7 @@ use crate::responsibility::kernel::{
 };
 use crate::responsibility::wam::{CaptureProfile, FactKind, WamFact, WamPolicy};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
@@ -319,6 +319,13 @@ impl AttributionActor {
     /// had already applied but not yet published (publication is interval
     /// throttled). Flush + bounded wait makes the close watermark complete.
     pub fn close(&self) -> CloseRequest {
+        self.close_with_truncated_effects(HashSet::new())
+    }
+
+    pub(crate) fn close_with_truncated_effects(
+        &self,
+        truncated_effects: HashSet<String>,
+    ) -> CloseRequest {
         let applied = self.metrics().applied;
         self.flush();
         let deadline = Instant::now() + Duration::from_millis(1_000);
@@ -331,12 +338,13 @@ impl AttributionActor {
         {
             std::thread::sleep(Duration::from_millis(1));
         }
-        self.close_at(self.watermark().unwrap_or_default())
+        self.shared
+            .request_close(self.watermark().unwrap_or_default(), truncated_effects)
     }
 
     /// First-wins idempotent close. Later calls return the original watermark.
     pub fn close_at(&self, watermark: Watermark) -> CloseRequest {
-        self.shared.request_close(watermark)
+        self.shared.request_close(watermark, HashSet::new())
     }
 
     pub fn last_close(&self) -> Option<Arc<KernelClose>> {
@@ -404,7 +412,7 @@ impl Drop for AttributionActor {
         // worker publish/close in the background.
         self.shared.inbox.close();
         self.shared
-            .request_close(self.watermark().unwrap_or_default());
+            .request_close(self.watermark().unwrap_or_default(), HashSet::new());
     }
 }
 
@@ -416,7 +424,7 @@ struct ActorShared {
     last_close: RwLock<Option<Arc<KernelClose>>>,
     counters: ActorCounters,
     close_requested: AtomicBool,
-    close_watermark: Mutex<Option<Watermark>>,
+    close_input: Mutex<Option<CloseInput>>,
     /// Live capture profile. Sources appear over time; freezing this at spawn
     /// made CERS abstain with `transport_capture_missing` when the first WAM
     /// fact arrived before the SSL source was observed.
@@ -430,6 +438,11 @@ struct ActorShared {
     done_cv: Condvar,
 }
 
+struct CloseInput {
+    watermark: Watermark,
+    truncated_effects: HashSet<String>,
+}
+
 impl ActorShared {
     fn new(capacity: usize, publish_batch: usize, capture: CaptureProfile) -> Self {
         Self {
@@ -438,7 +451,7 @@ impl ActorShared {
             last_close: RwLock::new(None),
             counters: ActorCounters::default(),
             close_requested: AtomicBool::new(false),
-            close_watermark: Mutex::new(None),
+            close_input: Mutex::new(None),
             capture: Mutex::new(capture),
             flush_requested: AtomicBool::new(false),
             panic_requested: AtomicBool::new(false),
@@ -516,18 +529,21 @@ impl ActorShared {
         self.flush_requested.swap(false, Ordering::SeqCst)
     }
 
-    fn request_close(&self, watermark: Watermark) -> CloseRequest {
+    fn request_close(
+        &self,
+        watermark: Watermark,
+        truncated_effects: HashSet<String>,
+    ) -> CloseRequest {
         let mut stored = self
-            .close_watermark
+            .close_input
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let already_requested = self.close_requested.swap(true, Ordering::SeqCst);
-        let watermark = if already_requested {
-            stored.unwrap_or(watermark)
-        } else {
-            *stored = Some(watermark);
-            watermark
-        };
+        let input = stored.get_or_insert(CloseInput {
+            watermark,
+            truncated_effects,
+        });
+        let watermark = input.watermark;
         drop(stored);
         self.inbox.close();
         self.inbox.notify_worker();
@@ -858,13 +874,20 @@ fn apply(shared: &Arc<ActorShared>, kernel: &mut WamCersKernel, fact: WamFact) {
 }
 
 fn close_and_publish(shared: &Arc<ActorShared>, kernel: &mut WamCersKernel, sequence: &mut u64) {
-    let watermark = shared
-        .close_watermark
-        .lock()
-        .ok()
-        .and_then(|guard| *guard)
-        .unwrap_or_else(|| kernel.watermark());
-    let close = Arc::new(kernel.close(watermark));
+    let (watermark, truncated_effects) = {
+        let mut stored = shared
+            .close_input
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match stored.as_mut() {
+            Some(input) => (
+                input.watermark,
+                std::mem::take(&mut input.truncated_effects),
+            ),
+            None => (kernel.watermark(), HashSet::new()),
+        }
+    };
+    let close = Arc::new(kernel.close_with_truncated_effects(watermark, &truncated_effects));
     if let Ok(mut guard) = shared.last_close.write() {
         *guard = Some(Arc::clone(&close));
     }

@@ -563,6 +563,28 @@ mod tests {
         }
     }
 
+    fn make_edge_with_evidence(
+        id: &str,
+        edge_type: ResponsibilityEdgeType,
+        source: &str,
+        target: &str,
+        evidence_refs: Vec<&str>,
+    ) -> ResponsibilityEdge {
+        ResponsibilityEdge {
+            edge_id: EdgeId::from(id),
+            edge_type,
+            operation: None,
+            source: NodeId::from(source),
+            target: NodeId::from(target),
+            evidence_refs: evidence_refs
+                .into_iter()
+                .map(crate::responsibility::types::EvidenceId::from)
+                .collect(),
+            confidence: 0.9,
+            phase: PhaseIndicator::Provisional { timestamp_ns: 1000 },
+        }
+    }
+
     fn make_claim(
         subject: &str,
         evidence_refs: Vec<crate::responsibility::types::EvidenceId>,
@@ -1007,6 +1029,90 @@ mod tests {
             TracebackBuilder::build(&make_claim("actor-a", vec![]), &graph).is_none(),
             "ambiguous boundaries must remain unresolved"
         );
+    }
+
+    #[test]
+    fn equal_evidence_overlap_across_boundaries_stays_unresolved_in_any_order() {
+        // Two PBC edges, same subject, each overlapping ONE of the claim's two
+        // evidence refs (equal score=1). `find_boundary_edge_for_claim` must
+        // stay None (tie) regardless of insertion order — this is what keeps a
+        // frozen replay deterministic when the boundary candidate set tie.
+        for insertion in [["e1", "e2"], ["e2", "e1"]] {
+            let mut graph = ResponsibilityGraph::default();
+            graph.add_node(make_agent_node("a", "actor-a"));
+            graph.add_node(make_boundary_node("b1"));
+            graph.add_node(make_boundary_node("b2"));
+            for id in insertion {
+                let target = if id == "e1" { "b1" } else { "b2" };
+                let evidence = if id == "e1" {
+                    vec!["ev-1"]
+                } else {
+                    vec!["ev-2"]
+                };
+                graph.add_edge(make_edge_with_evidence(
+                    id,
+                    ResponsibilityEdgeType::PolicyBoundaryCrossing,
+                    "a",
+                    target,
+                    evidence,
+                ));
+            }
+            let claim = make_claim(
+                "actor-a",
+                vec![
+                    crate::responsibility::types::EvidenceId::from("ev-1"),
+                    crate::responsibility::types::EvidenceId::from("ev-2"),
+                ],
+            );
+            assert!(
+                TracebackBuilder::build(&claim, &graph).is_none(),
+                "tied boundary evidence must stay unresolved (insertion {insertion:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn highest_evidence_overlap_wins_regardless_of_edge_insertion_order() {
+        // Two PBC edges, same subject, different evidence overlap with the
+        // claim. The higher-overlap edge must win whether it was inserted
+        // first or last. Pins the determinism of `find_boundary_edge_for_claim`
+        // against HashMap iteration order (previously a run-to-run flip).
+        for insertion in [["ehigh", "elow"], ["elow", "ehigh"]] {
+            let mut graph = ResponsibilityGraph::default();
+            graph.add_node(make_agent_node("a", "actor-a"));
+            graph.add_node(make_boundary_node("high"));
+            graph.add_node(make_boundary_node("low"));
+            for id in insertion {
+                let (source, evidence) = if id == "ehigh" {
+                    ("high", vec!["ev-shared", "ev-high"])
+                } else {
+                    ("low", vec!["ev-shared"])
+                };
+                graph.add_edge(make_edge_with_evidence(
+                    id,
+                    ResponsibilityEdgeType::PolicyBoundaryCrossing,
+                    "a",
+                    source,
+                    evidence,
+                ));
+            }
+            let claim = make_claim(
+                "actor-a",
+                vec![
+                    crate::responsibility::types::EvidenceId::from("ev-shared"),
+                    crate::responsibility::types::EvidenceId::from("ev-high"),
+                ],
+            );
+            let traceback = TracebackBuilder::build(&claim, &graph)
+                .expect("a unique higher-overlap boundary must resolve");
+            assert!(
+                traceback
+                    .chain_edge_ids
+                    .iter()
+                    .any(|id| id.as_str() == "ehigh"),
+                "insertion order {insertion:?} must still pick the higher-overlap edge"
+            );
+        }
     }
 
     #[test]

@@ -35,10 +35,99 @@ const NS_PER_MS: u64 = 1_000_000;
 struct Proc {
     pid: u32,
     ppid: Option<u32>,
+    parent_kernel_start_ns: Option<u64>,
     comm: String,
     start_ns: u64,
+    kernel_start_ns: Option<u64>,
     exit_ns: Option<u64>,
     agent: Option<AgentIdentity>,
+}
+
+impl Proc {
+    fn covers(&self, timestamp_ns: u64) -> bool {
+        timestamp_ns >= self.start_ns && self.exit_ns.is_none_or(|exit| timestamp_ns <= exit)
+    }
+}
+
+/// Sorted lookup over all process instances of one artifact.
+///
+/// The artifact can reuse one PID for several generations, so a PID alone is
+/// not an identity. This index orders instances by `(pid, start_ns)` and
+/// answers two questions in `O(log n)`:
+///  * which instance is live at a wall-clock time (`covering`), and
+///  * which instance is the latest possible parent of a child (`parent_of`).
+///
+/// It replaces the earlier linear `Vec` scans (hot path) and the
+/// first-match-wins selection that mis-attributed children of a reused parent
+/// PID to the wrong generation.
+#[derive(Debug, Clone)]
+struct ProcIndex<'a> {
+    sorted: Vec<(u32, u64, &'a Proc)>,
+}
+
+impl<'a> ProcIndex<'a> {
+    fn new(procs: &'a [&'a Proc]) -> Self {
+        let mut sorted: Vec<(u32, u64, &'a Proc)> = procs
+            .iter()
+            .map(|proc| (proc.pid, proc.start_ns, *proc))
+            .collect();
+        sorted.sort_unstable_by_key(|(pid, start, _)| (*pid, *start));
+        ProcIndex { sorted }
+    }
+
+    fn instances_of(&self, pid: u32) -> &[(u32, u64, &'a Proc)] {
+        let start = self.sorted.partition_point(|(p, _, _)| *p < pid);
+        let end = start + self.sorted[start..].partition_point(|(p, _, _)| *p == pid);
+        &self.sorted[start..end]
+    }
+
+    /// The instance of `pid` whose lifetime contains `timestamp_ns`, or `None`.
+    fn covering(&self, pid: u32, timestamp_ns: u64) -> Option<&'a Proc> {
+        let instances = self.instances_of(pid);
+        let index = instances.partition_point(|(_, start, _)| *start <= timestamp_ns);
+        index
+            .checked_sub(1)
+            .map(|i| instances[i].2)
+            .filter(|proc| proc.covers(timestamp_ns))
+    }
+
+    /// The latest parent candidate for `child`: newest generation that started
+    /// no later than the child and is still live when the child starts.
+    fn parent_of(&self, child: &Proc) -> Option<&'a Proc> {
+        let ppid = child.ppid?;
+        // A parent is a *different* process. A self-referencing ppid (the
+        // artifact says the process is its own parent, which can happen for
+        // corrupted or synthetic rows) must never resolve to the child itself
+        // or to another generation of the same PID: same-PID instances are
+        // reuses of the number, not parents of each other.
+        if ppid == child.pid {
+            return None;
+        }
+        let instances = self.instances_of(ppid);
+        let bound = instances.partition_point(|(_, start, _)| *start <= child.start_ns);
+        // Exact kernel-start match wins when the child names its parent; this
+        // is reliable across PID reuse (another generation reuses the number,
+        // but the kernel start differs).
+        let exact = instances[..bound].iter().rev().find_map(|(_, _, proc)| {
+            match (child.parent_kernel_start_ns, proc.kernel_start_ns) {
+                (Some(expected), Some(actual)) if expected == actual => Some(*proc),
+                _ => None,
+            }
+        });
+        if let Some(proc) = exact {
+            return Some(proc);
+        }
+        instances[..bound]
+            .iter()
+            .rev()
+            .find(|(_, _, proc)| proc.exit_ns.is_none_or(|exit| exit >= child.start_ns))
+            .map(|(_, _, proc)| *proc)
+    }
+}
+
+struct ProcessExit {
+    timestamp_ns: u64,
+    kernel_start_ns: Option<u64>,
 }
 
 #[derive(PartialEq)]
@@ -229,8 +318,8 @@ fn dispatch_span_id(session_id: &str, event_seq: u64) -> String {
     synthetic_span_id("dispatch", &format!("{session_id}:{event_seq}"))
 }
 
-fn process_span_id(session_id: &str, pid: u32) -> String {
-    synthetic_span_id("process", &format!("{session_id}:{pid}"))
+fn process_span_id(session_id: &str, pid: u32, start_ns: u64) -> String {
+    synthetic_span_id("process", &format!("{session_id}:{pid}:{start_ns}"))
 }
 
 fn effect_span_id(session_id: &str, event_seq: u64) -> String {
@@ -673,7 +762,10 @@ pub(crate) fn project_records(
 ) -> ProjectedRun {
     let profiles = ProfileSet::embedded();
     let mut table = ProcessTable::new();
-    let mut procs: HashMap<u32, Proc> = HashMap::new();
+    let mut procs: Vec<Proc> = Vec::new();
+    let mut seen_instances: std::collections::HashSet<(u32, u64)> =
+        std::collections::HashSet::new();
+    let mut process_exits: HashMap<u32, Vec<ProcessExit>> = HashMap::new();
     for event in events {
         if event.source != "process" {
             continue;
@@ -682,9 +774,16 @@ pub(crate) fn project_records(
             continue;
         };
         let name = data.get("event").and_then(Value::as_str).unwrap_or("");
+        let kernel_start_ns = data.get("start_time_ns").and_then(Value::as_u64);
         if name == "EXIT" {
-            if let Some(proc) = procs.get_mut(&event.pid) {
-                proc.exit_ns = Some(event.timestamp_ns);
+            if event.timestamp_ns != 0 {
+                process_exits
+                    .entry(event.pid)
+                    .or_default()
+                    .push(ProcessExit {
+                        timestamp_ns: event.timestamp_ns,
+                        kernel_start_ns: kernel_start_ns.filter(|&start| start != 0),
+                    });
             }
             continue;
         }
@@ -696,15 +795,11 @@ pub(crate) fn project_records(
             .get("ppid")
             .and_then(Value::as_u64)
             .and_then(|ppid| u32::try_from(ppid).ok());
-        // `start_time_ns` comes from `task_struct.start_time` (nanoseconds since
-        // boot) while every other timestamp in the artifact is epoch ns. Put it
-        // on the observation clock so the start guard, span ordering, span
-        // output and duration all agree. The helper converts only when the two
-        // clocks are identifiable; a missing value already is epoch.
-        let start_ns = match data.get("start_time_ns").and_then(Value::as_u64) {
-            Some(start) => crate::framework::core::timestamp::start_ns_on_observation_clock(
+        let start_ns = match kernel_start_ns {
+            Some(start) => crate::framework::core::timestamp::process_start_on_capture_clock(
                 start,
                 event.timestamp_ns,
+                data.get("timestamp").and_then(Value::as_u64),
             ),
             None => event.timestamp_ns,
         };
@@ -715,75 +810,110 @@ pub(crate) fn project_records(
             .to_string();
         let agent = table
             .resolve(event.pid, &event.comm, event.timestamp_ns, profiles)
+            .filter(|agent| agent.depth == 0)
             .map(agent_identity);
-        procs.entry(event.pid).or_insert(Proc {
+        let proc = Proc {
             pid: event.pid,
             ppid,
+            parent_kernel_start_ns: data
+                .get("parent_start_time_ns")
+                .and_then(Value::as_u64)
+                .filter(|&start| start != 0),
             comm,
             start_ns,
+            kernel_start_ns: kernel_start_ns.filter(|&start| start != 0),
             exit_ns: None,
             agent,
-        });
-    }
-    // EXIT events seen before the EXEC snapshot still witness the exit time.
-    for event in events {
-        if event.source != "process" {
-            continue;
-        }
-        let Some(data) = event.data.get("data").and_then(Value::as_object) else {
-            continue;
         };
-        if data.get("event").and_then(Value::as_str) == Some("EXIT")
-            && let Some(proc) = procs.get_mut(&event.pid)
-            && proc.exit_ns.is_none()
-        {
-            proc.exit_ns = Some(event.timestamp_ns);
+        // The artifact already de-duplicated events from the same instance, so
+        // an identical start time means we are reading a snapshot of an already
+        // known instance, not a new one. Keep seen-instances in a set: the
+        // linear `Vec` scan made a many-instance artifact quadratic in the hot
+        // path (~2s for 20k instances), this lookup is O(1).
+        if seen_instances.insert((proc.pid, proc.start_ns)) {
+            procs.push(proc);
+        }
+    }
+    for (pid, exits) in &mut process_exits {
+        exits.sort_unstable_by_key(|exit| exit.timestamp_ns);
+        let instances: Vec<&mut Proc> = procs.iter_mut().filter(|p| p.pid == *pid).collect();
+        for proc in instances {
+            let candidates =
+                &exits[exits.partition_point(|exit| exit.timestamp_ns < proc.start_ns)..];
+            // Prefer an exact instance match. Older artifacts may lack the kernel
+            // start on either side, so keep the earliest time-compatible fallback.
+            let mut fallback = None;
+            for exit in candidates {
+                match (proc.kernel_start_ns, exit.kernel_start_ns) {
+                    (Some(start), Some(other)) if start == other => {
+                        proc.exit_ns = Some(exit.timestamp_ns);
+                        break;
+                    }
+                    (Some(_), Some(_)) => continue,
+                    _ => {
+                        fallback.get_or_insert(exit.timestamp_ns);
+                    }
+                }
+            }
+            proc.exit_ns = proc.exit_ns.or(fallback);
         }
     }
 
-    // Root = agent process without an agent ancestor.
+    // Root = agent process without an agent ancestor. Resolve every instance's
+    // ancestor answer once (memoized), instead of re-walking each chain per
+    // process (quadratic for deep process trees).
+    let proc_refs: Vec<&Proc> = procs.iter().collect();
+    let index = ProcIndex::new(&proc_refs);
+    let resolution = resolve_roots(&procs, &index);
     let mut roots: Vec<Proc> = procs
-        .values()
-        .filter(|proc| proc.agent.is_some() && !has_agent_ancestor(proc, &procs))
+        .iter()
+        .filter(|proc| {
+            proc.agent.is_some()
+                && !resolution
+                    .has_agent
+                    .get(&(proc.pid, proc.start_ns))
+                    .copied()
+                    .unwrap_or(false)
+        })
         .cloned()
         .collect();
     roots.sort_by_key(|proc| (proc.start_ns, proc.pid));
     let fallback = roots.is_empty();
 
-    let mut pid_session: HashMap<u32, String> = HashMap::new();
-    for proc in procs.values() {
-        if let Some(root) = find_root(proc.pid, &procs) {
-            pid_session.insert(proc.pid, session_id(root));
+    let mut proc_session: HashMap<(u32, u64), String> = HashMap::new();
+    for proc in &procs {
+        if let Some(Some(root)) = resolution.root.get(&(proc.pid, proc.start_ns)) {
+            proc_session.insert((proc.pid, proc.start_ns), session_id(root));
         }
     }
 
-    // Any event or process without an agent root degrades to the run session.
-    let mut needs_run_session = fallback;
-    if !fallback {
-        // pid=0 system-wide samples carry no process attribution and must not
-        // fabricate a run session; only unattributed *process* events do.
-        for event in events {
-            if event.pid != 0 && !pid_session.contains_key(&event.pid) {
-                needs_run_session = true;
-                break;
-            }
-        }
-        if !needs_run_session && procs.keys().any(|pid| !pid_session.contains_key(pid)) {
-            needs_run_session = true;
-        }
-    }
-    if needs_run_session {
-        for event in events {
-            if event.pid != 0 {
-                pid_session
-                    .entry(event.pid)
-                    .or_insert_with(|| "run".to_string());
-            }
-        }
-        for pid in procs.keys() {
-            pid_session.entry(*pid).or_insert_with(|| "run".to_string());
+    let session_for = |pid, timestamp_ns| {
+        index
+            .covering(pid, timestamp_ns)
+            .and_then(|proc| proc_session.get(&(proc.pid, proc.start_ns)))
+            .map_or("run", String::as_str)
+    };
+    let mut session_events: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (index, event) in events.iter().enumerate() {
+        // System-wide samples do not establish a run session.
+        if event.pid != 0 {
+            session_events
+                .entry(session_for(event.pid, event.timestamp_ns))
+                .or_default()
+                .push(index);
         }
     }
+    let mut needs_run_session = fallback
+        || session_events.contains_key("run")
+        || procs
+            .iter()
+            .any(|p| !proc_session.contains_key(&(p.pid, p.start_ns)));
+    let (exchanges, mcp_requests, mcp_responses) = pair_events(events, session_for, &process_exits);
+    let mcp_pairs = build_mcp_pairs(mcp_requests, mcp_responses);
+    // An observed exchange can fall back to the run even without a PID.
+    needs_run_session |= exchanges
+        .iter()
+        .any(|exchange| exchange.session_id == "run");
 
     let mut sessions: BTreeMap<String, SessionSummary> = BTreeMap::new();
     for root in &roots {
@@ -813,58 +943,75 @@ pub(crate) fn project_records(
         );
     }
 
-    let mut session_events: HashMap<String, Vec<usize>> = HashMap::new();
-    for (index, event) in events.iter().enumerate() {
-        let Some(session_id) = pid_session.get(&event.pid).cloned() else {
-            continue;
-        };
-        if sessions.contains_key(&session_id) {
-            session_events.entry(session_id).or_default().push(index);
-        }
-    }
-
-    let (exchanges, mcp_requests, mcp_responses) = pair_events(events, &pid_session);
-    let mcp_pairs = build_mcp_pairs(mcp_requests, mcp_responses);
-
     let mut trajectories: HashMap<String, Vec<TrajectoryRow>> = HashMap::new();
     let mut inspectors: HashMap<String, Vec<InspectorRow>> = HashMap::new();
     let mut stats: HashMap<String, StatsData> = HashMap::new();
     let mut spans_by_session: HashMap<String, SpansData> = HashMap::new();
 
+    // Bucket each contributor by session once. The per-session projection loop
+    // used to re-scan the whole `procs`/`exchanges`/`mcp_pairs` lists for every
+    // session, which is quadratic when an artifact has many sessions (one
+    // process row per instance -> ~20k sessions -> ~400M filter visits).
+    let mut procs_by_session: HashMap<&str, Vec<&Proc>> = HashMap::new();
+    for proc in &procs {
+        let sid = proc_session
+            .get(&(proc.pid, proc.start_ns))
+            .map_or("run", String::as_str);
+        procs_by_session.entry(sid).or_default().push(proc);
+    }
+    let mut exchanges_by_session: HashMap<&str, Vec<&Exchange>> = HashMap::new();
+    for exchange in &exchanges {
+        exchanges_by_session
+            .entry(exchange.session_id.as_str())
+            .or_default()
+            .push(exchange);
+    }
+    let mut pairs_by_session: HashMap<&str, Vec<&McpDispatchPair>> = HashMap::new();
+    for pair in &mcp_pairs {
+        pairs_by_session
+            .entry(pair.request.session_id.as_str())
+            .or_default()
+            .push(pair);
+    }
     let session_ids: Vec<String> = sessions.keys().cloned().collect();
+    // Map each session id to its agent root once. The per-session loop used to
+    // call `root_agent` (a linear scan over all roots with a `session_id`
+    // string-format per candidate) for every session; with one root per process
+    // instance this was quadratic (~20k roots × ~20k sessions = ~400M string
+    // formats measured at ~8.4s on the proc-only artifact).
+    let mut agent_by_session: HashMap<String, &AgentIdentity> = HashMap::with_capacity(roots.len());
+    for root in &roots {
+        let sid = session_id(root);
+        agent_by_session.insert(sid, root.agent.as_ref().expect("root has agent"));
+    }
     for session_id in session_ids {
         let Some(summary) = sessions.get_mut(&session_id) else {
             continue;
         };
-        let event_indices = session_events.get(&session_id).cloned().unwrap_or_default();
-        let session_exchanges: Vec<&Exchange> = exchanges
-            .iter()
-            .filter(|exchange| exchange.session_id == session_id)
-            .collect();
-        let session_dispatches: Vec<&McpDispatchPair> = mcp_pairs
-            .iter()
-            .filter(|pair| pair.request.session_id == session_id)
-            .collect();
-        let session_procs: Vec<&Proc> = procs
-            .values()
-            .filter(|proc| {
-                pid_session
-                    .get(&proc.pid)
-                    .is_some_and(|mapped| *mapped == session_id)
-            })
-            .collect();
+        let event_indices = session_events
+            .remove(session_id.as_str())
+            .unwrap_or_default();
+        let session_exchanges: &[&Exchange] = exchanges_by_session
+            .get(session_id.as_str())
+            .map_or(&[], Vec::as_slice);
+        let session_dispatches: &[&McpDispatchPair] = pairs_by_session
+            .get(session_id.as_str())
+            .map_or(&[], Vec::as_slice);
+        let session_procs: &[&Proc] = procs_by_session
+            .get(session_id.as_str())
+            .map_or(&[], Vec::as_slice);
 
         let mut metrics = SessionMetrics::default();
-        accumulate_metrics(&mut metrics, &session_exchanges, &session_dispatches);
+        accumulate_metrics(&mut metrics, session_exchanges, session_dispatches);
 
         let context = SessionContext {
             run_id,
             session_id: &session_id,
             events,
             event_indices: &event_indices,
-            exchanges: &session_exchanges,
-            dispatches: &session_dispatches,
-            procs: &session_procs,
+            exchanges: session_exchanges,
+            dispatches: session_dispatches,
+            procs: session_procs,
         };
         let effect_rows = build_trajectory_rows(&context, summary, &mut inspectors);
         trajectories.insert(session_id.clone(), effect_rows);
@@ -873,7 +1020,7 @@ pub(crate) fn project_records(
         // span tree consumes them.
         finalize_session_summary(summary, &metrics, &SpanMetrics::default());
         let profile = summary.profile.clone();
-        let agent = root_agent(&session_id, &roots).cloned();
+        let agent = agent_by_session.get(&session_id).copied().cloned();
         let (spans_data, span_metrics) = build_spans(&context, &profile, summary, agent.as_ref());
         summary.spans = spans_data.spans.len() as u64;
         summary.memory_reads = spans_data
@@ -986,9 +1133,10 @@ pub(crate) fn project_records(
 }
 
 /// Pair HTTP request/completion events exactly as contract §7 describes.
-fn pair_events(
+fn pair_events<'a>(
     events: &[EventRecord],
-    pid_session: &HashMap<u32, String>,
+    session_for: impl Fn(u32, u64) -> &'a str,
+    process_exits: &HashMap<u32, Vec<ProcessExit>>,
 ) -> (Vec<Exchange>, Vec<McpRef>, Vec<McpRef>) {
     #[derive(Default)]
     struct KeyState {
@@ -997,18 +1145,19 @@ fn pair_events(
     }
 
     let mut exchanges: Vec<Exchange> = Vec::new();
-    let mut states: HashMap<PairKey, KeyState> = HashMap::new();
+    let mut states: HashMap<(PairKey, usize, &str), KeyState> = HashMap::new();
+    // Use event time because different producers may publish out of order.
+    let scoped_key = |key: PairKey, timestamp_ns, session_id| {
+        let exits_before = process_exits.get(&key.pid).map_or(0, |exits| {
+            exits.partition_point(|exit| exit.timestamp_ns <= timestamp_ns)
+        });
+        (key, exits_before, session_id)
+    };
     let mut mcp_requests = Vec::new();
     let mut mcp_responses = Vec::new();
 
-    let session_for = |pid: u32| -> String {
-        pid_session
-            .get(&pid)
-            .cloned()
-            .unwrap_or_else(|| "run".to_string())
-    };
-
     for event in events {
+        let session_id = session_for(event.pid, event.timestamp_ns);
         let data = event.data.get("data").and_then(Value::as_object);
         let message_type = data
             .and_then(|data| data.get("message_type"))
@@ -1029,14 +1178,14 @@ fn pair_events(
                     CallKind::McpRequest => mcp_requests.push(McpRef {
                         event_seq: event.seq,
                         event_ts: event.timestamp_ns,
-                        session_id: session_for(event.pid),
+                        session_id: session_id.to_owned(),
                         pid: event.pid,
                         observation,
                     }),
                     CallKind::McpResponse => mcp_responses.push(McpRef {
                         event_seq: event.seq,
                         event_ts: event.timestamp_ns,
-                        session_id: session_for(event.pid),
+                        session_id: session_id.to_owned(),
                         pid: event.pid,
                         observation,
                     }),
@@ -1048,7 +1197,7 @@ fn pair_events(
         let Some(key) = pair_key(event) else {
             // `pid=0` events cannot be paired. An LLM response without a key
             // is still an unpaired observed exchange, never a paired one.
-            collect_orphan_observation(&mut exchanges, event, &session_for(event.pid));
+            collect_orphan_observation(&mut exchanges, event, session_id);
             continue;
         };
 
@@ -1061,7 +1210,9 @@ fn pair_events(
                 // JSON-RPC observations pair by (pid, rpc_id) instead.
                 continue;
             }
-            let state = states.entry(key).or_default();
+            let state = states
+                .entry(scoped_key(key, event.timestamp_ns, session_id))
+                .or_default();
             state.last_exchange = None;
             state.outstanding.push_back(RequestRef {
                 event_seq: event.seq,
@@ -1092,7 +1243,13 @@ fn pair_events(
         let first_content_time = data
             .and_then(|data| data.get("first_content_time"))
             .and_then(Value::as_u64);
-        let state = states.entry(key).or_default();
+        let response_end_time = data
+            .and_then(|data| data.get("end_time_ns"))
+            .and_then(Value::as_u64)
+            .unwrap_or(event.timestamp_ns);
+        let state = states
+            .entry(scoped_key(key, event.timestamp_ns, session_id))
+            .or_default();
 
         // A second completion on the same key with no new request between is a
         // supplement of the same exchange (http_parser + sse_processor views).
@@ -1101,7 +1258,7 @@ fn pair_events(
             exchange.end_ns = Some(
                 exchange
                     .end_ns
-                    .map_or(event.timestamp_ns, |end| end.max(event.timestamp_ns)),
+                    .map_or(response_end_time, |end| end.max(response_end_time)),
             );
             if exchange.first_content_time.is_none() {
                 exchange.first_content_time = first_content_time;
@@ -1115,12 +1272,12 @@ fn pair_events(
                 // Response without a witnessed request: unpaired, never paired.
                 let index = exchanges.len();
                 let mut exchange = Exchange {
-                    session_id: session_for(event.pid),
+                    session_id: session_id.to_owned(),
                     pid: event.pid,
                     requests: Vec::new(),
                     observations: Vec::new(),
                     first_content_time,
-                    end_ns: Some(event.timestamp_ns),
+                    end_ns: Some(response_end_time),
                     pairing: ExchangePairing::Unpaired,
                 };
                 push_completions(&mut exchange, event, llm_observations);
@@ -1131,12 +1288,12 @@ fn pair_events(
                 let request = state.outstanding.pop_front().expect("one request");
                 let index = exchanges.len();
                 let mut exchange = Exchange {
-                    session_id: session_for(event.pid),
+                    session_id: session_id.to_owned(),
                     pid: event.pid,
                     requests: vec![request],
                     observations: Vec::new(),
                     first_content_time,
-                    end_ns: Some(event.timestamp_ns),
+                    end_ns: Some(response_end_time),
                     pairing: ExchangePairing::Paired,
                 };
                 push_completions(&mut exchange, event, llm_observations);
@@ -1148,12 +1305,12 @@ fn pair_events(
                 let requests: Vec<RequestRef> = state.outstanding.drain(..).collect();
                 let index = exchanges.len();
                 let mut exchange = Exchange {
-                    session_id: session_for(event.pid),
+                    session_id: session_id.to_owned(),
                     pid: event.pid,
                     requests,
                     observations: Vec::new(),
                     first_content_time,
-                    end_ns: Some(event.timestamp_ns),
+                    end_ns: Some(response_end_time),
                     pairing: ExchangePairing::Ambiguous,
                 };
                 push_completions(&mut exchange, event, llm_observations);
@@ -1167,7 +1324,7 @@ fn pair_events(
     for state in states.values_mut() {
         for request in state.outstanding.drain(..) {
             exchanges.push(Exchange {
-                session_id: session_for(request.pid),
+                session_id: session_for(request.pid, request.timestamp_ns).to_owned(),
                 pid: request.pid,
                 requests: vec![request],
                 observations: Vec::new(),
@@ -1476,13 +1633,6 @@ fn empty_session(run_id: &str) -> SessionSummary {
     }
 }
 
-fn root_agent<'a>(target_session: &str, roots: &'a [Proc]) -> Option<&'a AgentIdentity> {
-    roots
-        .iter()
-        .find(|root| session_id(root) == target_session)
-        .and_then(|root| root.agent.as_ref())
-}
-
 fn finalize_session_summary(
     summary: &mut SessionSummary,
     metrics: &SessionMetrics,
@@ -1592,18 +1742,23 @@ fn build_trajectory_rows(
     } = *context;
     let root_span = session_span_id(session_id);
     let mut rows = Vec::new();
+    // One process can have several generations; the *latest* agent identity is
+    // the best default for rows that only carry a PID. Precompute once instead
+    // of scanning the process list for every effect row.
+    let mut agent_by_pid: HashMap<u32, AgentIdentity> = HashMap::new();
+    for proc in session_procs.iter().rev() {
+        if let Some(agent) = proc.agent.clone() {
+            agent_by_pid.entry(proc.pid).or_insert(agent);
+        }
+    }
     let agent_for = |pid: u32| -> Option<AgentIdentity> {
-        session_procs
-            .iter()
-            .find(|proc| proc.pid == pid)
-            .and_then(|proc| proc.agent.clone())
+        agent_by_pid
+            .get(&pid)
+            .cloned()
             .or_else(|| summary.agent.clone())
     };
 
-    let process_spans: HashMap<u32, String> = session_procs
-        .iter()
-        .map(|proc| (proc.pid, process_span_id(session_id, proc.pid)))
-        .collect();
+    let processes: ProcIndex<'_> = ProcIndex::new(session_procs);
 
     let linked = link_dispatches(session_id, exchanges, dispatches);
 
@@ -1635,7 +1790,13 @@ fn build_trajectory_rows(
             });
         }
 
-        let process_span = process_spans.get(&event.pid).cloned();
+        if event.source != "file_access"
+            && !name.starts_with("NETWORK_")
+            && !matches!(name, "EXEC" | "PROCESS_SNAPSHOT")
+        {
+            continue;
+        }
+        let process_span = process_parent_span(session_id, event.pid, ts, &processes);
         let dispatch_window = unique_dispatch_window(session_id, event.pid, ts, dispatches);
         let (parent_span_id, basis) = match (&dispatch_window, &process_span) {
             (Some(span), _) => (Some(span.clone()), "pid_dispatch_window"),
@@ -1780,13 +1941,8 @@ fn build_trajectory_rows(
 
         if orphan {
             let timestamp = exchange.end_ns.unwrap_or(0);
-            let (parent, _) = request_parent_span(
-                exchange.pid,
-                timestamp,
-                session_procs,
-                &process_spans,
-                &root_span,
-            );
+            let (parent, _) =
+                request_parent_span(session_id, exchange.pid, timestamp, &processes, &root_span);
             rows.push(request_row(
                 session_id,
                 exchange,
@@ -1798,10 +1954,10 @@ fn build_trajectory_rows(
         } else {
             for request in &exchange.requests {
                 let (parent, _) = request_parent_span(
+                    session_id,
                     request.pid,
                     request.timestamp_ns,
-                    session_procs,
-                    &process_spans,
+                    &processes,
                     &root_span,
                 );
                 rows.push(request_row(
@@ -2000,21 +2156,27 @@ fn request_row(
 /// timestamp falls inside the witnessed process lifetime, otherwise the
 /// session root (the HTTP pairing witness still holds, it just has no local
 /// process lane).
-fn request_parent_span(
+fn process_parent_span(
+    session_id: &str,
     pid: u32,
     timestamp_ns: u64,
-    procs: &[&Proc],
-    process_spans: &HashMap<u32, String>,
+    processes: &ProcIndex<'_>,
+) -> Option<String> {
+    let proc = processes.covering(pid, timestamp_ns)?;
+    Some(process_span_id(session_id, proc.pid, proc.start_ns))
+}
+
+fn request_parent_span(
+    session_id: &str,
+    pid: u32,
+    timestamp_ns: u64,
+    processes: &ProcIndex<'_>,
     root_span: &str,
 ) -> (String, &'static str) {
-    if let Some(proc) = procs.iter().find(|proc| proc.pid == pid)
-        && timestamp_ns >= proc.start_ns
-        && proc.exit_ns.is_none_or(|exit| timestamp_ns <= exit)
-        && let Some(span) = process_spans.get(&pid)
-    {
-        return (span.clone(), "pid_process");
+    match process_parent_span(session_id, pid, timestamp_ns, processes) {
+        Some(span) => (span, "pid_process"),
+        None => (root_span.to_string(), "http_pairing"),
     }
-    (root_span.to_string(), "http_pairing")
 }
 
 /// Link a dispatch to a proposal only when both sides carry a canonical
@@ -2142,7 +2304,6 @@ fn build_spans(
     let root_span = session_span_id(session_id);
     let mut metrics = SpanMetrics::default();
     let mut spans: Vec<Span> = Vec::new();
-
     let mut root_attributes = common_attributes(run_id, session_id, profile);
     root_attributes.push(Attribute::string("mtl.span.kind", "session"));
     root_attributes.push(Attribute::string(
@@ -2179,10 +2340,7 @@ fn build_spans(
         open: root_end.is_none(),
     });
 
-    let process_spans: HashMap<u32, String> = session_procs
-        .iter()
-        .map(|proc| (proc.pid, process_span_id(session_id, proc.pid)))
-        .collect();
+    let processes: ProcIndex<'_> = ProcIndex::new(session_procs);
     let span_context = SpanContext {
         trace_id: &trace_id,
         run_id,
@@ -2205,10 +2363,10 @@ fn build_spans(
         if orphan {
             let span_id = request_span_id(session_id, request_key);
             let (parent, basis) = request_parent_span(
+                session_id,
                 exchange.pid,
                 request_timestamp,
-                session_procs,
-                &process_spans,
+                &processes,
                 &root_span,
             );
             spans.push(request_span(
@@ -2224,10 +2382,10 @@ fn build_spans(
             for request in &exchange.requests {
                 let span_id = request_span_id(session_id, request.event_seq);
                 let (parent, basis) = request_parent_span(
+                    session_id,
                     request.pid,
                     request.timestamp_ns,
-                    session_procs,
-                    &process_spans,
+                    &processes,
                     &root_span,
                 );
                 spans.push(request_span(
@@ -2289,7 +2447,7 @@ fn build_spans(
 
     // Process spans (pid ancestry witnessed by the artifact).
     for proc in session_procs {
-        let span_id = process_span_id(session_id, proc.pid);
+        let span_id = process_span_id(session_id, proc.pid, proc.start_ns);
         let mut attributes = common_attributes(run_id, session_id, profile);
         attributes.push(Attribute::string("mtl.span.kind", "process"));
         attributes.push(Attribute::int("process.pid", u64::from(proc.pid)));
@@ -2407,7 +2565,8 @@ fn build_spans(
         let span_id = effect_span_id(session_id, event.seq);
         let dispatch_window =
             unique_dispatch_window(session_id, event.pid, event.timestamp_ns, dispatches);
-        let process_span = process_spans.get(&event.pid).cloned();
+        let process_span =
+            process_parent_span(session_id, event.pid, event.timestamp_ns, &processes);
         let (parent_span, basis) = match (&dispatch_window, &process_span) {
             (Some(span), _) => (span.clone(), "pid_dispatch_window"),
             (None, Some(span)) => (span.clone(), "pid_process"),
@@ -2605,11 +2764,19 @@ fn duration_ms(start: u64, end: Option<u64>) -> Option<u64> {
 }
 
 fn pre_order_spans(spans: Vec<Span>, root_span: &str) -> Vec<Span> {
+    // Index every span id once so parent-existence and root lookup are O(1)
+    // instead of a full scan per span (the old inner `spans.iter().any(..)`
+    // made a 20k-span session quadratic, ~4e8 parent comparisons).
+    let id_to_index: HashMap<&str, usize> = spans
+        .iter()
+        .enumerate()
+        .map(|(index, span)| (span.span_id.as_str(), index))
+        .collect();
     let mut by_parent: HashMap<String, Vec<usize>> = HashMap::new();
     let mut unreachable = Vec::new();
     for (index, span) in spans.iter().enumerate() {
         match span.parent_span_id.as_ref() {
-            Some(parent) if spans.iter().any(|candidate| candidate.span_id == *parent) => {
+            Some(parent) if id_to_index.contains_key(parent.as_str()) => {
                 by_parent.entry(parent.clone()).or_default().push(index);
             }
             _ => {
@@ -2623,7 +2790,7 @@ fn pre_order_spans(spans: Vec<Span>, root_span: &str) -> Vec<Span> {
         children.sort_by_key(|index| (spans[*index].start_time_ns, spans[*index].span_id.clone()));
     }
     let mut order = Vec::new();
-    let root_index = spans.iter().position(|span| span.span_id == root_span);
+    let root_index = id_to_index.get(root_span).copied();
     let mut visited = vec![false; spans.len()];
     if let Some(root_index) = root_index {
         let mut stack = vec![root_index];
@@ -2660,38 +2827,91 @@ fn session_id(proc: &Proc) -> String {
     format!("s-{}-{}", proc.pid, proc.start_ns)
 }
 
-fn has_agent_ancestor(proc: &Proc, procs: &HashMap<u32, Proc>) -> bool {
-    let mut current = proc.ppid;
-    let mut guard = 0;
-    while let Some(ppid) = current {
-        guard += 1;
-        if guard > 64 {
-            return false;
-        }
-        let Some(parent) = procs.get(&ppid) else {
-            return false;
-        };
-        if parent.agent.is_some() {
-            return true;
-        }
-        current = parent.ppid;
-    }
-    false
+/// Compute, per process instance, whether an agent root exists in its ancestor
+/// chain (`has_agent_root`) and that root's `ProcBind` identity.
+///
+/// Earlier code ran a fresh 64-hop walk from every instance, which is
+/// quadratic in the number of instances for deep trees: on a many-process
+/// artifact a cold projection spent ~9µs per process just re-walking shared
+/// ancestor paths (~184ms for 20k instances). The two passes below visit each
+/// instance once and reuse every answer (`O(n log n)` for the parent lookups),
+/// so the whole artifact, not a single process, decides the cost.
+struct RootResolution<'a> {
+    /// For every instance, the agent root it hangs under (`None` = no agent
+    /// ancestor; the instance may itself be a root).
+    root: std::collections::HashMap<(u32, u64), Option<&'a Proc>>,
+    /// Whether any agent exists in the ancestry of each instance.
+    has_agent: std::collections::HashMap<(u32, u64), bool>,
 }
 
-fn find_root(pid: u32, procs: &HashMap<u32, Proc>) -> Option<&Proc> {
-    let mut current = procs.get(&pid)?;
-    let mut guard = 0;
-    loop {
-        guard += 1;
-        if guard > 64 {
-            return None;
+fn resolve_roots<'a>(procs: &'a [Proc], index: &ProcIndex<'a>) -> RootResolution<'a> {
+    let mut out = RootResolution {
+        root: std::collections::HashMap::with_capacity(procs.len()),
+        has_agent: std::collections::HashMap::with_capacity(procs.len()),
+    };
+    // Each instance is entered once; its ancestor chain is walked once and
+    // memoized, so shared ancestors are never re-walked from every child.
+    let mut pending: Vec<&'a Proc> = procs.iter().collect();
+    while let Some(mut node) = pending.pop() {
+        let mut key = (node.pid, node.start_ns);
+        if out.root.contains_key(&key) {
+            continue;
         }
-        if current.agent.is_some() && !has_agent_ancestor(current, procs) {
-            return Some(current);
+        // Collect the unresolved chain above `node`, up to either a resolved
+        // ancestor, the top of the tree, or a cycle. There is no depth bound:
+        // each instance enters a chain at most once (the memoized walk is
+        // exact), so arbitrarily deep process trees resolve in one pass.
+        let mut chain: Vec<&'a Proc> = Vec::new();
+        // O(1) cycle/duplicate detection. `chain.iter().position(..)` made a
+        // deep chain quadratic; the set keeps the walk linear in the chain
+        // length, which matters for deliberately deep process trees.
+        let mut chain_keys: std::collections::HashSet<(u32, u64)> =
+            std::collections::HashSet::new();
+        let mut base_has_above: bool = false;
+        let mut base_root: Option<&'a Proc> = None;
+        loop {
+            if let Some(&resolved_root) = out.root.get(&key) {
+                base_root = resolved_root;
+                base_has_above = out.has_agent[&key];
+                break;
+            }
+            if !chain_keys.insert(key) {
+                // Cycle: every member has the other members as ancestors. If any
+                // member is an agent, every member has an agent ancestor and no
+                // member is a root.
+                let any_agent = chain.iter().any(|n| n.agent.is_some()) || node.agent.is_some();
+                base_root = None;
+                base_has_above = any_agent;
+                break;
+            }
+            chain.push(node);
+            match index.parent_of(node) {
+                Some(parent) => {
+                    node = parent;
+                    key = (node.pid, node.start_ns);
+                }
+                None => break,
+            }
         }
-        current = procs.get(&current.ppid?)?;
+        // Resolve downward (top of the chain first) so every child reuses the
+        // parent's answer. `has_above` is "any agent strictly above this node".
+        let mut has_above = base_has_above;
+        let mut current_root = base_root;
+        for unresolved in chain.iter().rev() {
+            let unresolved_key = (unresolved.pid, unresolved.start_ns);
+            let is_agent = unresolved.agent.is_some();
+            let node_root = if is_agent && !has_above {
+                Some(*unresolved)
+            } else {
+                current_root
+            };
+            out.root.insert(unresolved_key, node_root);
+            out.has_agent.insert(unresolved_key, has_above);
+            current_root = node_root;
+            has_above = has_above || is_agent;
+        }
     }
+    out
 }
 
 fn agent_identity(agent: crate::framework::agents::AgentRef) -> AgentIdentity {
@@ -2705,6 +2925,15 @@ fn agent_identity(agent: crate::framework::agents::AgentRef) -> AgentIdentity {
     }
 }
 
+/// Compute, per process instance, whether an agent root exists in its ancestor
+/// chain (`has_agent_root`) and that root's `ProcBind` identity.
+///
+/// Earlier code ran a fresh 64-hop walk from every instance, which is
+/// quadratic in the number of instances for deep trees: on a many-process
+/// artifact a cold projection spent ~9µs per process just re-walking shared
+/// ancestor paths (~184ms for 20k instances). The two passes below visit each
+/// instance once and reuse every answer (`O(n log n)` for the parent lookups),
+/// so the whole artifact, not a single process, decides the cost.
 /// Usage buckets for a list-price estimate.
 ///
 /// `input` is the canonical prompt total minus cache read/write: cache tokens
@@ -2973,6 +3202,24 @@ mod tests {
     /// boot+200s (epoch). The request is inside the process lifetime, so it
     /// must attach to the same-pid process lane.
     #[test]
+    fn archived_process_uses_its_capture_clock_for_identity() {
+        let observed = 1_600_000_100_000_000_000_u64;
+        let path = write_events(vec![serde_json::json!({
+            "timestamp_ns": observed, "pid": 4301, "comm": "node", "source": "process",
+            "data": {"event": "EXEC", "pid": 4301, "ppid": 1, "comm": "node",
+                     "filename": "/usr/bin/claude", "start_time_ns": 90_000_000_000_u64,
+                     "timestamp": 100_000_000_000_u64}
+        })]);
+        let run = project_events("archive", &path);
+        std::fs::remove_file(path).ok();
+        assert_eq!(run.sessions.len(), 1);
+        assert_eq!(
+            run.sessions[0].root_start_ns,
+            Some(observed - 10_000_000_000)
+        );
+    }
+
+    #[test]
     fn request_attaches_to_the_process_lane_on_a_real_two_clock_artifact() {
         let boot_ns = crate::framework::core::timestamp::get_boot_time_ns();
         let proc_start_boot_ns = 100 * 1_000_000_000; // boot + 100s
@@ -3063,16 +3310,55 @@ mod tests {
         let run = project_events("run", &path);
         let _ = std::fs::remove_file(&path);
 
-        let session = run.sessions.first().expect("one session");
-        let spans = &run.spans.get(&session.session_id).unwrap().spans;
+        let agent = run
+            .sessions
+            .iter()
+            .find(|session| session.root_pid == Some(4_102))
+            .unwrap();
+        assert_eq!(agent.requests, 0);
+        let fallback = run
+            .sessions
+            .iter()
+            .find(|session| session.session_id == "run")
+            .unwrap();
+        assert_eq!(fallback.requests, 1);
+        assert_eq!(run.diagnostics.requests_paired, 1);
+        let spans = &run.spans[&fallback.session_id].spans;
         let request_span = spans.iter().find(|span| span.kind == "CLIENT").unwrap();
-        assert_ne!(
-            span_link_basis(request_span),
-            Some("pid_process"),
-            "a request observed 800s before the process started must not attach to \
-             that process lane; the start guard is vacuous while it compares epoch ns \
-             against raw boot ns"
+        assert_eq!(span_link_basis(request_span), Some("http_pairing"));
+    }
+
+    #[test]
+    fn ttft_and_latency_ignore_wait_time_before_the_request_was_sent() {
+        let mut lines = agent_root(4_001);
+        let request_ts = 2_000_000_000_u64;
+        let response_ts = 3_000_000_000_u64;
+        let first_content = 2_200_000_000_u64;
+        lines.push(http_request(request_ts, 4_001, 987, "/v1/messages"));
+        // The event timestamp of the response is when it was *observed* (e.g.
+        // end of chunk or close), which might be arbitrarily delayed by polling
+        // or pairing. The latency and TTFT must use the captured events' own
+        // timing facts, not the observation time.
+        let mut response = http_response(
+            4_000_000_000,
+            4_001,
+            987,
+            vec![observation("anthropic", "llm_response", "completed")],
         );
+        response["data"]["first_content_time"] = serde_json::json!(first_content);
+        response["data"]["end_time_ns"] = serde_json::json!(response_ts);
+        lines.push(response);
+        let path = write_events(lines);
+        let run = project_events("demo", &path);
+        std::fs::remove_file(path).ok();
+        let session = &run.sessions[0];
+        let request = run.trajectories[&session.session_id]
+            .iter()
+            .find(|row| row.kind == "request")
+            .unwrap();
+        assert_eq!(request.ttft_ms, Some(200));
+        assert_eq!(request.duration_ms, Some(1_000));
+        assert_eq!(session.llm_ms, Some(1_000));
     }
 
     #[test]
@@ -3207,6 +3493,32 @@ mod tests {
     }
 
     #[test]
+    fn http_exchange_does_not_pair_across_a_process_exit() {
+        let pid = 4_301;
+        // Different sources can publish in an order other than event time.
+        let path = write_events(vec![
+            process_exec(1_000, pid, 1, "claude"),
+            http_request(2_000, pid, 77, "/v1/messages"),
+            http_response(
+                5_000,
+                pid,
+                77,
+                vec![observation("anthropic", "llm_response", "completed")],
+            ),
+            serde_json::json!({
+                "timestamp_ns": 3_000, "pid": pid, "source": "process",
+                "data": {"event": "EXIT"}
+            }),
+        ]);
+        let run = project_events("demo", &path);
+        std::fs::remove_file(path).ok();
+
+        assert_eq!(run.diagnostics.requests_paired, 0);
+        assert_eq!(run.diagnostics.requests_total, 2);
+        assert_eq!(run.diagnostics.requests_unpaired, 2);
+    }
+
+    #[test]
     fn response_without_request_stays_unpaired() {
         let path = write_events(vec![
             process_exec(1_000, 4_301, 1, "claude"),
@@ -3226,6 +3538,37 @@ mod tests {
         let stats = run.stats.get(&session.session_id).unwrap();
         assert_eq!(stats.unpaired_requests, 1);
         assert_eq!(stats.derivation, "request_only");
+    }
+
+    #[test]
+    fn pidless_model_response_stays_visible_beside_an_agent_session() {
+        let path = write_events(vec![
+            process_exec(1_000, 4_301, 1, "claude"),
+            http_response(
+                3_000_000_000,
+                0,
+                77,
+                vec![observation("anthropic", "llm_response", "completed")],
+            ),
+        ]);
+        let run = project_events("demo", &path);
+        std::fs::remove_file(path).ok();
+
+        assert_eq!(run.diagnostics.requests_total, 1);
+        assert_eq!(run.diagnostics.requests_unpaired, 1);
+        assert_eq!(run.diagnostics.requests_paired, 0);
+        assert_eq!(run.sessions.len(), 2);
+        let fallback = run.sessions.iter().find(|s| s.session_id == "run").unwrap();
+        assert_eq!(fallback.requests, 1);
+        assert_eq!(fallback.root_pid, None);
+        assert_eq!(
+            run.sessions
+                .iter()
+                .find(|s| s.root_pid == Some(4_301))
+                .unwrap()
+                .requests,
+            0
+        );
     }
 
     #[test]
@@ -3459,6 +3802,159 @@ mod tests {
     }
 
     #[test]
+    fn agent_with_a_parent_cycle_still_owns_the_cycle_members() {
+        // C (agent) is the parent of A; A and B point at each other (a cycle
+        // among non-agent processes). The agent must still own both cycle
+        // members: C has no agent ancestor and becomes the only root; A and B
+        // have the agent C above them, so they are never roots. This pins the
+        // cycle handling in `resolve_roots` for the "cycle + agent prefix"
+        // combination (single-node self-reference is covered separately).
+        let mut lines = Vec::new();
+        lines.push(serde_json::json!({
+            "timestamp_ns": 1_000, "pid": 4_601, "comm": "claude", "source": "process",
+            "data": {"event": "EXEC", "pid": 4_601, "ppid": 1, "comm": "claude",
+                     "filename": "/usr/bin/claude", "start_time_ns": 1_000}
+        }));
+        // A's parent is C; B's parent is A; A's *kernel* parent is B -> A/B cycle.
+        lines.push(serde_json::json!({
+            "timestamp_ns": 2_000, "pid": 4_602, "comm": "tool", "source": "process",
+            "data": {"event": "EXEC", "pid": 4_602, "ppid": 4_601, "comm": "tool",
+                     "filename": "/bin/tool", "start_time_ns": 2_000}
+        }));
+        lines.push(serde_json::json!({
+            "timestamp_ns": 3_000, "pid": 4_603, "comm": "tool", "source": "process",
+            "data": {"event": "EXEC", "pid": 4_603, "ppid": 4_602, "comm": "tool",
+                     "filename": "/bin/tool", "start_time_ns": 3_000}
+        }));
+        // Re-declare A with its kernel parent being B (completing A<->B cycle).
+        lines.push(serde_json::json!({
+            "timestamp_ns": 2_000, "pid": 4_602, "comm": "tool", "source": "process",
+            "data": {"event": "EXEC", "pid": 4_602, "ppid": 4_603, "comm": "tool",
+                     "filename": "/bin/tool", "start_time_ns": 2_000}
+        }));
+        let path = write_events(lines);
+        let run = project_events("demo", &path);
+        std::fs::remove_file(path).ok();
+        let roots: Vec<_> = run
+            .sessions
+            .iter()
+            .filter(|s| s.derivation == "agent_root")
+            .collect();
+        assert_eq!(roots.len(), 1, "the agent C is the only root");
+        assert_eq!(roots[0].root_pid, Some(4_601));
+    }
+
+    #[test]
+    fn every_embedded_profile_with_an_exe_basename_rule_attributes_its_session() {
+        // Structural generalization coverage: instead of one hand-written test
+        // per product (claude/codex/gemini existed), this walks the embedded
+        // catalog and pins attribution for *every* profile that matches on
+        // `exe_basename`. A catalog edit that breaks attribution for any
+        // product (cursor, windsurf, aider, openhands, …) now fails here
+        // without someone having remembered to write its test.
+        let set = crate::framework::agents::profile::ProfileSet::embedded();
+        let mut covered = 0usize;
+        for profile in set.profiles() {
+            let basenames: Vec<&str> = profile
+                .match_rules
+                .iter()
+                .filter(|rule| {
+                    matches!(
+                        rule.kind,
+                        crate::framework::agents::profile::MatchKind::ExeBasename
+                    )
+                })
+                .map(|rule| rule.value.as_str())
+                .collect();
+            if basenames.is_empty() {
+                continue;
+            }
+            covered += 1;
+            let comm = basenames[0];
+            let pid = 60_000 + covered as u32;
+            let path = write_events(vec![process_exec(1_000, pid, 1, comm)]);
+            let run = project_events("demo", &path);
+            std::fs::remove_file(path).ok();
+            let session = run
+                .sessions
+                .iter()
+                .find(|s| s.root_pid == Some(pid))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "no session attributed for profile {} (basename {comm})",
+                        profile.id
+                    )
+                });
+            assert_eq!(
+                session.agent.as_ref().map(|a| a.name.as_str()),
+                Some(profile.display_name.as_str()),
+                "profile {} must attribute as {}",
+                profile.id,
+                profile.display_name
+            );
+        }
+        assert!(
+            covered >= 10,
+            "expected the catalog to keep >=10 exe_basename profiles, got {covered}"
+        );
+    }
+
+    #[test]
+    fn deep_agent_chain_beyond_old_hop_bound_still_attributes_the_root() {
+        // A chain deeper than the old 64-hop walk bound: the leaf's agent
+        // ancestor at the top must still become the session root. The
+        // memoized walk is exact, so the arbitrary depth bound must not
+        // resurface as lost attribution.
+        let depth = 70usize;
+        let mut lines = Vec::new();
+        for level in 0..=depth {
+            let pid = 5_000 + level as u32;
+            let ppid = if level == 0 {
+                1
+            } else {
+                5_000 + level as u32 - 1
+            };
+            let comm = if level == 0 { "claude" } else { "tool" };
+            let ts = 1_000 + level as u64 * 1_000;
+            lines.push(serde_json::json!({
+                "timestamp_ns": ts, "pid": pid, "comm": comm, "source": "process",
+                "data": {"event": "EXEC", "pid": pid, "ppid": ppid, "comm": comm,
+                         "filename": "/usr/bin/claude", "start_time_ns": ts,
+                         "parent_start_time_ns": if level == 0 { 0 } else { ts - 1_000 }}
+            }));
+        }
+        let path = write_events(lines);
+        let run = project_events("demo", &path);
+        std::fs::remove_file(path).ok();
+        let session = run
+            .sessions
+            .iter()
+            .find(|session| session.root_pid == Some(5_000))
+            .expect("top agent must be a session root");
+        assert_eq!(session.derivation, "agent_root");
+    }
+
+    #[test]
+    fn self_referencing_ppid_does_not_make_an_agent_its_own_ancestor() {
+        // A process whose ppid points at itself must still be its own session
+        // root when it is an agent: an agent cannot be its own ancestor.
+        let pid = 4_901;
+        let path = write_events(vec![serde_json::json!({
+            "timestamp_ns": 1_000, "pid": pid, "comm": "claude", "source": "process",
+            "data": {"event": "EXEC", "pid": pid, "ppid": pid, "comm": "claude",
+                     "filename": "/usr/bin/claude", "start_time_ns": 1_000}
+        })]);
+        let run = project_events("demo", &path);
+        std::fs::remove_file(path).ok();
+        let session = run
+            .sessions
+            .iter()
+            .find(|session| session.root_pid == Some(pid))
+            .expect("self-referencing agent must still become a session root");
+        assert_eq!(session.derivation, "agent_root");
+    }
+
+    #[test]
     fn memory_paths_are_classified_without_exposing_the_path() {
         let mut lines = agent_root(4_902);
         lines.push(serde_json::json!({
@@ -3516,6 +4012,31 @@ mod tests {
             .expect("memory span must carry a target digest");
         assert_eq!(digest.len(), 64);
         assert!(digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn minimal_session_emits_root_then_process_spans_in_deterministic_order() {
+        // One process, no requests/effects/dispatches: the session must still
+        // expose a coherent span tree (root first, then the process span), and
+        // the order must not depend on traversal internals. This pins the
+        // fast path that skips empty effect/exchange/dispatch loops.
+        let pid = 5_101;
+        let path = write_events(vec![process_exec(1_000, pid, 1, "claude")]);
+        let run = project_events("demo", &path);
+        std::fs::remove_file(path).ok();
+        let session = run
+            .sessions
+            .iter()
+            .find(|s| s.root_pid == Some(pid))
+            .expect("agent session");
+        let spans = &run.spans[&session.session_id].spans;
+        assert_eq!(spans.len(), 2, "root + process span for a bare process");
+        assert_eq!(spans[0].parent_span_id, None, "root first");
+        assert_eq!(spans[0].span_id, session_span_id(&session.session_id));
+        assert_eq!(
+            spans[1].parent_span_id.as_deref(),
+            Some(spans[0].span_id.as_str())
+        );
     }
 
     #[test]
@@ -3582,6 +4103,266 @@ mod tests {
         );
         assert_eq!(span_link_basis(request_span), Some("pid_process"));
         assert_eq!(session.spans, spans.len() as u64);
+    }
+
+    #[test]
+    fn codex_pid_reuse_generates_separate_sessions_too() {
+        // The attribution optimizations (ProcIndex, root resolution
+        // memoization, session bucketing) are exercised by claude-only tests;
+        // this pins them for a *different* embedded agent profile (Codex CLI,
+        // matched by exe_basename "codex") so a profile-specific regression is
+        // visible even when every fixture uses "claude".
+        let pid = 4_800;
+        let path = write_events(vec![
+            process_exec(1_000, pid, 1, "codex"),
+            http_request(1_500, pid, 77, "/v1/messages"),
+            serde_json::json!({
+                "timestamp_ns": 2_000, "pid": pid, "source": "process",
+                "data": {"event": "EXIT", "start_time_ns": 1_000}
+            }),
+            process_exec(3_000, pid, 1, "codex"),
+            http_request(3_500, pid, 88, "/v1/messages"),
+        ]);
+        let run = project_events("demo", &path);
+        std::fs::remove_file(path).ok();
+        let roots: Vec<_> = run
+            .sessions
+            .iter()
+            .filter(|s| s.root_pid == Some(pid))
+            .collect();
+        assert_eq!(roots.len(), 2, "two codex generations make two sessions");
+        let first = roots
+            .iter()
+            .find(|s| s.root_start_ns == Some(1_000))
+            .unwrap();
+        assert_eq!(first.requests, 1);
+        assert_eq!(
+            first.agent.as_ref().map(|a| a.name.as_str()),
+            Some("Codex CLI")
+        );
+        let second = roots
+            .iter()
+            .find(|s| s.root_start_ns == Some(3_000))
+            .unwrap();
+        assert_eq!(second.requests, 1);
+        assert_eq!(
+            second.agent.as_ref().map(|a| a.name.as_str()),
+            Some("Codex CLI")
+        );
+        assert_eq!(run.sessions.len(), 2);
+    }
+
+    #[test]
+    fn gemini_session_is_attributed_with_its_agent_identity() {
+        // Third embedded profile (Gemini CLI, exe_basename "gemini"): a single
+        // process with a request must form one agent session named Gemini CLI.
+        // Extends the non-claude attribution coverage (codex test above) so the
+        // optimization regressions cannot hide behind a claude-only corpus.
+        let pid = 4_900;
+        let path = write_events(vec![
+            process_exec(1_000, pid, 1, "gemini"),
+            http_request(1_500, pid, 77, "/v1/messages"),
+            serde_json::json!({
+                "timestamp_ns": 2_000, "pid": pid, "source": "process",
+                "data": {"event": "EXIT", "start_time_ns": 1_000}
+            }),
+        ]);
+        let run = project_events("demo", &path);
+        std::fs::remove_file(path).ok();
+        let session = run
+            .sessions
+            .iter()
+            .find(|s| s.root_pid == Some(pid))
+            .expect("gemini agent session");
+        assert_eq!(session.requests, 1);
+        assert_eq!(
+            session.agent.as_ref().map(|a| a.name.as_str()),
+            Some("Gemini CLI")
+        );
+        assert_eq!(run.sessions.len(), 1);
+    }
+
+    #[test]
+    fn reused_pid_does_not_drop_the_older_session_nor_its_events() {
+        let pid = 4_900;
+        let path = write_events(vec![
+            process_exec(1_000, pid, 1, "claude"),
+            http_request(1_500, pid, 77, "/v1/messages"),
+            serde_json::json!({
+                "timestamp_ns": 2_000, "pid": pid, "source": "process",
+                "data": {"event": "EXIT", "start_time_ns": 1_000}
+            }),
+            process_exec(3_000, pid, 1, "claude"),
+            http_request(3_500, pid, 88, "/v1/messages"),
+        ]);
+        let run = project_events("demo", &path);
+        std::fs::remove_file(path).ok();
+        let roots: Vec<_> = run
+            .sessions
+            .iter()
+            .filter(|s| s.root_pid == Some(pid))
+            .collect();
+        assert_eq!(
+            roots.len(),
+            2,
+            "two instances of the same PID make two sessions"
+        );
+        let first = roots
+            .iter()
+            .find(|s| s.root_start_ns == Some(1_000))
+            .unwrap();
+        assert_eq!(first.requests, 1);
+        let second = roots
+            .iter()
+            .find(|s| s.root_start_ns == Some(3_000))
+            .unwrap();
+        assert_eq!(second.requests, 1);
+    }
+
+    #[test]
+    fn child_of_reused_parent_without_exit_witness_belongs_to_live_generation() {
+        let parent = 4_900;
+        let path = write_events(vec![
+            process_exec(1_000, parent, 1, "claude"),
+            process_exec(3_000, parent, 1, "claude"),
+            serde_json::json!({
+                "timestamp_ns": 3_500, "pid": 4_901, "comm": "sh", "source": "process",
+                "data": {"event": "EXEC", "pid": 4_901, "ppid": parent, "comm": "sh",
+                         "filename": "/bin/sh", "start_time_ns": 3_500}
+            }),
+            http_request(3_600, 4_901, 77, "/v1/messages"),
+        ]);
+        let run = project_events("demo", &path);
+        std::fs::remove_file(path).ok();
+        let roots: Vec<_> = run
+            .sessions
+            .iter()
+            .filter(|session| session.root_pid == Some(parent))
+            .collect();
+        assert_eq!(
+            roots.len(),
+            2,
+            "two parent generations keep separate sessions"
+        );
+        let live = roots
+            .iter()
+            .find(|session| session.root_start_ns == Some(3_000))
+            .unwrap();
+        let old = roots
+            .iter()
+            .find(|session| session.root_start_ns == Some(1_000))
+            .unwrap();
+        assert_eq!(
+            live.requests, 1,
+            "child request belongs to the live generation"
+        );
+        assert_eq!(old.requests, 0);
+    }
+
+    #[test]
+    fn children_of_a_reused_parent_pid_do_not_inherit_the_old_session() {
+        let parent = 4_900;
+        let path = write_events(vec![
+            process_exec(1_000, parent, 1, "claude"),
+            process_exec(1_500, 4_901, parent, "sh"),
+            process_exec(3_000, 4_902, parent, "sh"),
+            serde_json::json!({
+                "timestamp_ns": 2_000, "pid": parent, "source": "process",
+                "data": {"event": "EXIT", "start_time_ns": 1_000}
+            }),
+            http_request(1_600, 4_901, 77, "/v1/messages"),
+            http_request(3_100, 4_902, 77, "/v1/messages"),
+        ]);
+        let run = project_events("demo", &path);
+        std::fs::remove_file(path).ok();
+        let agent = run
+            .sessions
+            .iter()
+            .find(|session| session.root_pid == Some(parent))
+            .unwrap();
+        assert_eq!(agent.requests, 1);
+        let fallback = run
+            .sessions
+            .iter()
+            .find(|session| session.session_id == "run")
+            .unwrap();
+        assert_eq!(fallback.requests, 1);
+        assert_eq!(run.sessions.len(), 2);
+    }
+
+    #[test]
+    fn reused_pid_does_not_extend_the_retained_process_span() {
+        let pid = 4_901;
+        let exit = |timestamp_ns: u64, start_time_ns: u64| {
+            serde_json::json!({
+                "timestamp_ns": timestamp_ns, "pid": pid, "source": "process",
+                "data": {"event": "EXIT", "start_time_ns": start_time_ns}
+            })
+        };
+        let path = write_events(vec![
+            process_exec(1_000, pid, 1, "claude"),
+            exit(1_500, 200),
+            exit(2_000, 1_000),
+            process_exec(3_000, pid, 1, "node"),
+            exit(4_000, 3_000),
+        ]);
+        let run = project_events("demo", &path);
+        std::fs::remove_file(path).ok();
+        let agent_session = run
+            .sessions
+            .iter()
+            .find(|s| s.root_pid == Some(pid))
+            .unwrap();
+        let process = process_span_for(&run.spans[&agent_session.session_id].spans, u64::from(pid));
+        assert_eq!(process.start_time_ns, 1_000);
+        assert_eq!(process.end_time_ns, Some(2_000));
+    }
+
+    #[test]
+    fn effects_after_process_exit_do_not_attach_to_its_span() {
+        let pid = 4_901;
+        let path = write_events(vec![
+            process_exec(1_000, pid, 1, "claude"),
+            serde_json::json!({
+                "timestamp_ns": 3_000, "pid": pid, "source": "file_access",
+                "data": {"event": "FILE_OPEN", "filepath": "/tmp/example"}
+            }),
+            serde_json::json!({
+                "timestamp_ns": 2_000, "pid": pid, "source": "process",
+                "data": {"event": "EXIT"}
+            }),
+        ]);
+        let run = project_events("demo", &path);
+        std::fs::remove_file(path).ok();
+        let agent = run
+            .sessions
+            .iter()
+            .find(|session| session.root_pid == Some(pid))
+            .unwrap();
+        assert_eq!(agent.files, 0);
+        let fallback = run
+            .sessions
+            .iter()
+            .find(|session| session.session_id == "run")
+            .unwrap();
+        assert_eq!(fallback.files, 1);
+        let session = &fallback.session_id;
+        let spans = &run.spans[session].spans;
+        let effect = spans
+            .iter()
+            .find(|span| span.start_time_ns == 3_000 && span.name == "file access")
+            .unwrap();
+        assert_eq!(span_link_basis(effect), Some("unattributed"));
+        assert_eq!(
+            effect.parent_span_id.as_deref(),
+            Some(spans[0].span_id.as_str())
+        );
+        let row = run.trajectories[session]
+            .iter()
+            .find(|row| row.span_id == effect.span_id)
+            .unwrap();
+        assert_eq!(row.parent_span_id, effect.parent_span_id);
+        assert_eq!(run.diagnostics.unattributed_effects, 1);
     }
 
     #[test]
@@ -3979,5 +4760,58 @@ mod tests {
             serialized["value"]["arrayValue"]["values"][0]["stringValue"],
             "end_turn"
         );
+    }
+
+    #[test]
+    fn pre_order_locks_ancestry_before_parent_and_detached_after() {
+        // Build a small tree by hand: root -> a -> b, plus a detached span c.
+        // pre-order keeps every span whose parent is absent after the reachable
+        // tree, each group sorted by (start_ns, span_id). Changing the traversal
+        // order would break this contract, so the test pins it before the O(n)
+        // rewrite.
+        let root = Span {
+            trace_id: "t".into(),
+            span_id: "root".into(),
+            parent_span_id: None,
+            name: "root".into(),
+            kind: "INTERNAL".into(),
+            semantic_kind: "session".into(),
+            start_time_ns: 100,
+            end_time_ns: None,
+            duration_ms: None,
+            status: SpanStatus::unset(),
+            attributes: Vec::new(),
+            events: Vec::new(),
+            mtl_observation_id: None,
+            open: true,
+        };
+        let a = Span {
+            span_id: "a".into(),
+            parent_span_id: Some("root".into()),
+            start_time_ns: 200,
+            ..root.clone()
+        };
+        let b = Span {
+            span_id: "b".into(),
+            parent_span_id: Some("a".into()),
+            start_time_ns: 300,
+            ..root.clone()
+        };
+        let detached = Span {
+            span_id: "detached".into(),
+            parent_span_id: Some("missing".into()),
+            start_time_ns: 150,
+            ..root.clone()
+        };
+        let ordered = pre_order_spans(vec![root.clone(), detached, a.clone(), b.clone()], "root");
+        assert_eq!(
+            ordered
+                .iter()
+                .map(|span| span.span_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["root", "a", "b", "detached"],
+            "root-first, then children before siblings, then detached"
+        );
+        assert_eq!(ordered[0], root);
     }
 }

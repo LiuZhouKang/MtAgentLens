@@ -52,13 +52,13 @@ use crate::responsibility::cers::{
     summarize,
 };
 use crate::responsibility::types::RecentSet;
-use crate::responsibility::types::alert_types::CoverageCertificate;
+use crate::responsibility::types::alert_types::{CoverageCertificate, CoverageGap};
 use crate::responsibility::wam::{
     Assessment, AuthoritySnapshot, CaptureProfile, WamEngine, WamFact, WamInput, WamPolicy,
     WamReport, evaluate,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 pub const KERNEL_SCHEMA: &str = "mtl-attribution-kernel/1";
 
@@ -433,6 +433,20 @@ impl AttributionKernel for WamCersKernel {
     }
 
     fn close(&mut self, watermark: Watermark) -> KernelClose {
+        self.close_with_truncated_effects(watermark, &HashSet::new())
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.is_some()
+    }
+}
+
+impl WamCersKernel {
+    pub(crate) fn close_with_truncated_effects(
+        &mut self,
+        watermark: Watermark,
+        truncated_effects: &HashSet<String>,
+    ) -> KernelClose {
         if let Some(closed) = &self.closed {
             return closed.clone();
         }
@@ -452,12 +466,16 @@ impl AttributionKernel for WamCersKernel {
                 if graph.node(&anchor).is_none() {
                     continue;
                 }
+                let mut coverage = report.coverage.clone();
+                if truncated_effects.contains(&witness.witness_id) {
+                    coverage.add_gap(CoverageGap::CorrelationCandidatesTruncated);
+                }
                 certificates.push(certify(CersRequest {
                     graph: &graph,
                     anchor_node: &anchor,
                     claim_key: &assessment.claim_key,
                     authority: self.authority.as_ref(),
-                    coverage: report.coverage.clone(),
+                    coverage,
                     budget: self.budget,
                     stages: assessment.stages.clone(),
                 }));
@@ -479,10 +497,6 @@ impl AttributionKernel for WamCersKernel {
         };
         self.closed = Some(close.clone());
         close
-    }
-
-    fn is_closed(&self) -> bool {
-        self.closed.is_some()
     }
 }
 
